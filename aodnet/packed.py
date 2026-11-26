@@ -1,6 +1,10 @@
-"""Two-bit balanced trits in least-significant-lane-first order."""
+"""Two-bit balanced trits, compact Trit-Boxed ratios, and DN02 boundary/motor frames."""
 
 from fractions import Fraction
+import math
+import struct
+
+T32_LIMIT = (3**32 - 1) // 2
 
 
 def pack_trits(digits):
@@ -46,6 +50,42 @@ def _read_integer(data):
     return value
 
 
+def pack_trit_word64(value):
+    """Encode a signed integer into an 8-byte 32-lane Trit-Boxed little-endian word."""
+    if type(value) is not int:
+        raise TypeError("expected an exact int")
+    if value < -T32_LIMIT or value > T32_LIMIT:
+        raise ValueError("integer exceeds 32-trit register range")
+    raw = pack_trits(list(_balanced_digits(value)))
+    return raw.ljust(8, b"\x00")
+
+
+def unpack_trit_word64(data):
+    """Decode an 8-byte 32-lane Trit-Boxed little-endian word, rejecting any 0b11 lane."""
+    if len(data) != 8:
+        raise ValueError("expected an 8-byte Trit-Boxed word")
+    value = 0
+    for digit in reversed(unpack_trits(data, 32)):
+        value = 3 * value + digit
+    return value
+
+
+def _trit_to_lane(trit):
+    if type(trit) is not int or trit not in (-1, 0, 1):
+        raise ValueError("expected balanced trit -1, 0, or +1")
+    return 2 if trit == -1 else trit
+
+
+def _lane_to_trit(lane):
+    if lane == 0:
+        return 0
+    if lane == 1:
+        return 1
+    if lane == 2:
+        return -1
+    raise ValueError("reserved trit lane")
+
+
 def _compact(num, den):
     """The D.E.C. one-word [numerator][11][denominator] frame, little-endian."""
     numerator = int.from_bytes(num, "little")
@@ -76,16 +116,18 @@ def _compact_components(data):
 
 
 def pack_ratio(weight):
-    """Encode a numeric weight or an explicit (integer numerator, denominator)."""
+    """Encode an exact Fraction/Decimal/int or (integer numerator, denominator) tuple."""
     if isinstance(weight, tuple):
         if len(weight) != 2 or any(type(x) is not int for x in weight):
             raise ValueError("expected an integer numerator and denominator")
         n, d = weight
     else:
+        if isinstance(weight, float):
+            raise TypeError("IEEE-754 floats are forbidden; supply int, Fraction, Decimal, or (num, den)")
         try:
             n, d = weight.as_integer_ratio()
         except AttributeError as exc:
-            raise TypeError("expected a numeric weight or integer numerator/denominator") from exc
+            raise TypeError("expected an exact rational or integer numerator/denominator") from exc
         except (ValueError, OverflowError) as exc:
             raise ValueError("an exact weight must be finite") from exc
     value = Fraction(n, d)
@@ -126,3 +168,116 @@ def unpack_ratio(data):
     if value.as_integer_ratio() != (n, d) or (d == 1 and -1 <= n <= 1):
         raise ValueError("noncanonical packed ratio")
     return value
+
+
+def pack_dn02_init(motor_count, c3_cap=3, win_len=5, max_relations=64, mindful_reflex=True):
+    """Encode a 16-byte DN02 kind=0 DuonicInitSpec frame."""
+    for v in (motor_count, c3_cap, win_len, max_relations):
+        if type(v) is not int or not (1 <= v <= 65535):
+            raise ValueError("init spec parameters must be ints in 1..=65535")
+    if type(mindful_reflex) is not bool:
+        raise TypeError("mindful_reflex must be bool")
+    return struct.pack(
+        "<4sBBHHHHH",
+        b"DN02",
+        0,
+        1 if mindful_reflex else 0,
+        motor_count,
+        c3_cap,
+        win_len,
+        max_relations,
+        0,
+    )
+
+
+def pack_dn02_boundary(pulses, admissible, action_echo_id=0, return_traversals=0, outer_close=0):
+    """Encode a DN02 kind=1 DuonicBoundaryFrame.
+
+    Each item in `pulses` is `(channel, sigma, c3_cap, rd_unclipped, win_len, lag)`,
+    where `lag` is an int, `Fraction`, or `(num, den)` integer tuple with `|lag| <= 1`.
+    """
+    if len(pulses) > 4096 or len(admissible) > 4096:
+        raise ValueError("boundary frame exceeds 4096 channel/motor cap")
+    if any(type(b) is not bool for b in admissible):
+        raise TypeError("admissible entries must be bool")
+    if type(action_echo_id) is not int or action_echo_id < 0:
+        raise ValueError("action_echo_id must be a non-negative int")
+    if type(return_traversals) is not int or return_traversals < 0:
+        raise ValueError("return_traversals must be a non-negative int")
+
+    out = bytearray()
+    out += struct.pack(
+        "<4sBBHH",
+        b"DN02",
+        1,
+        _trit_to_lane(outer_close),
+        len(pulses),
+        len(admissible),
+    )
+    out += pack_trit_word64(action_echo_id)
+    out += pack_trit_word64(return_traversals)
+    out += pack_trits([1 if b else 0 for b in admissible])
+
+    for p in pulses:
+        channel, sigma, c3_cap, rd_unclipped, win_len, lag = p
+        if isinstance(lag, tuple):
+            lag_frac = Fraction(lag[0], lag[1])
+        elif isinstance(lag, (int, Fraction)):
+            lag_frac = Fraction(lag)
+        else:
+            raise TypeError("lag must be int, Fraction, or (num, den)")
+        if abs(lag_frac) > 1:
+            raise ValueError("abs(lag) must be <= 1")
+        ln, ld = lag_frac.as_integer_ratio()
+        out += bytes([_trit_to_lane(sigma)]) + (b"\x00" * 7)
+        out += pack_trit_word64(channel)
+        out += pack_trit_word64(c3_cap)
+        out += pack_trit_word64(rd_unclipped)
+        out += pack_trit_word64(win_len)
+        out += pack_trit_word64(ln)
+        out += pack_trit_word64(ld)
+
+    return bytes(out)
+
+
+def unpack_dn02_motor(data):
+    """Decode a DN02 kind=2 DuonicMotorFrame."""
+    if len(data) < 90 or data[:4] != b"DN02" or data[4] != 2:
+        raise ValueError("invalid DN02 motor frame header")
+    actuated_sigma = _lane_to_trit(data[5])
+    if data[6] not in (0, 1) or data[7] not in (0, 1):
+        raise ValueError("invalid DN02 motor frame flags")
+    changed_by_carriage = bool(data[6])
+    status_ok = bool(data[7])
+    (op_count,) = struct.unpack_from("<H", data, 8)
+    expected_len = 90 + op_count * 8
+    if len(data) != expected_len:
+        raise ValueError("incorrect DN02 motor frame length")
+
+    words = [unpack_trit_word64(data[10 + 8 * i:18 + 8 * i]) for i in range(10)]
+    c_num, c_den, s_num, s_den = words[6], words[7], words[8], words[9]
+    if c_den <= 0 or math.gcd(abs(c_num), c_den) != 1:
+        raise ValueError("noncanonical actuated_current ratio")
+    if s_den <= 0 or math.gcd(abs(s_num), s_den) != 1:
+        raise ValueError("noncanonical shed_excess ratio")
+    op_sources = [unpack_trit_word64(data[90 + 8 * i:98 + 8 * i]) for i in range(op_count)]
+
+    return {
+        "status_ok": status_ok,
+        "cut": words[0],
+        "action_id": words[1],
+        "command_u": words[2],
+        "selected_motor": words[3],
+        "removed_motor": words[4],
+        "restored_motor": words[5],
+        "changed_by_carriage": changed_by_carriage,
+        "operative_sources": op_sources,
+        "actuated_sigma": actuated_sigma,
+        "actuated_current": Fraction(c_num, c_den),
+        "shed_excess": Fraction(s_num, s_den),
+    }
+
+
+def pack_dn02_shutdown():
+    """Encode the 5-byte DN02 kind=255 server shutdown frame."""
+    return b"DN02\xff"

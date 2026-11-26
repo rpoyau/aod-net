@@ -1,0 +1,141 @@
+use aod::core:
+    abs, contains, fold, range_seq, select
+
+use aod::sys:
+    cli_args, read_stream_frame, write_stream_frame
+
+use stdlib::aod::net:
+    DuonicBoundaryFrame, DuonicInitSpec, DuonicMotorFrame, DuonicPulse, decode_motor_frame, encode_boundary_frame, encode_init_spec
+
+dec rpc_init:
+    (spec: DuonicInitSpec) -> DuonicMotorFrame:
+        let _w = write_stream_frame(b"/net/bus", encode_init_spec(spec))
+        let (status, raw) = read_stream_frame(b"/net/bus", 16384)
+        assert (status == 1t)
+        let (ok, mf) = decode_motor_frame(raw)
+        assert (ok and mf.status_ok)
+        return mf
+
+dec rpc_step:
+    (frame: DuonicBoundaryFrame) -> DuonicMotorFrame:
+        let _w = write_stream_frame(b"/net/bus", encode_boundary_frame(frame))
+        let (status, raw) = read_stream_frame(b"/net/bus", 16384)
+        assert (status == 1t)
+        let (ok, mf) = decode_motor_frame(raw)
+        assert (ok and mf.status_ok)
+        return mf
+
+dec rpc_shutdown:
+    () -> ():
+        let _w = write_stream_frame(b"/net/bus", b"DN02\xff")
+        let (status, raw) = read_stream_frame(b"/net/bus", 16384)
+        assert (status == 1t)
+        let (ok, mf) = decode_motor_frame(raw)
+        assert (ok and mf.status_ok)
+
+struct RemoteBallisticAcc:
+    hits: int
+    late_hits: int
+    changed: int
+
+dec remote_ballistic_shot:
+    (acc: RemoteBallisticAcc, shot: int) -> RemoteBallisticAcc:
+        let m = (shot % 3)
+        let target_x = select((m == 0), 4, select((m == 1), 8, 12))
+        let mf = rpc_step(DuonicBoundaryFrame([DuonicPulse(target_x, 1t, 3, target_x, 12, 1/3r)], [true, true, true, true], 0, 0, 0t))
+        let land_x = ((mf.selected_motor + 1) * 4)
+        let err = abs((land_x - target_x))
+        let hit = (err == 0)
+        let _ret = rpc_step(DuonicBoundaryFrame([DuonicPulse(target_x, select(hit, 1t, -1t), 3, err, 0, 1/3r)], [false, false, false, false], mf.action_id, select(hit, 2, 0), 0t))
+        return RemoteBallisticAcc((acc.hits + select(hit, 1, 0)), (acc.late_hits + select(((shot >= 9) and hit), 1, 0)), (acc.changed + select(mf.changed_by_carriage, 1, 0)))
+
+dec corridor_adm:
+    (0: int) -> [bool]:
+        return [false, true, true, false]
+    (1: int) -> [bool]:
+        return [false, false, false, true]
+    (3: int) -> [bool]:
+        return [false, true, true, false]
+    (5: int) -> [bool]:
+        return [false, true, true, false]
+    (_: int) -> [bool]:
+        return [false, false, false, false]
+
+dec corridor_next:
+    (0: int, 1: int) -> int:
+        return 1
+    (0: int, 2: int) -> int:
+        return 3
+    (1: int, 3: int) -> int:
+        return 2
+    (3: int, 1: int) -> int:
+        return 4
+    (3: int, 2: int) -> int:
+        return 5
+    (5: int, 1: int) -> int:
+        return 6
+    (5: int, 2: int) -> int:
+        return 7
+    (c: int, _: int) -> int:
+        return c
+
+struct RemoteWalk:
+    active: bool
+    cell: int
+    echo_id: int
+    reached_exit: bool
+    changed: int
+
+dec remote_maze_step:
+    (st: RemoteWalk, _: int) where not st.active -> RemoteWalk:
+        return st
+    (st: RemoteWalk, _: int) -> RemoteWalk:
+        let mf = rpc_step(DuonicBoundaryFrame([DuonicPulse(st.cell, 1t, 3, 1, 4, 1/2r)], corridor_adm(st.cell), st.echo_id, select((st.echo_id == 0), 0, 1), 0t))
+        let dst = corridor_next(st.cell, mf.selected_motor)
+        let haz = ((dst == 4) or (dst == 6))
+        let dead = (dst == 2)
+        let goal = (dst == 7)
+        let term = ((haz or dead) or goal)
+        let _end = rpc_close_maze(term, dst, mf.action_id, haz, dead, goal)
+        return RemoteWalk(not term, dst, select(term, 0, mf.action_id), goal, (st.changed + select(mf.changed_by_carriage, 1, 0)))
+
+dec rpc_close_maze:
+    (false: bool, _: int, _: int, _: bool, _: bool, _: bool) -> int:
+        return 0
+    (true: bool, dst: int, echo_id: int, haz: bool, dead: bool, goal: bool) -> int:
+        let y_end = select(goal, 2, select(haz, 0, 1))
+        let oc = select(goal, 1t, select(dead, -1t, 0t))
+        let _mf = rpc_step(DuonicBoundaryFrame([DuonicPulse(dst, select(goal, 1t, -1t), 3, select(haz, 9, 1), 4, 1/2r)], [false, false, false, false], echo_id, y_end, oc))
+        return 1
+
+struct RemoteMazeAcc:
+    exits: int
+    changed: int
+
+dec run_remote_maze_ep:
+    (acc: RemoteMazeAcc, _: int) -> RemoteMazeAcc:
+        let fin = fold(range_seq(0, 6), RemoteWalk(true, 0, 0, false, 0), remote_maze_step)
+        return RemoteMazeAcc((acc.exits + select(fin.reached_exit, 1, 0)), (acc.changed + fin.changed))
+
+dec maybe_send_shutdown:
+    (flag: bool) where not flag -> int:
+        return 0
+    (_: bool) -> int:
+        let _s = rpc_shutdown()
+        return 1
+
+dec main:
+    () -> int:
+        let args = cli_args()
+        let do_shutdown = contains(args, b"--shutdown")
+        let _i1 = rpc_init(DuonicInitSpec(4, 3, 1, 32, true))
+        let bal = fold(range_seq(0, 18), RemoteBallisticAcc(0, 0, 0), remote_ballistic_shot)
+        assert (bal.late_hits == 9)
+        let _i2 = rpc_init(DuonicInitSpec(4, 3, 4, 64, true))
+        let mz = fold(range_seq(0, 10), RemoteMazeAcc(0, 0), run_remote_maze_ep)
+        assert (mz.exits == 7)
+        let _sd = maybe_send_shutdown(do_shutdown)
+        emit bal.late_hits
+        emit mz.exits
+        emit (bal.changed + mz.changed)
+        return 0

@@ -1,0 +1,61 @@
+use aod::core:
+    abs, fold, int, range_seq, select, signum
+
+use stdlib::aod::net:
+    DuonicBoundaryFrame, DuonicPulse, OperativeNet, operative_net_init, step_operative_net
+
+struct RotorPlant:
+    net: OperativeNet
+    chirality: int
+    theta: int
+    prev_theta_abs: int
+    pending_echo: int
+    zero_locks: int
+    changed_cuts: int
+
+dec motor_torque:
+    (0: int, chirality: int) -> int:
+        return -chirality
+    (1: int, _: int) -> int:
+        return 0
+    (_: int, chirality: int) -> int:
+        return chirality
+
+dec external_kick:
+    (step: int) -> int:
+        let m = (step % 6)
+        return select((m == 0), 2, select((m == 3), -2, 0))
+
+dec step_rotor:
+    (st: RotorPlant, step: int) -> RotorPlant:
+        let cur_abs = abs(st.theta)
+        let reduced = ((cur_abs < st.prev_theta_abs) or ((st.prev_theta_abs == 0) and (cur_abs == 0)))
+        let y_trav = select((st.pending_echo == 0), 0, select(reduced, 2, 0))
+        let perturbed = (st.theta + external_kick(step))
+        let clamped = select((perturbed < -4), -4, select((perturbed > 4), 4, perturbed))
+        let sig = signum(clamped)
+        let chan = (int(sig) + 1)
+        let pulse = DuonicPulse(chan, sig, 3, abs(clamped), 0, 1/2r)
+        let (next_net, mf) = step_operative_net(st.net, DuonicBoundaryFrame([pulse], [true, true, true], st.pending_echo, y_trav, 0t))
+        let next_theta = (clamped + motor_torque(mf.selected_motor, st.chirality))
+        let locked = select((abs(next_theta) <= 1), 1, 0)
+        return RotorPlant(next_net, st.chirality, next_theta, abs(clamped), mf.action_id, (st.zero_locks + locked), (st.changed_cuts + select(mf.changed_by_carriage, 1, 0)))
+
+dec run_chirality_arm:
+    (chirality: int) -> RotorPlant:
+        let init_net = operative_net_init(0, 3, 3, 1, 32, true)
+        let start = RotorPlant(init_net, chirality, 0, 0, 0, 0, 0)
+        return fold(range_seq(0, 24), start, step_rotor)
+
+dec main:
+    () -> int:
+        let pos_arm = run_chirality_arm(1)
+        let neg_arm = run_chirality_arm(-1)
+        assert (pos_arm.zero_locks >= 18)
+        assert (neg_arm.zero_locks >= 18)
+        assert ((pos_arm.changed_cuts > 0) and (neg_arm.changed_cuts > 0))
+        emit pos_arm.zero_locks
+        emit neg_arm.zero_locks
+        emit (pos_arm.changed_cuts + neg_arm.changed_cuts)
+        emit (pos_arm.net.x.cut + neg_arm.net.x.cut)
+        return 0

@@ -1,0 +1,83 @@
+use aod::core:
+    abs, fold, int, range_seq, select, signum
+
+use stdlib::aod::net:
+    DuonicBoundaryFrame, DuonicPulse, OperativeNet, operative_net_init, step_operative_net
+
+struct CourtPlant:
+    net: OperativeNet
+    bx: int
+    by: int
+    vx: int
+    vy: int
+    paddle_y: int
+    prev_ball_y: int
+    prev_err: int
+    pending_echo: int
+    intercepts: int
+    changed_cuts: int
+
+dec paddle_delta:
+    (0: int) -> int:
+        return -1
+    (1: int) -> int:
+        return 0
+    (_: int) -> int:
+        return 1
+
+dec step_court:
+    (st: CourtPlant, _: int) -> CourtPlant:
+        let post_move_err = abs((st.prev_ball_y - st.paddle_y))
+        let closer = ((post_move_err < st.prev_err) or ((st.prev_err == 0) and (post_move_err == 0)))
+        let y_trav = select((st.pending_echo == 0), 0, select(closer, 2, 0))
+        let next_x = (st.bx + st.vx)
+        let raw_y = (st.by + st.vy)
+        let hit_y_wall = ((raw_y <= 0) or (raw_y >= 10))
+        let clamped_y = select((raw_y < 0), 0, select((raw_y > 10), 10, raw_y))
+        let next_vy = select(hit_y_wall, -st.vy, st.vy)
+        let hit_back_wall = (next_x >= 10)
+        let next_vx = select(hit_back_wall, -st.vx, st.vx)
+        let dy = (clamped_y - st.paddle_y)
+        let err_t = signum(dy)
+        let chan = (int(err_t) + 1)
+        let pulse = DuonicPulse(chan, err_t, 3, abs(dy), 2, 1/2r)
+        let adm = [(st.paddle_y > 0), true, (st.paddle_y < 10)]
+        let (next_net, mf) = step_operative_net(st.net, DuonicBoundaryFrame([pulse], adm, st.pending_echo, y_trav, 0t))
+        let next_py = (st.paddle_y + paddle_delta(mf.selected_motor))
+        let at_plane = (next_x <= 0)
+        let caught = select((at_plane and (abs((clamped_y - next_py)) <= 1)), 1, 0)
+        let bounce_vx = select(at_plane, 1, next_vx)
+        return CourtPlant(next_net, select(at_plane, 0, next_x), clamped_y, bounce_vx, next_vy, next_py, clamped_y, abs(dy), mf.action_id, (st.intercepts + caught), (st.changed_cuts + select(mf.changed_by_carriage, 1, 0)))
+
+struct EpAcc:
+    net: OperativeNet
+    intercepts: int
+    changed_cuts: int
+
+dec flush_pending_episode:
+    (net: OperativeNet, echo_id: int) where (echo_id == 0) -> OperativeNet:
+        return net
+    (net: OperativeNet, echo_id: int) -> OperativeNet:
+        let (after, _) = step_operative_net(net, DuonicBoundaryFrame([DuonicPulse(1, 0t, 3, 0, 2, 0/1r)], [false, false, false], echo_id, 1, 0t))
+        return after
+
+dec run_episode_clean:
+    (acc: EpAcc, ep: int) -> EpAcc:
+        let start_y = ((((ep * 3) + 2) % 9) + 1)
+        let init_vy = select(((ep % 2) == 0), 1, -1)
+        let start = CourtPlant(acc.net, 5, start_y, -1, init_vy, 5, start_y, abs((start_y - 5)), 0, 0, 0)
+        let fin = fold(range_seq(0, 20), start, step_court)
+        let settled_net = flush_pending_episode(fin.net, fin.pending_echo)
+        return EpAcc(settled_net, (acc.intercepts + fin.intercepts), (acc.changed_cuts + fin.changed_cuts))
+
+dec main:
+    () -> int:
+        let init_net = operative_net_init(0, 3, 3, 2, 32, true)
+        let fin = fold(range_seq(0, 16), EpAcc(init_net, 0, 0), run_episode_clean)
+        assert (fin.intercepts >= 12)
+        assert (fin.changed_cuts > 0)
+        emit 16
+        emit fin.intercepts
+        emit fin.changed_cuts
+        emit fin.net.x.cut
+        return 0

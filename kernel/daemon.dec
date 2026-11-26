@@ -1,0 +1,104 @@
+use aod::core:
+    concat_bytes, contains, int, len, select, settle, slice_bytes
+
+use aod::sys:
+    accept_stream, cli_args, read_stream_frame, stream_local_addr, write_stream_bytes, write_stream_frame
+
+use stdlib::aod::net:
+    DuonicBoundaryFrame, DuonicMotorFrame, OperativeNet, decode_boundary_frame, decode_init_spec, empty_motor_frame, encode_motor_frame, operative_net_init, try_step_operative_net
+
+struct SessionState:
+    active: bool
+    shutdown: bool
+    turns: int
+    net: OperativeNet
+
+struct ServerState:
+    open: bool
+    sessions: int
+    net: OperativeNet
+
+dec ack_motor_frame:
+    (cut: int) -> DuonicMotorFrame:
+        let empty_ops: [int] = []
+        return DuonicMotorFrame(true, cut, 0, 0, -1, -1, -1, false, empty_ops, 0t, 0/1r, 0/1r)
+
+dec dispatch_dn02_frame:
+    (st: SessionState, raw: bytes) -> SessionState:
+        let is_dn02 = ((len(raw) >= 5) and (slice_bytes(raw, 0, 4) == b"DN02"))
+        return select(not is_dn02, reject_frame(st), dispatch_dn02_kind(st, int(raw[4]), raw))
+
+dec reject_frame:
+    (st: SessionState) -> SessionState:
+        let _w = write_stream_frame(b"/net/bus", encode_motor_frame(empty_motor_frame()))
+        return SessionState(true, false, (st.turns + 1), st.net)
+
+dec dispatch_dn02_kind:
+    (st: SessionState, 0: int, raw: bytes) -> SessionState:
+        let (ok, spec) = decode_init_spec(raw)
+        let reset_net = select(ok, operative_net_init(0, spec.motor_count, spec.c3_cap, spec.win_len, spec.max_relations, spec.mindful_reflex), st.net)
+        let reply = select(ok, ack_motor_frame(0), empty_motor_frame())
+        let _w = write_stream_frame(b"/net/bus", encode_motor_frame(reply))
+        return SessionState(true, false, (st.turns + 1), reset_net)
+    (st: SessionState, 1: int, raw: bytes) -> SessionState:
+        let (ok_dec, b_frame) = decode_boundary_frame(raw)
+        return select(not ok_dec, reject_frame(st), handle_boundary_step(st, b_frame))
+    (st: SessionState, 255: int, raw: bytes) -> SessionState:
+        return select((len(raw) == 5), handle_shutdown_frame(st), reject_frame(st))
+    (st: SessionState, _: int, _: bytes) -> SessionState:
+        return reject_frame(st)
+
+dec handle_shutdown_frame:
+    (st: SessionState) -> SessionState:
+        let _w = write_stream_frame(b"/net/bus", encode_motor_frame(ack_motor_frame(st.net.x.cut)))
+        return SessionState(false, true, (st.turns + 1), st.net)
+
+dec handle_boundary_step:
+    (st: SessionState, b_frame: DuonicBoundaryFrame) -> SessionState:
+        let (ok_step, next_net, mf) = try_step_operative_net(st.net, b_frame)
+        let _w = write_stream_frame(b"/net/bus", encode_motor_frame(mf))
+        return SessionState(true, false, (st.turns + 1), select(ok_step, next_net, st.net))
+
+dec step_session:
+    (st: SessionState) where not st.active -> SessionState:
+        return st
+    (st: SessionState) -> SessionState:
+        let (status, raw) = read_stream_frame(b"/net/bus", 16384)
+        return select((status != 1t), SessionState(false, st.shutdown, st.turns, st.net), dispatch_dn02_frame(st, raw))
+
+dec step_server:
+    (srv: ServerState) where not srv.open -> ServerState:
+        return srv
+    (srv: ServerState) -> ServerState:
+        let accepted = accept_stream(b"/net/bus")
+        return select(not accepted, ServerState(false, srv.sessions, srv.net), run_accepted_session(srv))
+
+dec run_accepted_session:
+    (srv: ServerState) -> ServerState:
+        let sess = settle(SessionState(true, false, 0, srv.net), 1000000, step_session)
+        return ServerState(not sess.shutdown, (srv.sessions + 1), sess.net)
+
+dec maybe_announce_listener:
+    (false: bool, _: bytes) -> int:
+        return 0
+    (true: bool, addr: bytes) -> int:
+        return write_stream_bytes(b"/dev/addr", concat_bytes(addr, b"\n"))
+
+dec announce_completion:
+    (addr: bytes, srv: ServerState) where (addr == b"stdio") -> int:
+        return 0
+    (_: bytes, srv: ServerState) -> int:
+        emit srv.sessions
+        emit srv.net.x.cut
+        emit srv.net.x.cycle_count
+        emit srv.net.x.shedding_count
+        return 0
+
+dec main:
+    () -> int:
+        let args = cli_args()
+        let addr = stream_local_addr(b"/net/bus")
+        let _a = maybe_announce_listener(contains(args, b"--announce-addr"), addr)
+        let init_net = operative_net_init(0, 4, 3, 5, 128, true)
+        let fin = settle(ServerState(true, 0, init_net), 100000, step_server)
+        return announce_completion(addr, fin)

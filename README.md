@@ -1,68 +1,52 @@
 # AΩD-Net
 
-The tic-tac-toe entry point keeps one Dec net alive across games. Each turn admits the empty squares on a nine-trit board. The same net can supply both players, or an external player can supply a legal move. Completing a game commits nine contact readings. Starting the next game clears the board and carries the readings forward.
+`aod-net` couples external `NOT-SELF` environments and physical plants to D.E.C. (`aod-dec` v4) across Plan 9 capability stream mounts (`/net/bus`) using duonic sensor currents and admissible motor control.
 
-## Build `aodc` and run 128 games in Dec
+## Build `aodc` and the universal `SELF` kernel daemon
 
-Use `aod-dec` v4 (`v4/net-duonic-io`, extending the Plan 9 namespace runtime with capability-mounted `/net` streams and `stdlib/aod/net.dec`). From the root of this checkout, set `AOD_DEC` to its absolute source directory. Building `aodc` and `libaod_rt.a` requires Cargo, Rust, and LLVM 18.
+Use `aod-dec` v4 (`v4/net-duonic-io`). From the root of this checkout, set `AOD_DEC` to its absolute source directory.
 
 ```sh
 cargo build --manifest-path "$AOD_DEC/Cargo.toml" --locked --offline --release -p aod-rt -p aodc
 AODC="$AOD_DEC/target/release/aodc"
-"$AODC" run --fuel 30000000 --stdlib "$AOD_DEC/stdlib" game/self_play.dec
+./net-host/build-kernel.sh "$AOD_DEC" /tmp/aod-kernel
 ```
 
-The stream contains the square after each move (0–8 in row-major order). A marker of −10 introduces the game result, +1 for X, −1 for O, or 0 for a draw. The last zero is the program return. The identical Pure-Wave `.dec` source runs under ORC LLJIT or compiles to a standalone container-sandboxed native ELF executable:
+`kernel/daemon.dec` wraps `stdlib::aod::net::OperativeNet` (`S_k^+ = (X_k, M_k^C, R_k)`) over `/net/bus` using binary `DN02` frames. It contains **zero domain or game rules**:
+
+1. **Factorized state (`OperativeNet`, Main §8):** `PresentCoords` (`X_k`, `P_now(S_k^+) = X_k`), `ClosureMemory` (`M_k^C`, admitted contact prefixes, issued action lineage, and bounded outer-closure windows), and `RetainedRelation` (`R_k`, keyed by `(source_i, motor_slot)` with physical structural removal `map_remove` and finite-capacity endogenous shedding).
+2. **Proprioceptive action-return & outer folding (Manual §00):** Inbound `DuonicBoundaryFrame`s deliver `[DuonicPulse]` sensor contacts, an `admissible: [bool]` motor hinge mask, certified return traversals `y` on the previously issued `action_id` (`r_a = y - u`, strictly enforcing `issue_cut < cut`), and optional `outer_close` window closure (`eq:awareness-carriage`).
+3. **Mindfulness & Operative Self (`DuonicMotorFrame`):** Evaluates rational awareness response with optional reflexive query `q_k = -J_k` (`eq:mindfulness-stability`), computes `actual`, `removed` (`R = ∅`), and `restored` motor choices, and performs per-source structural removal `R_k \ R_{k,i}` to emit the active `operative_sources` set (`I_k^op`) and `SELF` / `BETWEEN` / `NOT-SELF` / `Null` role classification on every cut.
+
+## Run `NOT-SELF` plants against the universal kernel
+
+Five standalone Pure-Wave `.dec` plants under `plants/` (`bounce.dec`, `ballistic.dec`, `chiral_rotor.dec`, `threshold.dec`, `maze.dec`) and `plants/bus_multi_plant.dec` (driving multiple distinct plants sequentially against a single live TCP `kernel/daemon.dec`) run identically across Exact VM, ORC LLJIT `-O2`, and standalone container-sandboxed AOT `-O2`:
 
 ```sh
-"$AODC" jit -O2 --fuel 30000000 --stdlib "$AOD_DEC/stdlib" game/self_play.dec
-"$AODC" build -O2 --stdlib "$AOD_DEC/stdlib" game/self_play.dec -o /tmp/aod-net-self-play
-/tmp/aod-net-self-play --fuel 30000000
-```
-
-## Play interactively over Plan 9 stream mounts
-
-`game/daemon.dec` and `marie/daemon.dec` are Pure-Wave `.dec` stream daemons declaring `namespace net_bus { mount dyn "/net/bus" }` over `aod::sys` capability handles (no external Rust evaluator wrapper). Run directly in VM, JIT, or standalone AOT mode, or use `net-host/build.sh` to emit a native AOT wrapper defaulting to `--mount stdio:/net/bus`:
-
-```sh
-"$AODC" run --fuel 500000000 --stdlib "$AOD_DEC/stdlib" --mount stdio:/net/bus game/daemon.dec
-# or compile a standalone native daemon:
-net-host/build.sh "$AOD_DEC" /tmp/aod-net
-/tmp/aod-net
-# or expose the same binary over TCP without changing .dec source:
-AOD_NET_MOUNT="tcp-listen:127.0.0.1:9100:/net/bus" /tmp/aod-net
-```
-
-Enter `move` for the net's choice, `play 4` to play the center, `peek 4` to preview that move, `status` to inspect the game, `next` after a terminal result and `quit` to end the session. Each successful request returns a 74-integer status row. Rejected input preserves the live state. Close and restart the process to begin with a fresh net. The fields and regression commands are in [tests/README.md](tests/README.md).
-
-## Duonic sensor currents and closed-loop motor control
-
-Network and stream I/O enter a D.E.C. net at the scoped boundary (`BETWEEN`) through `aod::net` (`$AOD_DEC/stdlib/aod/net.dec`):
-
-1. **Sensor contact admission (`admit_sensor_pulse`, `measure_cross_return`):** Inbound stream frames map at integer cut $k$ (zero background wall-clock `t`, zero IEEE-754 floats) to ternary polarity $\sigma \in \{-1\mathtt{t}, 0\mathtt{t}, +1\mathtt{t}\}$, clipped duration $\rho_\omega^D = \min(\mathrm{RD}, |\omega|)$, duonic pressure $p^D = C_3 \rho_\omega^D$, SADAR boundary current $\mathfrak{S}_B = p^D A$, and verified FRG cross-return receipts (`superpose_cancel` + `verify_frg_cross_return`).
-2. **Admissible motor actuation (`select_motor_contact`):** Candidate motor slots enforce Manual §4.4–4.5 blocking (`adm == false` masks out illegal slots prior to hinge-slide selection), fold admissible contacts through `awareness_current_update` (RC-009), and emit the Main §6 operative-self causal witness (`actual` choice under $S_k^+$, `removed` choice under carriage zeroing $S_k^{-e}$, and `restored` choice) on every cut.
-3. **Binary `DN01` wire framing (`encode_duonic_packet`, `decode_duonic_packet`):** Packs 2-bit balanced trit lanes and signed integer telemetry across `stdio`, `tcp`, `tcp-listen`, `unix`, and `unix-listen` capability mounts inside the Linux container sandbox (`CLONE_NEWUSER|NEWNS|NEWNET` + `pivot_root` + `seccomp-bpf`).
-
-Closed-loop Pure-Wave `.dec` controllers live under `motors/` (`bounce_paddle.dec`, `ballistic_aim.dec`, `chiral_rotor.dec`, `blackjack_threshold.dec`, `maze_navigator.dec`, plus the two-process TCP `DN01` bus pair `duonic_bus_daemon.dec` and `duonic_bus_plant.dec`). Each legacy Python module under `aodnet/games/` (`bounce`, `ballistic`, `blackjack`, `maze_nav`, `rotation`, `rotation_id`) runs its matching `.dec` controller directly:
-
-```sh
-AOD_DEC="$AOD_DEC" python3 -m aodnet.games.bounce
+"$AODC" run --fuel 50000000 --stdlib "$AOD_DEC/stdlib" plants/bounce.dec
+"$AODC" jit -O2 --fuel 50000000 --stdlib "$AOD_DEC/stdlib" plants/maze.dec
 node tests/duonic-motors.mjs "$AODC" "$AOD_DEC/stdlib"
 ```
 
-## Use the existing ZeroMQ entry point
-
-The Python ZeroMQ bridge can forward tic-tac-toe traffic to the native `.dec` daemon. Storage eviction in `aodnet/storage_layer.py` advances on integer cut counters rather than wall-clock timestamps, and SSD persistence falls back cleanly to Python's built-in `sqlite3` when `rocksdb-py` is not installed.
+The six Python modules under `aodnet/games/` (`bounce`, `ballistic`, `blackjack`, `maze_nav`, `rotation`, `rotation_id`) are pure `NOT-SELF` environments speaking length-prefixed `DN02` binary frames to `kernel/daemon.dec` via `aodnet.bus.OperativeBusSession` (zero IEEE-754 floats, zero `random`, zero external Python packages):
 
 ```sh
-export AOD_NET_HOST=/tmp/aod-net
-export AOD_NET_STDLIB="$AOD_DEC/stdlib"
-python3 -m pip install pyzmq==27.3.0
-python3 -m aodnet.daemon --ssd_path /tmp/aod-net-session
+AOD_KERNEL_BIN=/tmp/aod-kernel python3 -m aodnet.games.bounce
+AOD_KERNEL_BIN=/tmp/aod-kernel python3 -m aodnet.games.rotation_id
 ```
 
-## Hot Mary and two-door crossing
+## Tic-Tac-Toe (`game/`)
 
-The Marie game uses the named 10 × 10 board with HOT, WARM, SAFE, COOL, and COLD tiles. The finite net (`marie/net.dec`, `marie/gate.dec`, `marie/daemon.dec`) learns named boards, identifies them from a partial panel, recalls them without another touch, and uses shared spatial readings in two-door motor crossing. Start a playable session using [marie/README.md](marie/README.md).
+`game/board.dec` (`NOT-SELF`) holds 3 × 3 board geometry, winning-line checks, and legal-square masks, while `ContactLearner` in `game/net.dec` (`SELF`) holds only nine channel residuals updated by FRG cross-return receipts (`measure_cross_return`) and `select_motor_contact`.
 
-Python and Node board storage use two-bit balanced trits (`marie/fixtures/fields.t2`, two trits / four bits per cell). Run `python3 tests/thermal_fields.py` and `node tests/thermal_fields.mjs` to verify all 500 cells against `marie/fixtures/patterns.json`.
+```sh
+"$AODC" run --fuel 30000000 --stdlib "$AOD_DEC/stdlib" game/self_play.dec
+./net-host/build.sh "$AOD_DEC" /tmp/aod-net tic-tac-toe
+/tmp/aod-net
+```
+
+Enter `move`, `play 4`, `peek 4`, `status`, `next`, or `quit`. See [tests/README.md](tests/README.md) for the 74-integer status format and series runner.
+
+## Hot Mary and two-door crossing (`marie/`)
+
+The Marie game (`marie/net.dec`, `marie/gate.dec`, `marie/daemon.dec`) learns named 10 × 10 thermal fields (`marie/fixtures/fields.t2`, two balanced trits / four bits per cell), identifies boards from partial panels, recalls cells without touching, and selects doorways. Start a session using [marie/README.md](marie/README.md), and run `python3 tests/thermal_fields.py` and `node tests/thermal_fields.mjs` to verify all 500 packed thermal cells.
