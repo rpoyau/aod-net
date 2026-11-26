@@ -1,0 +1,140 @@
+use aod::core:
+    concat_bytes, contains, fold, len, push, range_seq, ratio, select, set_at, settle, t1
+
+use aod::sys:
+    accept_stream, cli_args, read_stream_frame, stream_local_addr, write_stream_bytes, write_stream_frame
+
+use stdlib::aod::net:
+    DuonicPulse, DuonicWirePacket, MotorSlot, admit_sensor_pulse, decode_duonic_packet, encode_duonic_packet, measure_cross_return, select_motor_contact
+
+struct BusNet:
+    cut: int
+    episodes: int
+    sensed_flux: ratio
+    totals: [int]
+
+struct ClientState:
+    active: bool
+    halt_server: bool
+    turns: int
+    net: BusNet
+
+struct BuildSlotsAcc:
+    signals: [t1]
+    totals: [int]
+    slots: [MotorSlot]
+
+dec build_slot_i:
+    (acc: BuildSlotsAcc, i: int) -> BuildSlotsAcc:
+        let adm = (acc.signals[i] == 0t)
+        let w = ratio(acc.totals[i], 1)
+        return BuildSlotsAcc(acc.signals, acc.totals, push(acc.slots, MotorSlot(i, adm, 1, w)))
+
+dec handle_sensor_frame:
+    (st: ClientState, pkt: DuonicWirePacket) -> ClientState:
+        let n_slots = len(st.net.totals)
+        let valid_len = (len(pkt.signals) == n_slots)
+        return select(valid_len, actuate_from_sensor(st, pkt), reject_frame(st))
+
+dec actuate_from_sensor:
+    (st: ClientState, pkt: DuonicWirePacket) -> ClientState:
+        let cur = admit_sensor_pulse(DuonicPulse(pkt.channel, pkt.sigma, 3, 21, 9, 1/1r))
+        let empty_s: [MotorSlot] = []
+        let built = fold(range_seq(0, len(st.net.totals)), BuildSlotsAcc(pkt.signals, st.net.totals, empty_s), build_slot_i)
+        let m = select_motor_contact(built.slots, 1/1r, 1/1r)
+        let changed_t = select(m.changed_by_carriage, 1t, 0t)
+        let reply = DuonicWirePacket(2, (st.net.cut + 1), m.selected_slot, m.actuated_sigma, [changed_t], m.actuated_current)
+        let _w = write_stream_frame(b"/net/bus", encode_duonic_packet(reply))
+        let next_net = BusNet((st.net.cut + 1), st.net.episodes, (st.net.sensed_flux + cur.sadar_flux), st.net.totals)
+        return ClientState(true, false, (st.turns + 1), next_net)
+
+struct TermCarryAcc:
+    signals: [t1]
+    pulse: t1
+    totals: [int]
+
+dec apply_term_i:
+    (acc: TermCarryAcc, i: int) -> TermCarryAcc:
+        let cr = measure_cross_return(acc.signals[i], acc.pulse)
+        let delta = select((acc.signals[i] == 0t), 0, select((acc.signals[i] == acc.pulse), cr.deficit, -2))
+        return TermCarryAcc(acc.signals, acc.pulse, set_at(acc.totals, i, (acc.totals[i] + delta)))
+
+dec handle_terminal_frame:
+    (st: ClientState, pkt: DuonicWirePacket) -> ClientState:
+        let n_slots = len(st.net.totals)
+        let valid_len = (len(pkt.signals) == n_slots)
+        return select(valid_len, commit_terminal_pulse(st, pkt), reject_frame(st))
+
+dec commit_terminal_pulse:
+    (st: ClientState, pkt: DuonicWirePacket) -> ClientState:
+        let upd = fold(range_seq(0, len(st.net.totals)), TermCarryAcc(pkt.signals, pkt.sigma, st.net.totals), apply_term_i)
+        let next_ep = (st.net.episodes + 1)
+        let ack = DuonicWirePacket(3, (st.net.cut + 1), next_ep, pkt.sigma, [1t], st.net.sensed_flux)
+        let _w = write_stream_frame(b"/net/bus", encode_duonic_packet(ack))
+        let next_net = BusNet((st.net.cut + 1), next_ep, st.net.sensed_flux, upd.totals)
+        return ClientState(true, false, (st.turns + 1), next_net)
+
+dec reject_frame:
+    (st: ClientState) -> ClientState:
+        let err_pkt = DuonicWirePacket(255, st.net.cut, -1, -1t, [-1t], 0/1r)
+        let _w = write_stream_frame(b"/net/bus", encode_duonic_packet(err_pkt))
+        return ClientState(true, false, (st.turns + 1), st.net)
+
+dec route_packet:
+    (st: ClientState, pkt: DuonicWirePacket) where (pkt.kind == 0) -> ClientState:
+        let bye = DuonicWirePacket(0, st.net.cut, st.net.episodes, 0t, [0t], st.net.sensed_flux)
+        let _w = write_stream_frame(b"/net/bus", encode_duonic_packet(bye))
+        return ClientState(false, true, (st.turns + 1), st.net)
+    (st: ClientState, pkt: DuonicWirePacket) where (pkt.kind == 1) -> ClientState:
+        return handle_sensor_frame(st, pkt)
+    (st: ClientState, pkt: DuonicWirePacket) where (pkt.kind == 3) -> ClientState:
+        return handle_terminal_frame(st, pkt)
+    (st: ClientState, _: DuonicWirePacket) -> ClientState:
+        return reject_frame(st)
+
+dec step_client:
+    (st: ClientState) where not st.active -> ClientState:
+        return st
+    (st: ClientState) -> ClientState:
+        let (status, raw) = read_stream_frame(b"/net/bus", 8192)
+        return select((status == 0t), ClientState(false, st.halt_server, st.turns, st.net), select((status == -1t), reject_frame(st), decode_and_route(st, raw)))
+
+dec decode_and_route:
+    (st: ClientState, raw: bytes) -> ClientState:
+        let (ok, pkt) = decode_duonic_packet(raw)
+        return select(ok, route_packet(st, pkt), reject_frame(st))
+
+struct BusServer:
+    listening: bool
+    keep_alive: bool
+    clients: int
+    net: BusNet
+
+dec step_server:
+    (srv: BusServer) where not srv.listening -> BusServer:
+        return srv
+    (srv: BusServer) -> BusServer:
+        let ok = accept_stream(b"/net/bus")
+        return select(not ok, BusServer(false, srv.keep_alive, srv.clients, srv.net), serve_one_client(srv))
+
+dec serve_one_client:
+    (srv: BusServer) -> BusServer:
+        let fin = settle(ClientState(true, false, 0, srv.net), 100000, step_client)
+        let stay = (srv.keep_alive and not fin.halt_server)
+        return BusServer(stay, srv.keep_alive, (srv.clients + 1), fin.net)
+
+dec maybe_emit_addr:
+    (true: bool) -> int:
+        let addr = stream_local_addr(b"/net/bus")
+        return write_stream_bytes(b"/dev/addr", concat_bytes(addr, b"\n"))
+    (false: bool) -> int:
+        return 0
+
+dec main:
+    () -> ():
+        let args = cli_args()
+        let keep_alive = contains(args, b"--keep-alive")
+        let report_addr = contains(args, b"--emit-addr")
+        let _a = maybe_emit_addr(report_addr)
+        let init_net = BusNet(0, 0, 0/1r, [0, 0, 0, 0])
+        let _fin = settle(BusServer(true, keep_alive, 0, init_net), 10000, step_server)

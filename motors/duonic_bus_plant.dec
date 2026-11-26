@@ -1,0 +1,63 @@
+use aod::core:
+    contains, fold, range_seq, select, set_at, t1
+
+use aod::sys:
+    cli_args, read_stream_frame, write_stream_frame
+
+use stdlib::aod::net:
+    DuonicWirePacket, decode_duonic_packet, encode_duonic_packet
+
+struct PlantState:
+    cut: int
+    hits: int
+    changed_count: int
+    last_motor: int
+
+dec step_plant_episode:
+    (st: PlantState, ep: int) -> PlantState:
+        let adm_mask = select(((ep % 2) == 1), [0t, 1t, 0t, 0t], [0t, 0t, 0t, 0t])
+        let sensor_pkt = DuonicWirePacket(1, st.cut, (ep % 4), 1t, adm_mask, 0/1r)
+        let _w1 = write_stream_frame(b"/net/bus", encode_duonic_packet(sensor_pkt))
+        let (s1, raw1) = read_stream_frame(b"/net/bus", 8192)
+        assert (s1 == 1t)
+        let (ok1, mot) = decode_duonic_packet(raw1)
+        assert (ok1 and (mot.kind == 2))
+        let chosen = mot.channel
+        assert ((chosen >= 0) and (chosen < 4))
+        assert (adm_mask[chosen] == 0t)
+        let base_marks = [0t, 0t, 0t, 0t]
+        let hit = (chosen == 3)
+        let marks = set_at(base_marks, chosen, select(hit, 1t, -1t))
+        let term_pkt = DuonicWirePacket(3, (st.cut + 2), ep, 1t, marks, 0/1r)
+        let _w2 = write_stream_frame(b"/net/bus", encode_duonic_packet(term_pkt))
+        let (s2, raw2) = read_stream_frame(b"/net/bus", 8192)
+        assert (s2 == 1t)
+        let (ok2, ack) = decode_duonic_packet(raw2)
+        assert (ok2 and (ack.kind == 3))
+        return PlantState((st.cut + 3), (st.hits + select(hit, 1, 0)), (st.changed_count + select((mot.signals[0] == 1t), 1, 0)), chosen)
+
+dec maybe_send_halt:
+    (true: bool, cut: int) -> int:
+        let halt = DuonicWirePacket(0, cut, 0, 0t, [0t], 0/1r)
+        let _w = write_stream_frame(b"/net/bus", encode_duonic_packet(halt))
+        let (s, raw) = read_stream_frame(b"/net/bus", 8192)
+        assert (s == 1t)
+        let (ok, bye) = decode_duonic_packet(raw)
+        assert (ok and (bye.kind == 0))
+        return bye.channel
+    (false: bool, _: int) -> int:
+        return 0
+
+dec main:
+    () -> int:
+        let args = cli_args()
+        let send_halt = contains(args, b"--halt-after")
+        let fin = fold(range_seq(0, 8), PlantState(0, 0, 0, -1), step_plant_episode)
+        let _closed = maybe_send_halt(send_halt, fin.cut)
+        assert (fin.last_motor == 3)
+        assert (fin.hits >= 5)
+        assert (fin.changed_count >= 5)
+        emit fin.last_motor
+        emit fin.hits
+        emit fin.changed_count
+        return 0

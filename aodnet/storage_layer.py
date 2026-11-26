@@ -1,64 +1,94 @@
 from __future__ import annotations
-import time, struct
+
 import contextlib
-import rocksdbpy
-from rocksdbpy import Option, WriteBatch, open as open_db, open_default, open_with_ttl
+from pathlib import Path
+import sqlite3
+import struct
 
-# -----------------------------------------------------------------------------
-# Helpers
-# -----------------------------------------------------------------------------
-def now_ms() -> int:
-    return int(time.time() * 1000)
+try:
+    import rocksdbpy
+    from rocksdbpy import Option, WriteBatch, open as open_db, open_default, open_with_ttl
+except ImportError:  # pragma: no cover - stdlib sqlite3 persistence fallback
+    rocksdbpy = None
+    Option = WriteBatch = open_db = open_default = open_with_ttl = None
 
-# eviction thresholds (ms)
-N_HOT  = 4_000
+from .packed import pack_ratio, unpack_ratio
+
+# Integer cut eviction thresholds (AOD cut-indexed retention; zero wall-clock `time.time()`)
+N_HOT = 4_000
 N_WARM = 60_000
 
-# -----------------------------------------------------------------------------
-# Low-level DB wrapper with context manager (rocksdbpy)
-# -----------------------------------------------------------------------------
+
 class StorageDB(contextlib.AbstractContextManager):
     """
-    Wraps a rocksdbpy handle, ensuring .close() on exit.
-    Exposes .put(k,v), .get(k), .delete(k), and .write(batch).
+    Wraps a rocksdbpy handle when installed, or falls back to stdlib sqlite3
+    key-value persistence on disk when rocksdbpy is absent.
+    Exposes .put(k, v), .get(k), .delete(k), and .close().
     """
-    def __init__(self, path: str,
-                 ttl: int | None = None,
-                 opts: Option | None = None):
-        # build options if not provided
-        if opts is None:
-            opts = Option()
-            opts.create_if_missing(True)
 
-        # open based on ttl or default
-        if ttl is not None:
-            self._db = open_with_ttl(path, ttl, opts)
+    def __init__(self, path: str, ttl: int | None = None, opts=None):
+        self._sqlite: sqlite3.Connection | None = None
+        self._db = None
+        if rocksdbpy is not None:
+            if opts is None:
+                opts = Option()
+                opts.create_if_missing(True)
+            if ttl is not None:
+                self._db = open_with_ttl(path, ttl, opts)
+            else:
+                try:
+                    self._db = open_db(path, opts)
+                except AttributeError:
+                    self._db = open_default(path)
         else:
-            # prefer explicit open, fallback to default
-            try:
-                self._db = open_db(path, opts)
-            except AttributeError:
-                self._db = open_default(path)
+            db_dir = Path(path)
+            db_dir.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(db_dir / "edges.sqlite3"))
+            conn.execute("CREATE TABLE IF NOT EXISTS kv (k BLOB PRIMARY KEY, v BLOB NOT NULL)")
+            conn.commit()
+            self._sqlite = conn
 
     def put(self, key: bytes, val: bytes):
+        if self._sqlite is not None:
+            self._sqlite.execute(
+                "INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                (sqlite3.Binary(key), sqlite3.Binary(val)),
+            )
+            self._sqlite.commit()
+            return
         batch = WriteBatch()
         batch.add(key, val)
         self._db.write(batch)
 
     def get(self, key: bytes) -> bytes | None:
+        if self._sqlite is not None:
+            row = self._sqlite.execute("SELECT v FROM kv WHERE k = ?", (sqlite3.Binary(key),)).fetchone()
+            return bytes(row[0]) if row is not None else None
         return self._db.get(key)
 
     def delete(self, key: bytes):
+        if self._sqlite is not None:
+            self._sqlite.execute("DELETE FROM kv WHERE k = ?", (sqlite3.Binary(key),))
+            self._sqlite.commit()
+            return
         self._db.delete(key)
 
-    def write(self, batch: WriteBatch):
-        self._db.write(batch)
+    def write(self, batch):
+        if self._db is not None:
+            self._db.write(batch)
 
     def close(self):
-        try:
-            self._db.close()
-        except Exception:
-            pass  # some builds no-op
+        if self._sqlite is not None:
+            try:
+                self._sqlite.close()
+            finally:
+                self._sqlite = None
+            return
+        if self._db is not None:
+            try:
+                self._db.close()
+            except Exception:
+                pass
 
     def __enter__(self):
         return self
@@ -66,33 +96,40 @@ class StorageDB(contextlib.AbstractContextManager):
     def __exit__(self, exc_type, exc, tb):
         self.close()
 
-# -----------------------------------------------------------------------------
-# PageCache: three-tier with context manager
-# -----------------------------------------------------------------------------
+
 class PageCache(contextlib.AbstractContextManager):
     """
-    Tiered cache: GPU dict → RAM dict → StorageDB (SSD).
-    On __exit__, closes the underlying DB.
+    Three-tier cut-indexed cache: GPU dict -> RAM dict -> StorageDB (SSD).
+    Uses monotonic integer cuts rather than wall-clock timestamps.
     """
-    def __init__(self, ssd_path: str,
-                 gpu_cap: int = 600_000,
-                 ram_cap: int = 2_000_000,
-                 ttl: int | None = None):
-        # open SSD tier
-        self._dbwrapper = StorageDB(ssd_path, ttl=ttl)
-        print(f"[PageCache] rocksdbpy SSD open at {ssd_path}")
 
-        self.gpu      = {i: (b'', now_ms()) for i in range(64)}
-        self.ram      = {}
-        self.gpu_cap  = gpu_cap
-        self.ram_cap  = ram_cap
+    def __init__(
+        self,
+        ssd_path: str,
+        gpu_cap: int = 600_000,
+        ram_cap: int = 2_000_000,
+        ttl: int | None = None,
+    ):
+        self._dbwrapper = StorageDB(ssd_path, ttl=ttl)
+        backend_name = "rocksdbpy" if rocksdbpy is not None else "sqlite3"
+        print(f"[PageCache] {backend_name} SSD open at {ssd_path}")
+
+        self._cut = 0
+        self.gpu = {i: (b"", 0) for i in range(64)}
+        self.ram = {}
+        self.gpu_cap = gpu_cap
+        self.ram_cap = ram_cap
+
+    def _next_cut(self) -> int:
+        self._cut += 1
+        return self._cut
 
     def touch_gpu(self, eid: int, blob: bytes | None = None):
-        prev = self.gpu.get(eid, (b'', 0))[0]
-        self.gpu[eid] = (blob if blob is not None else prev, now_ms())
+        prev = self.gpu.get(eid, (b"", 0))[0]
+        self.gpu[eid] = (blob if blob is not None else prev, self._next_cut())
 
     def fetch(self, eid: int) -> bytes | None:
-        """Get payload from GPU→RAM→SSD."""
+        """Get payload from GPU->RAM->SSD."""
         if eid in self.gpu:
             self.touch_gpu(eid)
             return self.gpu[eid][0]
@@ -102,7 +139,7 @@ class PageCache(contextlib.AbstractContextManager):
             self.touch_gpu(eid, blob)
             return blob
 
-        key = eid.to_bytes(8, 'little')
+        key = eid.to_bytes(8, "little")
         blob = self._dbwrapper.get(key)
         if blob is not None:
             self.touch_gpu(eid, blob)
@@ -111,30 +148,37 @@ class PageCache(contextlib.AbstractContextManager):
     def put(self, eid: int, blob: bytes):
         """Write into GPU & RAM & SSD."""
         self.touch_gpu(eid, blob)
-        self.ram[eid] = (blob, now_ms())
-        key = eid.to_bytes(8, 'little')
+        self.ram[eid] = (blob, self._cut)
+        key = eid.to_bytes(8, "little")
         self._dbwrapper.put(key, blob)
 
-    pack   = staticmethod(lambda i1,i2,w: struct.pack('<IIe', i1,i2,w))
-    unpack = staticmethod(lambda blob: struct.unpack('<IIe', blob))
+    @staticmethod
+    def pack(i1, i2, w):
+        return struct.pack("<II", i1, i2) + b"R1" + pack_ratio(w)
+
+    @staticmethod
+    def unpack(blob):
+        if len(blob) == 10:
+            return struct.unpack("<IIe", blob)
+        if len(blob) < 11 or blob[8:10] != b"R1":
+            raise ValueError("unknown edge record")
+        i1, i2 = struct.unpack_from("<II", blob)
+        return i1, i2, unpack_ratio(blob[10:])
 
     def evict(self, hot: int = N_HOT, warm: int = N_WARM):
-        """Demote stale GPU→RAM and RAM→SSD entries."""
-        now = now_ms()
-        # GPU → RAM
-        for eid,(blob,t) in list(self.gpu.items()):
-            if now - t > hot or len(self.gpu) > self.gpu_cap:
-                self.ram[eid] = (blob, t)
+        """Demote stale GPU->RAM and RAM->SSD entries by integer cut age."""
+        cut = self._next_cut()
+        for eid, (blob, c_i) in list(self.gpu.items()):
+            if cut - c_i > hot or len(self.gpu) > self.gpu_cap:
+                self.ram[eid] = (blob, c_i)
                 self.gpu.pop(eid, None)
-        # RAM → SSD
-        for eid,(blob,t) in list(self.ram.items()):
-            if now - t > warm or len(self.ram) > self.ram_cap:
-                key = eid.to_bytes(8, 'little')
+        for eid, (blob, c_i) in list(self.ram.items()):
+            if cut - c_i > warm or len(self.ram) > self.ram_cap:
+                key = eid.to_bytes(8, "little")
                 self._dbwrapper.put(key, blob)
                 self.ram.pop(eid, None)
 
     def close(self):
-        """Explicit close (also on context exit)."""
         self._dbwrapper.close()
 
     def __enter__(self):

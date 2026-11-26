@@ -1,0 +1,35 @@
+use aod::core:
+    fold, range_seq
+
+use net:
+    Net, net_init, net_move, net_next
+
+dec live_ply:
+    (n: Net, _: int) where (n.outcome == 2) -> Net:
+        let after = net_move(n)
+        emit after.last
+        return after
+    (n: Net, _: int) -> Net:
+        return n
+
+dec opening:
+    (n: Net, 0: int) -> Net:
+        return n
+    (n: Net, _: int) -> Net:
+        return net_next(n)
+
+dec play_game:
+    (n: Net, number: int) -> Net:
+        let start = opening(n, number)
+        assert (start.completed == number)
+        let finish = fold(range_seq(0, 9), start, live_ply)
+        assert ((finish.completed == (number + 1)) and (finish.outcome != 2))
+        emit -10
+        emit finish.outcome
+        return finish
+
+dec main:
+    () -> int:
+        let last = fold(range_seq(0, 128), net_init(), play_game)
+        assert (last.completed == 128)
+        return 0

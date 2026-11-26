@@ -1,0 +1,141 @@
+use aod::core:
+    concat_bytes, contains, fold, len, push, select, settle
+
+use aod::sys:
+    accept_stream, cli_args, read_stream_line, write_stream_bytes
+
+use gate::net_try_door
+
+use net:
+    Net, net_init, net_stats, net_try_name, net_try_observe, net_try_query
+
+use stdlib::aod::net:
+    format_ok_ints, parse_i64_bytes, parse_i64_csv, split_ascii_words
+
+struct MarieSession:
+    active: bool
+    quit_requested: bool
+    turns: int
+    net: Net
+
+dec reply_ints_or_err:
+    (st: MarieSession, ok: bool, vals: [int], err_msg: bytes) -> MarieSession:
+        let out = select(ok, format_ok_ints(vals), err_msg)
+        let _w = write_stream_bytes(b"/net/bus", out)
+        return MarieSession(true, false, (st.turns + 1), st.net)
+
+dec handle_teach:
+    (st: MarieSession, cue_t: bytes, cell_t: bytes, label_t: bytes) -> MarieSession:
+        let (ok1, cue) = parse_i64_bytes(cue_t)
+        let (ok2, cell) = parse_i64_bytes(cell_t)
+        let (ok3, label) = parse_i64_bytes(label_t)
+        let ok_nums = ((ok1 and ok2) and ok3)
+        let (ok_obs, after) = select(ok_nums, net_try_observe(st.net, cue, cell, label), (false, st.net))
+        let out = select(ok_obs, b"OK\n", b"ERR invalid_teach\n")
+        let _w = write_stream_bytes(b"/net/bus", out)
+        return MarieSession(true, false, (st.turns + 1), select(ok_obs, after, st.net))
+
+dec handle_read:
+    (st: MarieSession, cue_t: bytes, cell_t: bytes, mode_t: bytes) -> MarieSession:
+        let (ok1, cue) = parse_i64_bytes(cue_t)
+        let (ok2, cell) = parse_i64_bytes(cell_t)
+        let (ok3, mode) = parse_i64_bytes(mode_t)
+        let ok_nums = ((ok1 and ok2) and ok3)
+        let empty_v: [int] = []
+        let (ok_q, res) = select(ok_nums, net_try_query(st.net, cue, cell, mode), (false, empty_v))
+        return reply_ints_or_err(st, ok_q, res, b"ERR invalid_read\n")
+
+dec handle_door:
+    (st: MarieSession, cue_t: bytes, left_t: bytes, right_t: bytes, mode_t: bytes) -> MarieSession:
+        let (ok1, cue) = parse_i64_bytes(cue_t)
+        let (ok2, left) = parse_i64_bytes(left_t)
+        let (ok3, right) = parse_i64_bytes(right_t)
+        let (ok4, mode) = parse_i64_bytes(mode_t)
+        let ok_nums = (((ok1 and ok2) and ok3) and ok4)
+        let empty_v: [int] = []
+        let (ok_d, res) = select(ok_nums, net_try_door(st.net, cue, left, right, mode), (false, empty_v))
+        return reply_ints_or_err(st, ok_d, res, b"ERR invalid_door\n")
+
+dec handle_name:
+    (st: MarieSession, cues_t: bytes, cells_t: bytes, labels_t: bytes) -> MarieSession:
+        let (ok1, cues) = parse_i64_csv(cues_t, 128)
+        let (ok2, cells) = parse_i64_csv(cells_t, 128)
+        let (ok3, labels) = parse_i64_csv(labels_t, 128)
+        let ok_lists = ((ok1 and ok2) and ok3)
+        let empty_v: [int] = []
+        let (ok_n, res) = select(ok_lists, net_try_name(st.net, cues, cells, labels), (false, empty_v))
+        return reply_ints_or_err(st, ok_n, res, b"ERR invalid_name\n")
+
+dec dispatch_marie:
+    (st: MarieSession, words: [bytes]) where (words == [b"quit"]) -> MarieSession:
+        let _w = write_stream_bytes(b"/net/bus", b"BYE\n")
+        return MarieSession(false, true, (st.turns + 1), st.net)
+    (st: MarieSession, words: [bytes]) where (words == [b"stats"]) -> MarieSession:
+        return reply_ints_or_err(st, true, net_stats(st.net), b"ERR stats\n")
+    (st: MarieSession, words: [bytes]) where ((len(words) == 4) and (words[0] == b"teach")) -> MarieSession:
+        return handle_teach(st, words[1], words[2], words[3])
+    (st: MarieSession, words: [bytes]) where ((len(words) == 4) and (words[0] == b"read")) -> MarieSession:
+        return handle_read(st, words[1], words[2], words[3])
+    (st: MarieSession, words: [bytes]) where ((len(words) == 5) and (words[0] == b"door")) -> MarieSession:
+        return handle_door(st, words[1], words[2], words[3], words[4])
+    (st: MarieSession, words: [bytes]) where ((len(words) == 4) and (words[0] == b"name")) -> MarieSession:
+        return handle_name(st, words[1], words[2], words[3])
+    (st: MarieSession, _: [bytes]) -> MarieSession:
+        let _w = write_stream_bytes(b"/net/bus", b"ERR expected_teach_read_door_name_stats_or_quit\n")
+        return MarieSession(true, false, (st.turns + 1), st.net)
+
+dec handle_overflow:
+    (st: MarieSession, reason: bytes) -> MarieSession:
+        let _w = write_stream_bytes(b"/net/bus", concat_bytes(b"ERR ", concat_bytes(reason, b"\n")))
+        return MarieSession(true, false, (st.turns + 1), st.net)
+
+dec step_client:
+    (st: MarieSession) where not st.active -> MarieSession:
+        return st
+    (st: MarieSession) -> MarieSession:
+        let (status, line) = read_stream_line(b"/net/bus", 16384)
+        return select((status == 0t), MarieSession(false, st.quit_requested, st.turns, st.net), select((status == -1t), handle_overflow(st, line), dispatch_marie(st, split_ascii_words(line))))
+
+struct MarieServer:
+    listening: bool
+    keep_alive: bool
+    clients_served: int
+    net: Net
+
+dec step_server:
+    (srv: MarieServer) where not srv.listening -> MarieServer:
+        return srv
+    (srv: MarieServer) -> MarieServer:
+        let connected = accept_stream(b"/net/bus")
+        return select(not connected, MarieServer(false, srv.keep_alive, srv.clients_served, srv.net), serve_marie_client(srv))
+
+dec serve_marie_client:
+    (srv: MarieServer) -> MarieServer:
+        let fin = settle(MarieSession(true, false, 0, srv.net), 1000000, step_client)
+        let keep = (srv.keep_alive and not fin.quit_requested)
+        return MarieServer(keep, srv.keep_alive, (srv.clients_served + 1), fin.net)
+
+dec filter_non_flag:
+    (acc: [bytes], arg: bytes) -> [bytes]:
+        return select((arg == b"--keep-alive"), acc, push(acc, arg))
+
+dec parse_capacities:
+    (pos_args: [bytes]) -> (int, int):
+        let n = len(pos_args)
+        return select((n >= 3), parse_tail_pair(pos_args[(n - 2)], pos_args[(n - 1)]), (100, 500))
+
+dec parse_tail_pair:
+    (s_tok: bytes, l_tok: bytes) -> (int, int):
+        let (ok_s, s_val) = parse_i64_bytes(s_tok)
+        let (ok_l, l_val) = parse_i64_bytes(l_tok)
+        assert (((ok_s and ok_l) and (s_val >= 0)) and (l_val >= 0))
+        return (s_val, l_val)
+
+dec main:
+    () -> ():
+        let raw_args = cli_args()
+        let keep_alive = contains(raw_args, b"--keep-alive")
+        let empty_b: [bytes] = []
+        let pos_args = fold(raw_args, empty_b, filter_non_flag)
+        let (shared_cap, local_cap) = parse_capacities(pos_args)
+        let _fin = settle(MarieServer(true, keep_alive, 0, net_init(shared_cap, local_cap)), 10000, step_server)

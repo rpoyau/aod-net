@@ -1,0 +1,89 @@
+use aod::core:
+    concat_bytes, contains, len, select, settle
+
+use aod::sys:
+    accept_stream, cli_args, read_stream_line, write_stream_bytes
+
+use stdlib::aod::net:
+    format_ok_ints, parse_i64_bytes, split_ascii_words
+
+use net:
+    Net, net_init, net_status, net_try_input, net_try_move, net_try_next
+
+struct SessionState:
+    active: bool
+    quit_requested: bool
+    turns: int
+    net: Net
+
+dec reply_transition:
+    (st: SessionState, ok: bool, candidate: Net, commit: bool, err_msg: bytes) -> SessionState:
+        let payload = select(ok, format_ok_ints(net_status(candidate)), err_msg)
+        let _w = write_stream_bytes(b"/net/bus", payload)
+        let next_net = select((ok and commit), candidate, st.net)
+        return SessionState(true, false, (st.turns + 1), next_net)
+
+dec handle_play_or_peek:
+    (st: SessionState, cell_tok: bytes, commit: bool) -> SessionState:
+        let (ok_num, cell) = parse_i64_bytes(cell_tok)
+        let (ok_tr, cand) = select(ok_num, net_try_input(st.net, cell), (false, st.net))
+        let err_msg = select(ok_num, b"ERR illegal_move\n", b"ERR play_expects_integer\n")
+        return reply_transition(st, ok_tr, cand, commit, err_msg)
+
+dec dispatch_command:
+    (st: SessionState, words: [bytes]) where (words == [b"quit"]) -> SessionState:
+        let _w = write_stream_bytes(b"/net/bus", b"BYE\n")
+        return SessionState(false, true, (st.turns + 1), st.net)
+    (st: SessionState, words: [bytes]) where (words == [b"status"]) -> SessionState:
+        let _w = write_stream_bytes(b"/net/bus", format_ok_ints(net_status(st.net)))
+        return SessionState(true, false, (st.turns + 1), st.net)
+    (st: SessionState, words: [bytes]) where (words == [b"move"]) -> SessionState:
+        let (ok, cand) = net_try_move(st.net)
+        return reply_transition(st, ok, cand, true, b"ERR game_not_active\n")
+    (st: SessionState, words: [bytes]) where (words == [b"next"]) -> SessionState:
+        let (ok, cand) = net_try_next(st.net)
+        return reply_transition(st, ok, cand, true, b"ERR game_still_active\n")
+    (st: SessionState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"play")) -> SessionState:
+        return handle_play_or_peek(st, words[1], true)
+    (st: SessionState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"peek")) -> SessionState:
+        return handle_play_or_peek(st, words[1], false)
+    (st: SessionState, _: [bytes]) -> SessionState:
+        let _w = write_stream_bytes(b"/net/bus", b"ERR expected_status_move_next_play_peek_or_quit\n")
+        return SessionState(true, false, (st.turns + 1), st.net)
+
+dec handle_overflow:
+    (st: SessionState, reason: bytes) -> SessionState:
+        let _w = write_stream_bytes(b"/net/bus", concat_bytes(b"ERR ", concat_bytes(reason, b"\n")))
+        return SessionState(true, false, (st.turns + 1), st.net)
+
+dec step_client:
+    (st: SessionState) where not st.active -> SessionState:
+        return st
+    (st: SessionState) -> SessionState:
+        let (status, line) = read_stream_line(b"/net/bus", 16384)
+        return select((status == 0t), SessionState(false, st.quit_requested, st.turns, st.net), select((status == -1t), handle_overflow(st, line), dispatch_command(st, split_ascii_words(line))))
+
+struct ServerState:
+    listening: bool
+    keep_alive: bool
+    clients_served: int
+    net: Net
+
+dec step_server:
+    (srv: ServerState) where not srv.listening -> ServerState:
+        return srv
+    (srv: ServerState) -> ServerState:
+        let connected = accept_stream(b"/net/bus")
+        return select(not connected, ServerState(false, srv.keep_alive, srv.clients_served, srv.net), serve_accepted_client(srv))
+
+dec serve_accepted_client:
+    (srv: ServerState) -> ServerState:
+        let fin = settle(SessionState(true, false, 0, srv.net), 1000000, step_client)
+        let keep = (srv.keep_alive and not fin.quit_requested)
+        return ServerState(keep, srv.keep_alive, (srv.clients_served + 1), fin.net)
+
+dec main:
+    () -> ():
+        let args = cli_args()
+        let keep_alive = contains(args, b"--keep-alive")
+        let _fin = settle(ServerState(true, keep_alive, 0, net_init()), 10000, step_server)

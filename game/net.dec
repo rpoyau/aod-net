@@ -1,0 +1,153 @@
+use aod::core:
+    fold, int, push, range_seq, ratio, select, set_at, t1
+
+use stdlib::aod::net:
+    CrossReturnReceipt, MotorDecision, MotorSlot, measure_cross_return, select_motor_contact
+
+struct Receipt:
+    cut: int
+    board: [t1]
+    pulse: t1
+    contacts: [CrossReturnReceipt]
+
+struct Net:
+    completed: int
+    ply: int
+    side: t1
+    outcome: int
+    last: int
+    board: [t1]
+    cut: int
+    receipt: Receipt
+    totals: [int]
+
+dec blank:
+    () -> [t1]:
+        return [0t, 0t, 0t, 0t, 0t, 0t, 0t, 0t, 0t]
+
+struct ContactScan:
+    board: [t1]
+    pulse: t1
+    contacts: [CrossReturnReceipt]
+
+dec measure_cell:
+    (scan: ContactScan, i: int) -> ContactScan:
+        let c = measure_cross_return(scan.board[i], scan.pulse)
+        return ContactScan(scan.board, scan.pulse, set_at(scan.contacts, i, c))
+
+dec make_receipt:
+    (cut: int, board: [t1], pulse: t1) -> Receipt:
+        let z = CrossReturnReceipt(0, 0, 0, 0, 0)
+        let initial = [z, z, z, z, z, z, z, z, z]
+        let scan = fold(range_seq(0, 9), ContactScan(board, pulse, initial), measure_cell)
+        return Receipt(cut, board, pulse, scan.contacts)
+
+struct CarryScan:
+    receipt: Receipt
+    totals: [int]
+
+dec add_terminal_contact:
+    (s: CarryScan, i: int) -> CarryScan:
+        let total = (s.totals[i] + s.receipt.contacts[i].residual)
+        return CarryScan(s.receipt, set_at(s.totals, i, total))
+
+dec net_init:
+    () -> Net:
+        return Net(0, 0, 1t, 2, -1, blank(), 0, make_receipt(-1, blank(), 0t), [0, 0, 0, 0, 0, 0, 0, 0, 0])
+
+dec aligned:
+    (board: [t1], i: int, j: int, k: int) -> bool:
+        return (((board[i] != 0t) and (board[i] == board[j])) and (board[i] == board[k]))
+
+dec won:
+    (board: [t1]) -> bool:
+        let rows = ((aligned(board, 0, 1, 2) or aligned(board, 3, 4, 5)) or aligned(board, 6, 7, 8))
+        let cols = ((aligned(board, 0, 3, 6) or aligned(board, 1, 4, 7)) or aligned(board, 2, 5, 8))
+        return (((rows or cols) or aligned(board, 0, 4, 8)) or aligned(board, 2, 4, 6))
+
+struct SlotBuildAcc:
+    n: Net
+    slots: [MotorSlot]
+
+dec append_board_slot:
+    (acc: SlotBuildAcc, i: int) -> SlotBuildAcc:
+        let adm = ((acc.n.outcome == 2) and (acc.n.board[i] == 0t))
+        let slot = MotorSlot(i, adm, 1, ratio(acc.n.totals[i], 1))
+        return SlotBuildAcc(acc.n, push(acc.slots, slot))
+
+dec motor_decision:
+    (n: Net) -> MotorDecision:
+        assert select((n.outcome == 2), (n.receipt.cut < n.cut), (n.receipt.cut <= n.cut))
+        let empty_slots: [MotorSlot] = []
+        let built = fold(range_seq(0, 9), SlotBuildAcc(n, empty_slots), append_board_slot)
+        return select_motor_contact(built.slots, 1/1r, 1/1r)
+
+dec motor:
+    (n: Net, _: int) where (n.outcome != 2) -> int:
+        return -1
+    (n: Net, 0: int) -> int:
+        return motor_decision(n).removed_slot
+    (n: Net, _: int) -> int:
+        return motor_decision(n).selected_slot
+
+dec commit_board:
+    (n: Net, 2: int, board: [t1], cell: int) -> Net:
+        return Net(n.completed, (n.ply + 1), -n.side, 2, cell, board, (n.cut + 1), n.receipt, n.totals)
+    (n: Net, outcome: int, board: [t1], cell: int) -> Net:
+        let receipt = make_receipt((n.cut + 1), board, t1(outcome))
+        let carry = fold(range_seq(0, 9), CarryScan(receipt, n.totals), add_terminal_contact)
+        return Net((n.completed + 1), (n.ply + 1), -n.side, outcome, cell, board, (n.cut + 1), receipt, carry.totals)
+
+dec net_try_input:
+    (n: Net, cell: int) -> (bool, Net):
+        let legal = (((n.outcome == 2) and (cell >= 0)) and (cell < 9))
+        let empty_cell = select(legal, (n.board[cell] == 0t), false)
+        return select(empty_cell, apply_valid_input(n, cell), (false, n))
+
+dec apply_valid_input:
+    (n: Net, cell: int) -> (bool, Net):
+        let board = set_at(n.board, cell, n.side)
+        let outcome = select(won(board), int(n.side), select((n.ply == 8), 0, 2))
+        return (true, commit_board(n, outcome, board, cell))
+
+dec net_input:
+    (n: Net, cell: int) -> Net:
+        let (ok, after) = net_try_input(n, cell)
+        assert ok
+        return after
+
+dec net_try_move:
+    (n: Net) -> (bool, Net):
+        return select((n.outcome == 2), net_try_input(n, motor(n, 1)), (false, n))
+
+dec net_move:
+    (n: Net) -> Net:
+        let (ok, after) = net_try_move(n)
+        assert ok
+        return after
+
+dec net_try_next:
+    (n: Net) -> (bool, Net):
+        return select((n.outcome != 2), (true, Net(n.completed, 0, 1t, 2, -1, blank(), (n.cut + 1), n.receipt, n.totals)), (false, n))
+
+dec net_next:
+    (n: Net) -> Net:
+        let (ok, after) = net_try_next(n)
+        assert ok
+        return after
+
+dec net_status:
+    (n: Net) -> [int]:
+        let t = n.totals
+        let r = n.receipt
+        let c = r.contacts
+        let b = n.board
+        let a = r.board
+        let dec_m = motor_decision(n)
+        assert (dec_m.selected_slot == dec_m.restored_slot)
+        return [n.completed, n.ply, int(n.side), n.outcome, n.last, dec_m.selected_slot, dec_m.removed_slot, dec_m.restored_slot, int(b[0]), int(b[1]), int(b[2]), int(b[3]), int(b[4]), int(b[5]), int(b[6]), int(b[7]), int(b[8]), c[0].residual, c[1].residual, c[2].residual, c[3].residual, c[4].residual, c[5].residual, c[6].residual, c[7].residual, c[8].residual, r.cut, n.cut, int(a[0]), int(a[1]), int(a[2]), int(a[3]), int(a[4]), int(a[5]), int(a[6]), int(a[7]), int(a[8]), int(r.pulse), c[0].isolated_mark, c[1].isolated_mark, c[2].isolated_mark, c[3].isolated_mark, c[4].isolated_mark, c[5].isolated_mark, c[6].isolated_mark, c[7].isolated_mark, c[8].isolated_mark, c[0].isolated_pulse, c[1].isolated_pulse, c[2].isolated_pulse, c[3].isolated_pulse, c[4].isolated_pulse, c[5].isolated_pulse, c[6].isolated_pulse, c[7].isolated_pulse, c[8].isolated_pulse, c[0].joint_return, c[1].joint_return, c[2].joint_return, c[3].joint_return, c[4].joint_return, c[5].joint_return, c[6].joint_return, c[7].joint_return, c[8].joint_return, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8]]
+
+dec main:
+    () -> int:
+        emit net_status(net_init())
+        return 0
