@@ -43,3 +43,17 @@ Each status row stores 74 integers (zero-based offsets):
 ### Exact Trit-Boxed and `DN02` Python codecs (`tests/test_packed.py`)
 
 `aodnet/packed.py` encodes 2-bit balanced trit streams, 8-byte 32-lane Trit-Boxed integers, canonical `[num][11][den]` compact/spilled exact ratios (rejecting IEEE-754 floats at the boundary), and `DN02` init/boundary/motor binary frames. `tests/test_packed.py` verifies all 19,683 3 × 3 boards, exact ratio boundaries, malformed-lane rejections, and all six `aodnet.games.*` Python `NOT-SELF` plants driving `kernel/daemon.dec` over live `DN02` streams.
+
+### Language Cortex (`LCX`) speech grounding (`tests/speech-grounding.mjs`)
+
+```sh
+./net-host/build-lcx.sh "$AOD_DEC" /tmp/aod-lcx
+node tests/speech-grounding.mjs /tmp/aod-lcx /tmp/aod-speech-grounding
+```
+
+Writes `protocol.json`, `utterances.jsonl`, and `summary.json` in the output directory, verifying:
+
+- Pre-teaching `SILENCE` baseline and `"me"` as the retained first non-silent utterance during Hot Mary play (`marie-10x10`, `pilot-17`, `pilot-29`, tiles `0..49`).
+- Held-out Hot Mary (`heldout-43`, `shuffled-43`, tiles `50..99`, renamed player tags) across self-choice + self-HOT, partner-choice + self-HOT, self-choice + peer-HOT, pre-action intention + motor slip, and occluded/ambiguous recipient controls (`unknown` vs. untaught `SILENCE` scored separately).
+- Zero-retraining transfer of the same live `LcxAgent` into Tic-Tac-Toe across renamed player seats, paired self/partner square choices, motor slip, and forged impostor rejection (`teachCount == 0` and unchanged `speechRelations`).
+- Surgical `remove_source 101` (agency) and `remove_source 201` (somatic contact) interventions at the saved pre-Tic-Tac-Toe checkpoint, forged-target restoration rejection, exact restoration recovery, fresh-net (`R = ∅`) control, and a capacity-starved (`speech_cap = 2`) failed-run ablation reporting exact eviction counts and errors.

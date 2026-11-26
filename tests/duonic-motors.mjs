@@ -35,9 +35,12 @@ try {
         "plants/chiral_rotor.dec",
         "plants/threshold.dec",
         "plants/maze.dec",
+        "lcx/transfer.dec",
     ];
     const allDec = [
         "kernel/daemon.dec",
+        "lcx/cortex.dec",
+        "lcx/daemon.dec",
         "game/board.dec",
         "game/net.dec",
         "game/self_play.dec",
@@ -49,7 +52,7 @@ try {
         "plants/bus_multi_plant.dec",
     ];
 
-    // 1. Canonical format + 6-hook native Dec audit across all 14 .dec files in aod-net
+    // 1. Canonical format + 6-hook native Dec audit across all 17 .dec files in aod-net
     for (const rel of allDec) {
         runChecked(aodc, ["fmt", "--check", rel]);
         const audit = JSON.parse(runChecked(aodc, ["audit-dec", "--stdlib", stdlib, "--json", rel]));

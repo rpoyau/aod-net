@@ -50,3 +50,16 @@ Enter `move`, `play 4`, `peek 4`, `status`, `next`, or `quit`. See [tests/README
 ## Hot Mary and two-door crossing (`marie/`)
 
 The Marie game (`marie/net.dec`, `marie/gate.dec`, `marie/daemon.dec`) learns named 10 × 10 thermal fields (`marie/fixtures/fields.t2`, two balanced trits / four bits per cell), identifies boards from partial panels, recalls cells without touching, and selects doorways. Start a session using [marie/README.md](marie/README.md), and run `python3 tests/thermal_fields.py` and `node tests/thermal_fields.mjs` to verify all 500 packed thermal cells.
+
+## Language Cortex (`LCX`) speech grounding across games (`lcx/`)
+
+`lcx/cortex.dec` couples a 100-contact task `OperativeNet` (`admissible: [bool; 100]` spanning 100-tile Hot Mary, 2-door crossings, and 9-square Tic-Tac-Toe without resetting) with an unprivileged 6-slot lexical `OperativeNet` (`0: SILENCE, 1: me, 2: partner, 3: unknown, 4: matched, 5: slipped`).
+
+1. **Pre-execution intention vs. post-execution motor slip:** `lcx_propose_move` commits an `IssuedAction` in $M^C$ and emits a pre-action utterance (`WHO_INTENDED` + `intended_locus`) *before* `NOT-SELF` resolves the move. `lcx_observe_transition` checks `ancestor_action_id` against $M^C$ (rejecting disconnected impostors) and records both `intended_locus` and `realized_locus`, distinguishing intended landing (`matched`) from motor slip (`slipped`).
+2. **Cross-game grounding of `"me"`:** Teaching `"me"` first during Hot Mary play binds agency (`WHO_CHOSE`, source `101`) to $M^C$ efference ancestry and sensation (`WHO_FELT`, source `201`) to admitted `BETWEEN` somatic contact—never to board coordinates or external player IDs. Carrying the same live `LcxAgent` into Tic-Tac-Toe with zero speech teaching preserves `"me"` vs. `"partner"` across renamed seats, held-out squares, and motor slips, while surgical removal (`remove_source 101` / `201`) and exact restoration (`restore_source`) isolate each operative relation independently.
+
+```sh
+"$AODC" run --fuel 100000000 --stdlib "$AOD_DEC/stdlib" lcx/transfer.dec
+./net-host/build-lcx.sh "$AOD_DEC" /tmp/aod-lcx
+node tests/speech-grounding.mjs /tmp/aod-lcx /tmp/aod-speech-grounding
+```
