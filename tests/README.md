@@ -17,8 +17,8 @@ AOD_KERNEL_BIN=/tmp/aod-kernel PYTHONPATH=. python3 -B -m unittest discover -s t
 
 ### Universal `OperativeNet` and `DN02` multi-plant TCP bus (`tests/duonic-motors.mjs`)
 
-1. Runs `aodc fmt --check` and `aodc audit-dec --json` (`6/6` ontological hooks) across all 14 `.dec` files in `kernel/`, `game/`, `marie/`, and `plants/`.
-2. Verifies exact 3-mode output parity (`aodc run`, `aodc jit -O2`, and standalone container-sandboxed `aodc build -O2` ELF) across all five `NOT-SELF` plants (`plants/bounce.dec`, `plants/ballistic.dec`, `plants/chiral_rotor.dec`, `plants/threshold.dec`, `plants/maze.dec`) driven by the unmodified `stdlib::aod::net::OperativeNet`.
+1. Runs `aodc fmt --check` and `aodc audit-dec --json` (`6/6` ontological hooks) across all 23 `.dec` files in `kernel/`, `lcx/`, `boards/`, `game/`, `marie/`, `plants/`, and `session.dec`.
+2. Verifies exact 3-mode output parity (`aodc run`, `aodc jit -O2`, and standalone container-sandboxed `aodc build -O2` ELF) across all five `NOT-SELF` plants (`plants/bounce.dec`, `plants/ballistic.dec`, `plants/chiral_rotor.dec`, `plants/threshold.dec`, `plants/maze.dec`) plus `lcx/transfer.dec`, `lcx/phrase_smoke.dec`, and `boards/smoke_watch.dec`.
 3. Spawns `kernel/daemon.dec` (`--mount tcp-listen:127.0.0.1:0:/net/bus`) across `run`, `jit -O2`, and `aot -O2`, and connects `plants/bus_multi_plant.dec` over loopback TCP to drive both Ballistic Aim (`9/9` late hits) and Corridor Maze (`7/7` optimal exits) on the same unmodified daemon binary.
 
 ### Tic-tac-toe series (`tests/run-series.mjs`)
@@ -57,3 +57,25 @@ Writes `protocol.json`, `utterances.jsonl`, and `summary.json` in the output dir
 - Held-out Hot Mary (`heldout-43`, `shuffled-43`, tiles `50..99`, renamed player tags) across self-choice + self-HOT, partner-choice + self-HOT, self-choice + peer-HOT, pre-action intention + motor slip, and occluded/ambiguous recipient controls (`unknown` vs. untaught `SILENCE` scored separately).
 - Zero-retraining transfer of the same live `LcxAgent` into Tic-Tac-Toe across renamed player seats, paired self/partner square choices, motor slip, and forged impostor rejection (`teachCount == 0` and unchanged `speechRelations`).
 - Surgical `remove_source 101` (agency) and `remove_source 201` (somatic contact) interventions at the saved pre-Tic-Tac-Toe checkpoint, forged-target restoration rejection, exact restoration recovery, fresh-net (`R = ∅`) control, and a capacity-starved (`speech_cap = 2`) failed-run ablation reporting exact eviction counts and errors.
+
+### Live compositional tutor (`tests/live-tutor.mjs`)
+
+```sh
+./net-host/build-session.sh "$AOD_DEC" /tmp/aod-session
+node tests/live-tutor.mjs /tmp/aod-session --verify-all
+node tests/live-tutor.mjs /tmp/aod-session /tmp/tutor-live.json --live
+```
+
+Runs the continuous Stage 1–3 open-session curriculum (`Hot Mary` → 4 `Tic-Tac-Toe` games + cup + withheld `"you left"` → `3 × 3` lamp tutor + `"What is sealed in the box?"` trap) against the native `session.dec` binary across `PromptScoped` (`99/99` accuracy), `AdditiveBag` R01 marginal cross-talk control, modulo-`100` vs. `101` vs. starved-capacity (`cap = 48`) shedding controls, `--blank` (`99/99` `"?"`), and `--permuted` symbol-arbitrariness controls.
+
+### Watch-and-play Chess & Checkers (`tests/watch-chess-checkers.mjs`)
+
+```sh
+node tests/watch-chess-checkers.mjs lesson chess
+node tests/watch-chess-checkers.mjs lesson checkers
+node tests/watch-chess-checkers.mjs /tmp/aod-session watch
+node tests/watch-chess-checkers.mjs /tmp/aod-session contrast
+node tests/watch-chess-checkers.mjs /tmp/aod-session --verify-all
+```
+
+Extends the Stage 1–3 session into Stage 4 (`17` written Chess & Checkers rules, `10` unseen paraphrase quizzes `0/10 → 9/10` in `AdditiveBag` / `0/10 → 10/10` in `PromptScoped`, `24` watched Chess plies + `120` watched Checkers plies across `watch` (`144` moves, `257` occupied addresses), `contrast` (`144` + `106` moves, `329` occupied addresses), `no-watch` (`0` moves), `contrast-scoped`, and `contrast-reverse`, `11` held-out tactical/forced/demonstrator probes, `3` guided verbal self-cueing trials for `"knight"`, `"queen"`, and `"king"` with `actual` / `SILENCE` / `restored` checks, and `4` full games played from the starting board with `MoveMemory` frozen).

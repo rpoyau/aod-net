@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
-    echo "usage: $0 AOD_DEC_CHECKOUT OUTPUT_BINARY [tic-tac-toe|marie|kernel|lcx]" >&2
+    echo "usage: $0 AOD_DEC_CHECKOUT OUTPUT_BINARY [tic-tac-toe|marie|kernel|lcx|session]" >&2
     exit 2
 fi
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -10,6 +10,7 @@ case "${3:-tic-tac-toe}" in
     marie) entry_dec="$repo_root/marie/daemon.dec" ;;
     kernel) entry_dec="$repo_root/kernel/daemon.dec" ;;
     lcx) entry_dec="$repo_root/lcx/daemon.dec" ;;
+    session) entry_dec="$repo_root/session.dec" ;;
     *) echo "unknown application" >&2; exit 2 ;;
 esac
 dec=$(CDPATH= cd -- "$1" && pwd)
@@ -29,6 +30,6 @@ cat > "$out" <<'EOF'
 #!/bin/sh
 self_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 self_base=$(basename -- "$0")
-exec "${self_dir}/${self_base}.elf" --fuel "${AOD_NET_FUEL:-500000000}" --mount "${AOD_NET_MOUNT:-stdio:/net/bus}" -- "$@"
+exec "${self_dir}/${self_base}.elf" --fuel "${AOD_NET_FUEL:-2000000000}" --mount "${AOD_NET_MOUNT:-stdio:/net/bus}" -- "$@"
 EOF
 chmod 0755 "$out"

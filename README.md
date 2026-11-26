@@ -14,7 +14,7 @@ AODC="$AOD_DEC/target/release/aodc"
 
 `kernel/daemon.dec` wraps `stdlib::aod::net::OperativeNet` (`S_k^+ = (X_k, M_k^C, R_k)`) over `/net/bus` using binary `DN02` frames. It contains **zero domain or game rules**:
 
-1. **Factorized state (`OperativeNet`, Main §8):** `PresentCoords` (`X_k`, `P_now(S_k^+) = X_k`), `ClosureMemory` (`M_k^C`, admitted contact prefixes, issued action lineage, and bounded outer-closure windows), and `RetainedRelation` (`R_k`, keyed by `(source_i, motor_slot)` with physical structural removal `map_remove` and finite-capacity endogenous shedding).
+1. **Factorized state (`OperativeNet`, Main §8):** `PresentCoords` (`X_k`, `P_now(S_k^+) = X_k`), `ClosureMemory` (`M_k^C`, admitted contact prefixes, issued action lineage, and bounded outer-closure windows), and `RetainedRelation` (`R_k: [RetainedRelation]` indexed by sorted `KeyIndex` binary search on `(source_i, motor_slot)`, with physical structural removal `remove_source_relations` and finite-capacity endogenous shedding).
 2. **Proprioceptive action-return & outer folding (Manual §00):** Inbound `DuonicBoundaryFrame`s deliver `[DuonicPulse]` sensor contacts, an `admissible: [bool]` motor hinge mask, certified return traversals `y` on the previously issued `action_id` (`r_a = y - u`, strictly enforcing `issue_cut < cut`), and optional `outer_close` window closure (`eq:awareness-carriage`).
 3. **Mindfulness & Operative Self (`DuonicMotorFrame`):** Evaluates rational awareness response with optional reflexive query `q_k = -J_k` (`eq:mindfulness-stability`), computes `actual`, `removed` (`R = ∅`), and `restored` motor choices, and performs per-source structural removal `R_k \ R_{k,i}` to emit the active `operative_sources` set (`I_k^op`) and `SELF` / `BETWEEN` / `NOT-SELF` / `Null` role classification on every cut.
 
@@ -59,7 +59,23 @@ The Marie game (`marie/net.dec`, `marie/gate.dec`, `marie/daemon.dec`) learns na
 2. **Cross-game grounding of `"me"`:** Teaching `"me"` first during Hot Mary play binds agency (`WHO_CHOSE`, source `101`) to $M^C$ efference ancestry and sensation (`WHO_FELT`, source `201`) to admitted `BETWEEN` somatic contact—never to board coordinates or external player IDs. Carrying the same live `LcxAgent` into Tic-Tac-Toe with zero speech teaching preserves `"me"` vs. `"partner"` across renamed seats, held-out squares, and motor slips, while surgical removal (`remove_source 101` / `201`) and exact restoration (`restore_source`) isolate each operative relation independently.
 
 ```sh
-"$AODC" run --fuel 100000000 --stdlib "$AOD_DEC/stdlib" lcx/transfer.dec
+"$AODC" run --fuel 150000000 --stdlib "$AOD_DEC/stdlib" lcx/transfer.dec
 ./net-host/build-lcx.sh "$AOD_DEC" /tmp/aod-lcx
 node tests/speech-grounding.mjs /tmp/aod-lcx /tmp/aod-speech-grounding
+```
+
+## Multi-Stage Compositional Tutor and Chess & Checkers (`lcx/phrase.dec`, `boards/`, `session.dec`)
+
+`session.dec` composes unmodified `marie/` (`Hot Mary`), `game/` (`Tic-Tac-Toe`), `lcx/phrase.dec` (`PhraseCortex`), and `boards/{frame,motor}.dec` (`BoardFrame`, `MoveMemory`) into a single Pure-Wave `.dec` binary via Plan 9 `namespace` `bind` mounts, using only plain flat `struct`s, slices, and sorted `KeyIndex` binary search (zero `map[...]` sugar):
+
+1. **Compositional multi-word `PhraseCortex` (`lcx/phrase.dec`):** Stores plain `PhraseEntry` structs indexed by `KeyIndex` with oldest-event shedding, derives agency from `ClosureMemory` ($M_k^C$) `IssuedAction` ancestry (`efference_matched`), and supports both `AdditiveBag` (`REPORT.md` / `GUIDE.md` mode: `57/99` on Stages 1–3 and `0/10 → 9/10` on rule quizzes) and `PromptScoped` question-scoped conjunctions (`99/99` on Stages 1–3, withheld `"you left"`, relocated + 1-pixel-noisy `arch`/`cross`, `"?"` on `"What is sealed in the box?"`, and `0/10 → 10/10` on unseen rule quizzes).
+2. **64-square side-relative `BoardFrame` & `MoveMemory` (`boards/frame.dec`, `boards/motor.dec`):** Validates 8-rank boards, records watched (`+1t`) and unchosen contrast (`-1t`) legal moves via `measure_cross_return` in an `IntTable` (`KeyIndex` + `[int]`) across `watch` (`144` moves, `257` occupied addresses), `contrast` (`144` + `106` moves, `329` occupied addresses, `2/4` unseen mate-in-1 after Chess, `2/3` Checkers demonstrator choices), `no-watch` (`0` moves), and game-scoped `contrast-scoped` / `contrast-reverse` (preventing Pawn/Man and King slot collisions across Chess and Checkers and steering `3/3` `"knight"` / `"queen"` / `"king"` guided turns).
+
+```sh
+./net-host/build-session.sh "$AOD_DEC" /tmp/aod-session
+node tests/live-tutor.mjs /tmp/aod-session --verify-all
+node tests/watch-chess-checkers.mjs lesson chess
+node tests/watch-chess-checkers.mjs /tmp/aod-session watch
+node tests/watch-chess-checkers.mjs /tmp/aod-session contrast
+node tests/watch-chess-checkers.mjs /tmp/aod-session --verify-all
 ```

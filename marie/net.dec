@@ -1,7 +1,8 @@
 use aod::core:
-    fold, int, len, map_get_or, map_put, max, range_seq, ratio, select, set_at, t1
+    fold, int, len, max, push, range_seq, ratio, select, set_at, t1
 
-use stdlib::aod::net::measure_cross_return
+use stdlib::aod::net:
+    KeyIndex, empty_key_index, key_insert_new, key_lookup_slot, measure_cross_return
 
 use stdlib::aod::sectors::awareness_current_update
 
@@ -11,7 +12,8 @@ struct Row:
 
 struct Bank:
     slots: int
-    rows: map[int, Row]
+    index: KeyIndex
+    rows: [Row]
     channels: int
     evictions: int
 
@@ -27,8 +29,8 @@ dec empty_row:
 dec bank:
     (slots: int) -> Bank:
         assert (slots >= 0)
-        let rows: map[int, Row] = map[]
-        return Bank(slots, rows, 0, 0)
+        let r0: [Row] = []
+        return Bank(slots, empty_key_index(), r0, 0, 0)
 
 dec net_init:
     (shared: int, local: int) -> Net:
@@ -49,19 +51,35 @@ dec nonzero:
         let c = r.currents
         return ((((select((c[0] != 0), 1, 0) + select((c[1] != 0), 1, 0)) + select((c[2] != 0), 1, 0)) + select((c[3] != 0), 1, 0)) + select((c[4] != 0), 1, 0))
 
+dec row_at_slot_or_empty:
+    (false: bool, _: [Row], _: int) -> Row:
+        return empty_row()
+    (true: bool, rows: [Row], slot: int) -> Row:
+        return rows[slot]
+
+dec put_bank_row:
+    (true: bool, idx: KeyIndex, rows: [Row], _: int, slot: int, row: Row) -> (KeyIndex, [Row]):
+        return (idx, set_at(rows, slot, row))
+    (false: bool, idx: KeyIndex, rows: [Row], addr: int, _: int, row: Row) -> (KeyIndex, [Row]):
+        let new_slot = len(rows)
+        return (key_insert_new(idx, addr, new_slot), push(rows, row))
+
 dec add_contact:
-    (b: Bank, key: int, label: int, amount: int) where (b.slots == 0) -> Bank:
+    (b: Bank, _: int, _: int, _: int) where (b.slots == 0) -> Bank:
         return b
     (b: Bank, key: int, label: int, amount: int) -> Bank:
         let addr = (key % b.slots)
-        let old = map_get_or(b.rows, addr, empty_row())
+        let slot = key_lookup_slot(b.index, addr)
+        let has_slot = (slot >= 0)
+        let old = row_at_slot_or_empty(has_slot, b.rows, slot)
         let same = (old.key == key)
         let base = select(same, old, empty_row())
         let i = (label + 2)
         let c = set_at(base.currents, i, (base.currents[i] + amount))
         let occupied = ((b.channels - select(same, 0, nonzero(old))) + select(((base.currents[i] == 0) and (amount != 0)), 1, 0))
         let evicted = select(((old.key >= 0) and not same), 1, 0)
-        return Bank(b.slots, map_put(b.rows, addr, Row(key, c)), occupied, (b.evictions + evicted))
+        let (next_idx, next_rows) = put_bank_row(has_slot, b.index, b.rows, addr, slot, Row(key, c))
+        return Bank(b.slots, next_idx, next_rows, occupied, (b.evictions + evicted))
 
 dec net_try_observe:
     (n: Net, cue: int, cell: int, label: int) -> (bool, Net):
@@ -83,10 +101,11 @@ dec net_observe:
         return after
 
 dec tagged:
-    (b: Bank, key: int) where (b.slots == 0) -> Row:
+    (b: Bank, _: int) where (b.slots == 0) -> Row:
         return empty_row()
     (b: Bank, key: int) -> Row:
-        let r = map_get_or(b.rows, (key % b.slots), empty_row())
+        let slot = key_lookup_slot(b.index, (key % b.slots))
+        let r = row_at_slot_or_empty((slot >= 0), b.rows, slot)
         return select((r.key == key), r, empty_row())
 
 dec stronger:
@@ -107,7 +126,7 @@ dec offer:
         return Rank(select(leads, id, r.id), select(leads, score, r.best), second)
 
 dec read_row:
-    (r: Row, source: int, held: int) where (r.key < 0) -> [int]:
+    (r: Row, _: int, _: int) where (r.key < 0) -> [int]:
         return [9, 0, 0, 0]
     (r: Row, source: int, held: int) -> [int]:
         let v = (r.currents * held)
@@ -117,7 +136,7 @@ dec read_row:
         return [winner, select((held == 0), 0, source), ranked.best, ranked.second]
 
 dec prefer_local:
-    (r: Row, shared: Bank, cell: int, held: int) where (r.key >= 0) -> [int]:
+    (r: Row, _: Bank, _: int, held: int) where (r.key >= 0) -> [int]:
         return read_row(r, 2, held)
     (_: Row, shared: Bank, cell: int, held: int) -> [int]:
         return read_row(tagged(shared, cell), 1, held)
