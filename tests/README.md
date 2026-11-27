@@ -17,8 +17,8 @@ AOD_KERNEL_BIN=/tmp/aod-kernel PYTHONPATH=. python3 -B -m unittest discover -s t
 
 ### Universal `OperativeNet` and `DN02` multi-plant TCP bus (`tests/duonic-motors.mjs`)
 
-1. Runs `aodc fmt --check` and `aodc audit-dec --json` (`6/6` ontological hooks) across all 25 `.dec` files in `kernel/`, `lcx/`, `boards/`, `game/`, `marie/`, `plants/`, and `session.dec`.
-2. Verifies exact 4-mode output parity (`aodc run` VM, serialized IR `aodc compile` → `aodc exec`, `aodc jit -O2`, and standalone container-sandboxed `aodc build -O2` ELF) across all five `NOT-SELF` plants (`plants/bounce.dec`, `plants/ballistic.dec`, `plants/chiral_rotor.dec`, `plants/threshold.dec`, `plants/maze.dec`) plus `lcx/transfer.dec`, `lcx/phrase_smoke.dec`, `boards/smoke_watch.dec`, and `game/routed_smoke.dec`.
+1. Runs `aodc fmt --check` and `aodc audit-dec --json` (`6/6` ontological hooks) across all 28 `.dec` files in `kernel/`, `lcx/`, `boards/`, `game/`, `marie/`, `plants/`, and `session.dec`.
+2. Verifies exact 4-mode output parity (`aodc run` VM, serialized IR `aodc compile` → `aodc exec`, `aodc jit -O2`, and standalone container-sandboxed `aodc build -O2` ELF) across all five `NOT-SELF` plants (`plants/bounce.dec`, `plants/ballistic.dec`, `plants/chiral_rotor.dec`, `plants/threshold.dec`, `plants/maze.dec`) plus `lcx/transfer.dec`, `lcx/phrase_smoke.dec`, `lcx/stream_smoke.dec`, `boards/smoke_watch.dec`, and `game/routed_smoke.dec`.
 3. Spawns `kernel/daemon.dec` (`--mount tcp-listen:127.0.0.1:0:/net/bus`) across `run`, `jit -O2`, and `aot -O2`, and connects `plants/bus_multi_plant.dec` over loopback TCP to drive both Ballistic Aim (`9/9` late hits) and Corridor Maze (`7/7` optimal exits) on the same unmodified daemon binary.
 
 ### Tic-tac-toe series (`tests/run-series.mjs` and `tests/routed-ttt.mjs`)
@@ -93,3 +93,14 @@ node tests/watch-chess-checkers.mjs /tmp/aod-session --verify-all
 ```
 
 Extends the Stage 1–3 session into Stage 4 (`17` written Chess & Checkers rules, `10` unseen paraphrase quizzes `0/10 → 9/10` in `AdditiveBag` / `0/10 → 10/10` in `PromptScoped`, `24` watched Chess plies + `120` watched Checkers plies across `watch` (`144` moves, `257` occupied addresses), `contrast` (`144` + `106` moves, `329` occupied addresses), `no-watch` (`0` moves), `contrast-scoped`, and `contrast-reverse`, `11` held-out tactical/forced/demonstrator probes, `3` guided verbal self-cueing trials for `"knight"`, `"queen"`, and `"king"` with `actual` / `SILENCE` / `restored` checks, and `4` full games played from the starting board with `MoveMemory` frozen).
+
+### Sparse GPT-1 teacher stream & CPU / GPU / SSD tiers (`tests/gpt1-teacher-stream.mjs`, `tests/test_tiers_and_teacher.py`)
+
+```sh
+./net-host/build-stream.sh "$AOD_DEC" /tmp/aod-stream
+node tests/gpt1-teacher-stream.mjs /tmp/aod-stream /tmp/gpt1-stream.json
+AOD_STREAM_BIN=/tmp/aod-stream PYTHONPATH=. python3 -B -m unittest discover -s tests -p test_tiers_and_teacher.py -v
+```
+
+Verifies multi-source provenance isolation (`source 1 = GPT-1 teacher` vs. `source 2 = live user`), grounded `"?"` (`-1`) refusal on withheld prompts, passive `probe_source` and single-route `probe_route`, physical `remove_source` / exact `restore_source`, `40,478`-token GPT-1 vocabulary space sparse scaling (`10,240` token steps inside the default `16M` arena cap), homeostatic satiety tapering & voluntary `rest_consolidate` dead-route pruning, Unix socket `--keep-alive` persistence, exact CPU `.dec` == GPU `int64` slab parity, and SSD SQLite WAL cold-restart demand-hydration.
+

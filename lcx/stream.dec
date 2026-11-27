@@ -1,0 +1,799 @@
+use aod::core:
+    fold, len, push, range_seq, ratio, select, set_at, slice
+
+use stdlib::aod::net:
+    ShardIntTable, empty_shard_int_table, shard_int_add, shard_int_contains, shard_int_get_or, shard_int_len, shard_int_nonzero_count, shard_int_put, shard_int_remove, shard_int_sorted_entries
+
+use stdlib::aod::sectors::awareness_mindfulness_eval
+
+const STREAM_SCHEMA_V1: int = 1
+
+const STREAM_POLICY_COMPAT: int = 0
+
+const STREAM_POLICY_HOMEOSTATIC: int = 1
+
+const PAGE_SIZE: int = 64
+
+const MAX_TOK_ID: int = 1000000
+
+const CTX_HASH_MOD: int = 10000000000000
+
+const CTX_HASH_OFFSET: int = 20000000000000
+
+const CTX_BIGRAM_BASE: int = 65537
+
+const CTX_TRIGRAM_BASE: int = 4294967296
+
+const HOMEO_MIN_BAL: int = -12
+
+const HOMEO_MAX_BAL: int = 12
+
+const HOMEO_MAX_BURDEN: int = 16
+
+const HOMEO_REST_BURDEN: int = 10
+
+const HOMEO_REST_DEFICIT: int = -8
+
+struct CandBucket:
+    depth: int
+    ctx_hash: int
+    ctx_tokens: [int]
+    cands: [int]
+
+struct BucketPage:
+    items: [CandBucket]
+
+struct BucketStore:
+    count: int
+    pages: [BucketPage]
+
+struct SourceBank:
+    source_id: int
+    active: bool
+    writes: int
+    deltas: ShardIntTable
+
+struct StreamHomeostasis:
+    balance: int
+    burden: int
+    hits: int
+    misses: int
+    refusals: int
+    hit_streak: int
+    miss_streak: int
+    rest_count: int
+    pruned_routes: int
+    last_drive: int
+
+struct TokenStreamNet:
+    span: int
+    route_cap: int
+    branch_cap: int
+    policy: int
+    receipt_cut: int
+    decision_cut: int
+    allocated: int
+    accepted_inserts: int
+    refused_inserts: int
+    ctx_to_bucket: ShardIntTable
+    total_weights: ShardIntTable
+    buckets: BucketStore
+    sources: [SourceBank]
+    homeo: StreamHomeostasis
+
+struct StreamPred:
+    chosen: int
+    best_score: int
+    second_score: int
+    cand_count: int
+    matched_depths: int
+
+struct StreamStepOut:
+    net: TokenStreamNet
+    pred: StreamPred
+    matched: bool
+    drive_used: int
+
+struct StreamSourceProbe:
+    source_id: int
+    actual_tok: int
+    actual_score: int
+    removed_tok: int
+    removed_score: int
+    restored_tok: int
+    score_changed: int
+    choice_changed: int
+
+struct StreamRouteProbe:
+    depth: int
+    ctx_hash: int
+    route_key: int
+    weight: int
+    actual_tok: int
+    removed_tok: int
+    restored_tok: int
+    score_changed: int
+    choice_changed: int
+
+dec clamp_int:
+    (v: int, lo: int, hi: int) where (v < lo) -> int:
+        return lo
+    (v: int, _: int, hi: int) where (v > hi) -> int:
+        return hi
+    (v: int, _: int, _: int) -> int:
+        return v
+
+dec abs_int:
+    (v: int) where (v < 0) -> int:
+        return (0 - v)
+    (v: int) -> int:
+        return v
+
+dec list_contains_int_step:
+    (acc: bool, _: int, _: int) where acc -> bool:
+        return true
+    (_: bool, v: int, target: int) -> bool:
+        return (v == target)
+
+struct ContainsAcc:
+    target: int
+    found: bool
+
+dec contains_int_fold:
+    (acc: ContainsAcc, v: int) -> ContainsAcc:
+        return ContainsAcc(acc.target, (acc.found or (v == acc.target)))
+
+dec list_contains_int:
+    (xs: [int], target: int) -> bool:
+        return fold(xs, ContainsAcc(target, false), contains_int_fold).found
+
+dec empty_bucket_store:
+    () -> BucketStore:
+        let ep: [BucketPage] = []
+        return BucketStore(0, ep)
+
+dec bucket_get:
+    (store: BucketStore, bid: int) -> CandBucket:
+        let p_idx = (bid // PAGE_SIZE)
+        let l_idx = (bid % PAGE_SIZE)
+        return store.pages[p_idx].items[l_idx]
+
+dec bucket_set:
+    (store: BucketStore, bid: int, b: CandBucket) -> BucketStore:
+        let p_idx = (bid // PAGE_SIZE)
+        let l_idx = (bid % PAGE_SIZE)
+        let page = store.pages[p_idx]
+        let next_page = BucketPage(set_at(page.items, l_idx, b))
+        return BucketStore(store.count, set_at(store.pages, p_idx, next_page))
+
+dec bucket_append:
+    (store: BucketStore, b: CandBucket) -> (int, BucketStore):
+        let bid = store.count
+        let p_idx = (bid // PAGE_SIZE)
+        let need_page = (p_idx >= len(store.pages))
+        return finish_bucket_append(need_page, store, bid, p_idx, b)
+
+dec finish_bucket_append:
+    (true: bool, store: BucketStore, bid: int, _: int, b: CandBucket) -> (int, BucketStore):
+        let next_pages = push(store.pages, BucketPage([b]))
+        return (bid, BucketStore((bid + 1), next_pages))
+    (false: bool, store: BucketStore, bid: int, p_idx: int, b: CandBucket) -> (int, BucketStore):
+        let page = store.pages[p_idx]
+        let next_page = BucketPage(push(page.items, b))
+        return (bid, BucketStore((bid + 1), set_at(store.pages, p_idx, next_page)))
+
+dec hash_ctx_step:
+    (acc: int, tok: int) -> int:
+        let step = ((acc * 1000003) + (tok + 7))
+        return (step % CTX_HASH_MOD)
+
+dec encode_ctx_hash:
+    (ctx_tokens: [int]) where (len(ctx_tokens) == 0) -> int:
+        return 0
+    (ctx_tokens: [int]) where (len(ctx_tokens) == 1) -> int:
+        return (CTX_BIGRAM_BASE + ctx_tokens[0])
+    (ctx_tokens: [int]) where (len(ctx_tokens) == 2) -> int:
+        return ((CTX_TRIGRAM_BASE + (ctx_tokens[0] * 65536)) + ctx_tokens[1])
+    (ctx_tokens: [int]) -> int:
+        let h = fold(ctx_tokens, (len(ctx_tokens) * 1315423911), hash_ctx_step)
+        return (CTX_HASH_OFFSET + h)
+
+dec make_route_key:
+    (bid: int, tok_id: int) -> int:
+        return (((bid + 1) * MAX_TOK_ID) + tok_id)
+
+dec route_key_bucket_id:
+    (rk: int) -> int:
+        return ((rk // MAX_TOK_ID) - 1)
+
+dec route_key_tok_id:
+    (rk: int) -> int:
+        return (rk % MAX_TOK_ID)
+
+dec depth_weight_multiplier:
+    (depth: int) where (depth <= 1) -> int:
+        return 1
+    (depth: int) where (depth == 2) -> int:
+        return 3
+    (depth: int) where (depth == 3) -> int:
+        return 6
+    (depth: int) where (depth == 4) -> int:
+        return 10
+    (depth: int) where (depth == 5) -> int:
+        return 15
+    (depth: int) -> int:
+        return (depth * 4)
+
+dec empty_homeostasis:
+    () -> StreamHomeostasis:
+        return StreamHomeostasis(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+
+dec make_stream_net:
+    (span: int, route_cap: int, branch_cap: int, policy: int) -> TokenStreamNet:
+        let sp = clamp_int(span, 1, 8)
+        let rc = select((route_cap < 1), 65536, route_cap)
+        let bc = clamp_int(branch_cap, 2, 64)
+        let pol = select((policy == STREAM_POLICY_COMPAT), STREAM_POLICY_COMPAT, STREAM_POLICY_HOMEOSTATIC)
+        let empty_src: [SourceBank] = []
+        return TokenStreamNet(sp, rc, bc, pol, 0, 0, 0, 0, 0, empty_shard_int_table(512), empty_shard_int_table(512), empty_bucket_store(), empty_src, empty_homeostasis())
+
+struct SourceFindAcc:
+    target_id: int
+    idx: int
+    found_idx: int
+
+dec find_source_step:
+    (acc: SourceFindAcc, sb: SourceBank) -> SourceFindAcc:
+        let hit = ((acc.found_idx < 0) and (sb.source_id == acc.target_id))
+        let next_found = select(hit, acc.idx, acc.found_idx)
+        return SourceFindAcc(acc.target_id, (acc.idx + 1), next_found)
+
+dec find_source_idx:
+    (sources: [SourceBank], source_id: int) -> int:
+        return fold(sources, SourceFindAcc(source_id, 0, -1), find_source_step).found_idx
+
+dec ensure_source_bank:
+    (sources: [SourceBank], source_id: int) -> (int, [SourceBank]):
+        let idx = find_source_idx(sources, source_id)
+        return finish_ensure_source((idx >= 0), sources, idx, source_id)
+
+dec finish_ensure_source:
+    (true: bool, sources: [SourceBank], idx: int, _: int) -> (int, [SourceBank]):
+        return (idx, sources)
+    (false: bool, sources: [SourceBank], _: int, source_id: int) -> (int, [SourceBank]):
+        let new_idx = len(sources)
+        let sb = SourceBank(source_id, true, 0, empty_shard_int_table(512))
+        return (new_idx, push(sources, sb))
+
+struct DepthMatch:
+    depth: int
+    bid: int
+
+struct MatchCollectAcc:
+    net: TokenStreamNet
+    ctx: [int]
+    ctx_len: int
+    matches: [DepthMatch]
+
+dec collect_depth_match_step:
+    (acc: MatchCollectAcc, d: int) -> MatchCollectAcc:
+        let sub = slice(acc.ctx, (acc.ctx_len - d), acc.ctx_len)
+        let ch = encode_ctx_hash(sub)
+        let bid = shard_int_get_or(acc.net.ctx_to_bucket, ch, -1)
+        return append_depth_match((bid >= 0), acc, d, bid)
+
+dec append_depth_match:
+    (false: bool, acc: MatchCollectAcc, _: int, _: int) -> MatchCollectAcc:
+        return acc
+    (true: bool, acc: MatchCollectAcc, d: int, bid: int) -> MatchCollectAcc:
+        return MatchCollectAcc(acc.net, acc.ctx, acc.ctx_len, push(acc.matches, DepthMatch(d, bid)))
+
+dec collect_active_matches:
+    (net: TokenStreamNet, ctx: [int]) -> [DepthMatch]:
+        let cl = len(ctx)
+        let max_d = select((cl < net.span), cl, net.span)
+        let empty_m: [DepthMatch] = []
+        return finish_collect_matches((max_d <= 0), net, ctx, cl, max_d, empty_m)
+
+dec finish_collect_matches:
+    (true: bool, _: TokenStreamNet, _: [int], _: int, _: int, empty_m: [DepthMatch]) -> [DepthMatch]:
+        return empty_m
+    (false: bool, net: TokenStreamNet, ctx: [int], cl: int, max_d: int, empty_m: [DepthMatch]) -> [DepthMatch]:
+        return fold(range_seq(1, (max_d + 1)), MatchCollectAcc(net, ctx, cl, empty_m), collect_depth_match_step).matches
+
+struct CandUnionAcc:
+    cands: [int]
+
+dec add_unique_cand_step:
+    (acc: CandUnionAcc, tok: int) -> CandUnionAcc:
+        let has = list_contains_int(acc.cands, tok)
+        return select(has, acc, CandUnionAcc(push(acc.cands, tok)))
+
+struct MatchCandsAcc:
+    buckets: BucketStore
+    cands: [int]
+
+dec gather_match_cands_step:
+    (acc: MatchCandsAcc, dm: DepthMatch) -> MatchCandsAcc:
+        let b = bucket_get(acc.buckets, dm.bid)
+        let merged = fold(b.cands, CandUnionAcc(acc.cands), add_unique_cand_step).cands
+        return MatchCandsAcc(acc.buckets, merged)
+
+struct ScoreTokAcc:
+    weights: ShardIntTable
+    sub_enabled: bool
+    sub_weights: ShardIntTable
+    skip_rk: int
+    tok: int
+    total: int
+
+dec score_depth_for_tok_step:
+    (acc: ScoreTokAcc, dm: DepthMatch) -> ScoreTokAcc:
+        let rk = make_route_key(dm.bid, acc.tok)
+        let raw_w = select((rk == acc.skip_rk), 0, shard_int_get_or(acc.weights, rk, 0))
+        let sub_w = select((acc.sub_enabled and (rk != acc.skip_rk)), shard_int_get_or(acc.sub_weights, rk, 0), 0)
+        let eff_w = (raw_w - sub_w)
+        let contrib = (eff_w * depth_weight_multiplier(dm.depth))
+        return ScoreTokAcc(acc.weights, acc.sub_enabled, acc.sub_weights, acc.skip_rk, acc.tok, (acc.total + contrib))
+
+struct BestCandAcc:
+    weights: ShardIntTable
+    sub_enabled: bool
+    sub_weights: ShardIntTable
+    skip_rk: int
+    matches: [DepthMatch]
+    has_best: bool
+    best_tok: int
+    best_score: int
+    second_score: int
+    tied: bool
+
+dec rank_cand_step:
+    (acc: BestCandAcc, tok: int) -> BestCandAcc:
+        let sc = fold(acc.matches, ScoreTokAcc(acc.weights, acc.sub_enabled, acc.sub_weights, acc.skip_rk, tok, 0), score_depth_for_tok_step).total
+        return update_best_cand(acc, tok, sc)
+
+dec update_best_cand:
+    (acc: BestCandAcc, tok: int, sc: int) where not acc.has_best -> BestCandAcc:
+        return BestCandAcc(acc.weights, acc.sub_enabled, acc.sub_weights, acc.skip_rk, acc.matches, true, tok, sc, -999999999, false)
+    (acc: BestCandAcc, tok: int, sc: int) where (sc > acc.best_score) -> BestCandAcc:
+        return BestCandAcc(acc.weights, acc.sub_enabled, acc.sub_weights, acc.skip_rk, acc.matches, true, tok, sc, acc.best_score, false)
+    (acc: BestCandAcc, _: int, sc: int) where (sc == acc.best_score) -> BestCandAcc:
+        return BestCandAcc(acc.weights, acc.sub_enabled, acc.sub_weights, acc.skip_rk, acc.matches, true, acc.best_tok, acc.best_score, sc, true)
+    (acc: BestCandAcc, _: int, sc: int) where (sc > acc.second_score) -> BestCandAcc:
+        return BestCandAcc(acc.weights, acc.sub_enabled, acc.sub_weights, acc.skip_rk, acc.matches, true, acc.best_tok, acc.best_score, sc, acc.tied)
+    (acc: BestCandAcc, _: int, _: int) -> BestCandAcc:
+        return acc
+
+dec predict_with_filter:
+    (net: TokenStreamNet, ctx: [int], sub_enabled: bool, sub_weights: ShardIntTable, skip_rk: int) -> StreamPred:
+        let matches = collect_active_matches(net, ctx)
+        let n_matches = len(matches)
+        return finish_predict_matches((n_matches == 0), net, matches, n_matches, sub_enabled, sub_weights, skip_rk)
+
+dec finish_predict_matches:
+    (true: bool, _: TokenStreamNet, _: [DepthMatch], _: int, _: bool, _: ShardIntTable, _: int) -> StreamPred:
+        return StreamPred(-1, 0, 0, 0, 0)
+    (false: bool, net: TokenStreamNet, matches: [DepthMatch], n_matches: int, sub_enabled: bool, sub_weights: ShardIntTable, skip_rk: int) -> StreamPred:
+        let empty_c: [int] = []
+        let cands = fold(matches, MatchCandsAcc(net.buckets, empty_c), gather_match_cands_step).cands
+        let nc = len(cands)
+        return rank_gathered_cands((nc == 0), net, matches, n_matches, cands, nc, sub_enabled, sub_weights, skip_rk)
+
+dec rank_gathered_cands:
+    (true: bool, _: TokenStreamNet, _: [DepthMatch], n_matches: int, _: [int], _: int, _: bool, _: ShardIntTable, _: int) -> StreamPred:
+        return StreamPred(-1, 0, 0, 0, n_matches)
+    (false: bool, net: TokenStreamNet, matches: [DepthMatch], n_matches: int, cands: [int], nc: int, sub_enabled: bool, sub_weights: ShardIntTable, skip_rk: int) -> StreamPred:
+        let init = BestCandAcc(net.total_weights, sub_enabled, sub_weights, skip_rk, matches, false, -1, 0, 0, false)
+        let fin = fold(cands, init, rank_cand_step)
+        let grounded = ((fin.has_best and (fin.best_score > 0)) and not fin.tied)
+        let chosen = select(grounded, fin.best_tok, -1)
+        let sec = select((nc > 1), fin.second_score, 0)
+        return StreamPred(chosen, fin.best_score, sec, nc, n_matches)
+
+dec stream_predict:
+    (net: TokenStreamNet, ctx: [int]) -> StreamPred:
+        return predict_with_filter(net, ctx, false, empty_shard_int_table(16), -1)
+
+dec ensure_ctx_bucket:
+    (net: TokenStreamNet, sub_ctx: [int]) -> (int, TokenStreamNet):
+        let ch = encode_ctx_hash(sub_ctx)
+        let existing = shard_int_get_or(net.ctx_to_bucket, ch, -1)
+        return finish_ensure_bucket((existing >= 0), net, existing, ch, sub_ctx)
+
+dec finish_ensure_bucket:
+    (true: bool, net: TokenStreamNet, bid: int, _: int, _: [int]) -> (int, TokenStreamNet):
+        return (bid, net)
+    (false: bool, net: TokenStreamNet, _: int, ch: int, sub_ctx: [int]) -> (int, TokenStreamNet):
+        let empty_c: [int] = []
+        let b = CandBucket(len(sub_ctx), ch, sub_ctx, empty_c)
+        let (bid, next_buckets) = bucket_append(net.buckets, b)
+        let (_, next_c2b) = shard_int_put(net.ctx_to_bucket, ch, bid)
+        let next_net = TokenStreamNet(net.span, net.route_cap, net.branch_cap, net.policy, net.receipt_cut, net.decision_cut, net.allocated, net.accepted_inserts, net.refused_inserts, next_c2b, net.total_weights, next_buckets, net.sources, net.homeo)
+        return (bid, next_net)
+
+dec write_single_route:
+    (net: TokenStreamNet, source_id: int, sub_ctx: [int], tok_id: int, delta: int) where (((delta == 0) or (tok_id < 0)) or (tok_id >= MAX_TOK_ID)) -> TokenStreamNet:
+        return net
+    (net: TokenStreamNet, source_id: int, sub_ctx: [int], tok_id: int, delta: int) -> TokenStreamNet:
+        let ch = encode_ctx_hash(sub_ctx)
+        let existing_bid = shard_int_get_or(net.ctx_to_bucket, ch, -1)
+        let already_exists = select((existing_bid >= 0), shard_int_contains(net.total_weights, make_route_key(existing_bid, tok_id)), false)
+        return apply_route_write(already_exists, net, source_id, sub_ctx, existing_bid, tok_id, delta)
+
+dec apply_route_write:
+    (true: bool, net: TokenStreamNet, source_id: int, _: [int], bid: int, tok_id: int, delta: int) -> TokenStreamNet:
+        let rk = make_route_key(bid, tok_id)
+        let (_, _, next_tw) = shard_int_add(net.total_weights, rk, delta)
+        let (sidx, srcs0) = ensure_source_bank(net.sources, source_id)
+        let sb = srcs0[sidx]
+        let (_, _, next_sd) = shard_int_add(sb.deltas, rk, delta)
+        let next_sb = SourceBank(sb.source_id, sb.active, (sb.writes + 1), next_sd)
+        return TokenStreamNet(net.span, net.route_cap, net.branch_cap, net.policy, net.receipt_cut, net.decision_cut, net.allocated, net.accepted_inserts, net.refused_inserts, net.ctx_to_bucket, next_tw, net.buckets, set_at(srcs0, sidx, next_sb), net.homeo)
+    (false: bool, net: TokenStreamNet, source_id: int, sub_ctx: [int], _: int, tok_id: int, delta: int) where (net.allocated >= net.route_cap) -> TokenStreamNet:
+        return TokenStreamNet(net.span, net.route_cap, net.branch_cap, net.policy, net.receipt_cut, net.decision_cut, net.allocated, net.accepted_inserts, (net.refused_inserts + 1), net.ctx_to_bucket, net.total_weights, net.buckets, net.sources, net.homeo)
+    (false: bool, net: TokenStreamNet, source_id: int, sub_ctx: [int], _: int, tok_id: int, delta: int) -> TokenStreamNet:
+        let (bid, net1) = ensure_ctx_bucket(net, sub_ctx)
+        let b = bucket_get(net1.buckets, bid)
+        let has_cand = list_contains_int(b.cands, tok_id)
+        let can_add_cand = (has_cand or (len(b.cands) < net1.branch_cap))
+        return commit_new_route(can_add_cand, has_cand, net1, source_id, bid, b, tok_id, delta)
+
+dec commit_new_route:
+    (false: bool, _: bool, net: TokenStreamNet, _: int, _: int, _: CandBucket, _: int, _: int) -> TokenStreamNet:
+        return TokenStreamNet(net.span, net.route_cap, net.branch_cap, net.policy, net.receipt_cut, net.decision_cut, net.allocated, net.accepted_inserts, (net.refused_inserts + 1), net.ctx_to_bucket, net.total_weights, net.buckets, net.sources, net.homeo)
+    (true: bool, has_cand: bool, net: TokenStreamNet, source_id: int, bid: int, b: CandBucket, tok_id: int, delta: int) -> TokenStreamNet:
+        let rk = make_route_key(bid, tok_id)
+        let next_cands = select(has_cand, b.cands, push(b.cands, tok_id))
+        let next_buckets = select(has_cand, net.buckets, bucket_set(net.buckets, bid, CandBucket(b.depth, b.ctx_hash, b.ctx_tokens, next_cands)))
+        let (is_new, _, next_tw) = shard_int_add(net.total_weights, rk, delta)
+        let (sidx, srcs0) = ensure_source_bank(net.sources, source_id)
+        let sb = srcs0[sidx]
+        let (_, _, next_sd) = shard_int_add(sb.deltas, rk, delta)
+        let next_sb = SourceBank(sb.source_id, sb.active, (sb.writes + 1), next_sd)
+        let add_alloc = select(is_new, 1, 0)
+        return TokenStreamNet(net.span, net.route_cap, net.branch_cap, net.policy, net.receipt_cut, net.decision_cut, (net.allocated + add_alloc), (net.accepted_inserts + add_alloc), net.refused_inserts, net.ctx_to_bucket, next_tw, next_buckets, set_at(srcs0, sidx, next_sb), net.homeo)
+
+struct MultiDepthWriteAcc:
+    net: TokenStreamNet
+    source_id: int
+    ctx: [int]
+    ctx_len: int
+    tok_id: int
+    delta: int
+
+dec write_depth_step:
+    (acc: MultiDepthWriteAcc, d: int) -> MultiDepthWriteAcc:
+        let sub = slice(acc.ctx, (acc.ctx_len - d), acc.ctx_len)
+        let next_net = write_single_route(acc.net, acc.source_id, sub, acc.tok_id, acc.delta)
+        return MultiDepthWriteAcc(next_net, acc.source_id, acc.ctx, acc.ctx_len, acc.tok_id, acc.delta)
+
+dec write_all_depths:
+    (net: TokenStreamNet, source_id: int, ctx: [int], tok_id: int, delta: int) -> TokenStreamNet:
+        let cl = len(ctx)
+        let max_d = select((cl < net.span), cl, net.span)
+        return finish_write_all_depths((max_d <= 0), net, source_id, ctx, cl, max_d, tok_id, delta)
+
+dec finish_write_all_depths:
+    (true: bool, net: TokenStreamNet, _: int, _: [int], _: int, _: int, _: int, _: int) -> TokenStreamNet:
+        return net
+    (false: bool, net: TokenStreamNet, source_id: int, ctx: [int], cl: int, max_d: int, tok_id: int, delta: int) -> TokenStreamNet:
+        return fold(range_seq(1, (max_d + 1)), MultiDepthWriteAcc(net, source_id, ctx, cl, tok_id, delta), write_depth_step).net
+
+dec compute_stream_drive:
+    (policy: int, _: StreamHomeostasis, _: bool) where (policy == STREAM_POLICY_COMPAT) -> int:
+        return 1
+    (_: int, h: StreamHomeostasis, matched: bool) where matched -> int:
+        let base = select((h.balance <= -6), 4, select((h.balance < 4), 2, 1))
+        let fatigued = select((h.burden >= 14), 1, base)
+        return fatigued
+    (_: int, h: StreamHomeostasis, _: bool) -> int:
+        let deficit_boost = select((h.balance <= -6), 2, select((h.balance < 0), 1, 0))
+        let streak_boost = select((h.miss_streak >= 3), 1, 0)
+        return clamp_int(((2 + deficit_boost) + streak_boost), 2, 5)
+
+dec update_homeo_after_step:
+    (h: StreamHomeostasis, matched: bool, refused: bool, drive: int) where matched -> StreamHomeostasis:
+        let next_bal = clamp_int((h.balance + 2), HOMEO_MIN_BAL, HOMEO_MAX_BAL)
+        let next_bur = clamp_int((h.burden + 1), 0, HOMEO_MAX_BURDEN)
+        return StreamHomeostasis(next_bal, next_bur, (h.hits + 1), h.misses, h.refusals, (h.hit_streak + 1), 0, h.rest_count, h.pruned_routes, drive)
+    (h: StreamHomeostasis, _: bool, refused: bool, drive: int) -> StreamHomeostasis:
+        let next_bal = clamp_int((h.balance - 2), HOMEO_MIN_BAL, HOMEO_MAX_BAL)
+        let next_bur = clamp_int((h.burden + 2), 0, HOMEO_MAX_BURDEN)
+        let next_ref = (h.refusals + select(refused, 1, 0))
+        return StreamHomeostasis(next_bal, next_bur, h.hits, (h.misses + 1), next_ref, 0, (h.miss_streak + 1), h.rest_count, h.pruned_routes, (0 - drive))
+
+dec stream_rest_probe:
+    (net: TokenStreamNet) -> [int]:
+        let h = net.homeo
+        let deficit = select((h.balance < 0), (0 - h.balance), 0)
+        let pressure = (h.burden + deficit)
+        let p_num = select((h.burden < 2), 2, h.burden)
+        let p = ratio(p_num, 2)
+        let j0 = ratio(deficit, 1)
+        let mf = awareness_mindfulness_eval(p, j0, 1/1r, j0, 1)
+        let mf_calm = select((mf.final_no_delay <= 1/1r), 1, 0)
+        let wants_rest = select(((net.policy == STREAM_POLICY_HOMEOSTATIC) and ((h.burden >= HOMEO_REST_BURDEN) or (h.balance <= HOMEO_REST_DEFICIT))), 1, 0)
+        return [wants_rest, pressure, deficit, h.balance, h.burden, h.hits, h.misses, h.refusals, h.rest_count, h.pruned_routes, mf_calm]
+
+struct PruneCandsAcc:
+    weights: ShardIntTable
+    bid: int
+    kept: [int]
+    pruned: int
+
+dec prune_cand_step:
+    (acc: PruneCandsAcc, tok: int) -> PruneCandsAcc:
+        let rk = make_route_key(acc.bid, tok)
+        let w = shard_int_get_or(acc.weights, rk, 0)
+        return select((w == 0), PruneCandsAcc(acc.weights, acc.bid, acc.kept, (acc.pruned + 1)), PruneCandsAcc(acc.weights, acc.bid, push(acc.kept, tok), acc.pruned))
+
+struct ConsolidateAcc:
+    net: TokenStreamNet
+    pruned: int
+
+dec consolidate_bucket_step:
+    (acc: ConsolidateAcc, bid: int) -> ConsolidateAcc:
+        let b = bucket_get(acc.net.buckets, bid)
+        let empty_k: [int] = []
+        let pc = fold(b.cands, PruneCandsAcc(acc.net.total_weights, bid, empty_k, 0), prune_cand_step)
+        return apply_bucket_prune((pc.pruned == 0), acc, bid, b, pc.kept, pc.pruned)
+
+dec apply_bucket_prune:
+    (true: bool, acc: ConsolidateAcc, _: int, _: CandBucket, _: [int], _: int) -> ConsolidateAcc:
+        return acc
+    (false: bool, acc: ConsolidateAcc, bid: int, b: CandBucket, kept: [int], pruned: int) -> ConsolidateAcc:
+        let next_buckets = bucket_set(acc.net.buckets, bid, CandBucket(b.depth, b.ctx_hash, b.ctx_tokens, kept))
+        let n = acc.net
+        let next_net = TokenStreamNet(n.span, n.route_cap, n.branch_cap, n.policy, n.receipt_cut, n.decision_cut, n.allocated, n.accepted_inserts, n.refused_inserts, n.ctx_to_bucket, n.total_weights, next_buckets, n.sources, n.homeo)
+        return ConsolidateAcc(next_net, (acc.pruned + pruned))
+
+dec stream_rest:
+    (net: TokenStreamNet, consolidate: bool) -> TokenStreamNet:
+        let h = net.homeo
+        let next_bal = select((h.balance < 0), clamp_int((h.balance + 4), HOMEO_MIN_BAL, 0), select((h.balance > 0), clamp_int((h.balance - 4), 0, HOMEO_MAX_BAL), 0))
+        let next_bur = (h.burden // 2)
+        let con = select((consolidate and (net.buckets.count > 0)), fold(range_seq(0, net.buckets.count), ConsolidateAcc(net, 0), consolidate_bucket_step), ConsolidateAcc(net, 0))
+        let n = con.net
+        let next_h = StreamHomeostasis(next_bal, next_bur, h.hits, h.misses, h.refusals, 0, 0, (h.rest_count + 1), (h.pruned_routes + con.pruned), 0)
+        return TokenStreamNet(n.span, n.route_cap, n.branch_cap, n.policy, n.receipt_cut, (n.decision_cut + 1), n.allocated, n.accepted_inserts, n.refused_inserts, n.ctx_to_bucket, n.total_weights, n.buckets, n.sources, next_h)
+
+dec stream_observe_step:
+    (net: TokenStreamNet, source_id: int, ctx: [int], target_tok: int) -> StreamStepOut:
+        let pred = stream_predict(net, ctx)
+        let matched = (pred.chosen == target_tok)
+        let refused = (pred.chosen < 0)
+        let drive = compute_stream_drive(net.policy, net.homeo, matched)
+        let net1 = write_all_depths(net, source_id, ctx, target_tok, drive)
+        let wrong_guess = ((net.policy == STREAM_POLICY_HOMEOSTATIC) and (not matched and not refused))
+        let net2 = select(wrong_guess, write_all_depths(net1, source_id, ctx, pred.chosen, -1), net1)
+        let next_h = update_homeo_after_step(net2.homeo, matched, refused, drive)
+        let fin = TokenStreamNet(net2.span, net2.route_cap, net2.branch_cap, net2.policy, (net2.receipt_cut + 1), (net2.decision_cut + 1), net2.allocated, net2.accepted_inserts, net2.refused_inserts, net2.ctx_to_bucket, net2.total_weights, net2.buckets, net2.sources, next_h)
+        return StreamStepOut(fin, pred, matched, drive)
+
+struct ContrastWriteAcc:
+    net: TokenStreamNet
+    source_id: int
+    ctx: [int]
+    target_tok: int
+
+dec apply_contrast_tok_step:
+    (acc: ContrastWriteAcc, c_tok: int) where (c_tok == acc.target_tok) -> ContrastWriteAcc:
+        return acc
+    (acc: ContrastWriteAcc, c_tok: int) -> ContrastWriteAcc:
+        let next_net = write_all_depths(acc.net, acc.source_id, acc.ctx, c_tok, -1)
+        return ContrastWriteAcc(next_net, acc.source_id, acc.ctx, acc.target_tok)
+
+dec stream_teach_contrast:
+    (net: TokenStreamNet, source_id: int, ctx: [int], target_tok: int, contrasts: [int]) -> StreamStepOut:
+        let step = stream_observe_step(net, source_id, ctx, target_tok)
+        let fin_net = fold(contrasts, ContrastWriteAcc(step.net, source_id, ctx, target_tok), apply_contrast_tok_step).net
+        return StreamStepOut(fin_net, step.pred, step.matched, step.drive_used)
+
+struct IngestSeqAcc:
+    net: TokenStreamNet
+    source_id: int
+    seq: [int]
+    hits: int
+    misses: int
+    refusals: int
+
+dec ingest_pos_step:
+    (acc: IngestSeqAcc, pos: int) -> IngestSeqAcc:
+        let start = select((pos > acc.net.span), (pos - acc.net.span), 0)
+        let ctx = slice(acc.seq, start, pos)
+        let target = acc.seq[pos]
+        let st = stream_observe_step(acc.net, acc.source_id, ctx, target)
+        let dh = select(st.matched, 1, 0)
+        let dm = select(st.matched, 0, 1)
+        let dr = select((st.pred.chosen < 0), 1, 0)
+        return IngestSeqAcc(st.net, acc.source_id, acc.seq, (acc.hits + dh), (acc.misses + dm), (acc.refusals + dr))
+
+dec stream_ingest_seq:
+    (net: TokenStreamNet, source_id: int, seq: [int]) -> (TokenStreamNet, int, int, int):
+        let n = len(seq)
+        return finish_ingest_seq((n < 2), net, source_id, seq, n)
+
+dec finish_ingest_seq:
+    (true: bool, net: TokenStreamNet, _: int, _: [int], _: int) -> (TokenStreamNet, int, int, int):
+        return (net, 0, 0, 0)
+    (false: bool, net: TokenStreamNet, source_id: int, seq: [int], n: int) -> (TokenStreamNet, int, int, int):
+        let fin = fold(range_seq(1, n), IngestSeqAcc(net, source_id, seq, 0, 0, 0), ingest_pos_step)
+        return (fin.net, fin.hits, fin.misses, fin.refusals)
+
+struct GenAcc:
+    net: TokenStreamNet
+    eos_tok: int
+    ctx: [int]
+    out: [int]
+    halted: bool
+
+dec gen_step:
+    (acc: GenAcc, _: int) where acc.halted -> GenAcc:
+        return acc
+    (acc: GenAcc, _: int) -> GenAcc:
+        let pred = stream_predict(acc.net, acc.ctx)
+        let stop = ((pred.chosen < 0) or ((acc.eos_tok >= 0) and (pred.chosen == acc.eos_tok)))
+        let next_out = select((pred.chosen < 0), acc.out, push(acc.out, pred.chosen))
+        let raw_ctx = select((pred.chosen < 0), acc.ctx, push(acc.ctx, pred.chosen))
+        let cl = len(raw_ctx)
+        let next_ctx = select((cl > acc.net.span), slice(raw_ctx, (cl - acc.net.span), cl), raw_ctx)
+        return GenAcc(acc.net, acc.eos_tok, next_ctx, next_out, stop)
+
+dec stream_generate:
+    (net: TokenStreamNet, seed_ctx: [int], max_steps: int, eos_tok: int) -> [int]:
+        let steps = clamp_int(max_steps, 0, 128)
+        let empty_o: [int] = []
+        return fold(range_seq(0, steps), GenAcc(net, eos_tok, seed_ctx, empty_o, false), gen_step).out
+
+struct DeltaApplyAcc:
+    weights: ShardIntTable
+    keys: [int]
+    vals: [int]
+    sign: int
+
+dec apply_source_delta_step:
+    (acc: DeltaApplyAcc, idx: int) -> DeltaApplyAcc:
+        let rk = acc.keys[idx]
+        let dv = (acc.vals[idx] * acc.sign)
+        let (_, _, next_w) = shard_int_add(acc.weights, rk, dv)
+        return DeltaApplyAcc(next_w, acc.keys, acc.vals, acc.sign)
+
+dec stream_remove_source:
+    (net: TokenStreamNet, source_id: int) -> (bool, TokenStreamNet):
+        let idx = find_source_idx(net.sources, source_id)
+        return finish_toggle_source(((idx >= 0) and net.sources[idx].active), net, idx, -1, false)
+
+dec stream_restore_source:
+    (net: TokenStreamNet, source_id: int) -> (bool, TokenStreamNet):
+        let idx = find_source_idx(net.sources, source_id)
+        return finish_toggle_source(((idx >= 0) and not net.sources[idx].active), net, idx, 1, true)
+
+dec finish_toggle_source:
+    (false: bool, net: TokenStreamNet, _: int, _: int, _: bool) -> (bool, TokenStreamNet):
+        return (false, net)
+    (true: bool, net: TokenStreamNet, idx: int, sign: int, next_active: bool) -> (bool, TokenStreamNet):
+        let sb = net.sources[idx]
+        let (ks, vs) = shard_int_sorted_entries(sb.deltas)
+        let next_tw = fold(range_seq(0, len(ks)), DeltaApplyAcc(net.total_weights, ks, vs, sign), apply_source_delta_step).weights
+        let next_sb = SourceBank(sb.source_id, next_active, sb.writes, sb.deltas)
+        let next_net = TokenStreamNet(net.span, net.route_cap, net.branch_cap, net.policy, net.receipt_cut, net.decision_cut, net.allocated, net.accepted_inserts, net.refused_inserts, net.ctx_to_bucket, next_tw, net.buckets, set_at(net.sources, idx, next_sb), net.homeo)
+        return (true, next_net)
+
+dec stream_probe_source:
+    (net: TokenStreamNet, source_id: int, ctx: [int]) -> StreamSourceProbe:
+        let actual = stream_predict(net, ctx)
+        let idx = find_source_idx(net.sources, source_id)
+        let has_active = ((idx >= 0) and net.sources[idx].active)
+        let sub_tbl = select(has_active, net.sources[idx].deltas, empty_shard_int_table(16))
+        let removed = select(has_active, predict_with_filter(net, ctx, true, sub_tbl, -1), actual)
+        let restored = actual
+        let s_chg = select((removed.best_score != actual.best_score), 1, 0)
+        let c_chg = select((removed.chosen != actual.chosen), 1, 0)
+        return StreamSourceProbe(source_id, actual.chosen, actual.best_score, removed.chosen, removed.best_score, restored.chosen, s_chg, c_chg)
+
+dec stream_probe_route:
+    (net: TokenStreamNet, depth: int, tok_id: int, ctx: [int]) -> StreamRouteProbe:
+        let actual = stream_predict(net, ctx)
+        let cl = len(ctx)
+        let valid = (((depth >= 1) and (depth <= net.span)) and (depth <= cl))
+        return finish_probe_route(valid, net, depth, tok_id, ctx, cl, actual)
+
+dec finish_probe_route:
+    (false: bool, _: TokenStreamNet, depth: int, _: int, _: [int], _: int, actual: StreamPred) -> StreamRouteProbe:
+        return StreamRouteProbe(depth, 0, -1, 0, actual.chosen, actual.chosen, actual.chosen, 0, 0)
+    (true: bool, net: TokenStreamNet, depth: int, tok_id: int, ctx: [int], cl: int, actual: StreamPred) -> StreamRouteProbe:
+        let sub = slice(ctx, (cl - depth), cl)
+        let ch = encode_ctx_hash(sub)
+        let bid = shard_int_get_or(net.ctx_to_bucket, ch, -1)
+        let rk = select((bid >= 0), make_route_key(bid, tok_id), -1)
+        let w = select((rk >= 0), shard_int_get_or(net.total_weights, rk, 0), 0)
+        let removed = select((rk >= 0), predict_with_filter(net, ctx, false, empty_shard_int_table(16), rk), actual)
+        let s_chg = select((removed.best_score != actual.best_score), 1, 0)
+        let c_chg = select((removed.chosen != actual.chosen), 1, 0)
+        return StreamRouteProbe(depth, ch, rk, w, actual.chosen, removed.chosen, actual.chosen, s_chg, c_chg)
+
+dec count_active_sources_step:
+    (acc: int, sb: SourceBank) -> int:
+        return (acc + select(sb.active, 1, 0))
+
+dec stream_inspect:
+    (net: TokenStreamNet) -> [int]:
+        let nz = shard_int_nonzero_count(net.total_weights)
+        let active_src = fold(net.sources, 0, count_active_sources_step)
+        let h = net.homeo
+        return [STREAM_SCHEMA_V1, net.span, net.route_cap, net.branch_cap, net.policy, net.receipt_cut, net.decision_cut, net.allocated, nz, net.accepted_inserts, net.refused_inserts, net.buckets.count, len(net.sources), active_src, h.balance, h.burden, h.hits, h.misses, h.refusals, h.rest_count, h.pruned_routes, h.last_drive]
+
+struct ExportPageAcc:
+    net: TokenStreamNet
+    keys: [int]
+    vals: [int]
+    out: [int]
+
+dec append_export_route_step:
+    (acc: ExportPageAcc, idx: int) -> ExportPageAcc:
+        let rk = acc.keys[idx]
+        let w = acc.vals[idx]
+        let bid = route_key_bucket_id(rk)
+        let tok = route_key_tok_id(rk)
+        let b = bucket_get(acc.net.buckets, bid)
+        let p0 = push(push(push(acc.out, b.depth), tok), w)
+        let p1 = fold(b.ctx_tokens, p0, push_int_step)
+        return ExportPageAcc(acc.net, acc.keys, acc.vals, p1)
+
+dec push_int_step:
+    (xs: [int], v: int) -> [int]:
+        return push(xs, v)
+
+dec stream_graph_page:
+    (net: TokenStreamNet, offset: int, limit: int) -> (bool, [int]):
+        let ok = ((offset >= 0) and (limit >= 0))
+        return build_stream_graph_page(ok, net, offset, limit)
+
+dec build_stream_graph_page:
+    (false: bool, _: TokenStreamNet, _: int, _: int) -> (bool, [int]):
+        return (false, [])
+    (true: bool, net: TokenStreamNet, offset: int, limit: int) -> (bool, [int]):
+        let (ks, vs) = shard_int_sorted_entries(net.total_weights)
+        let total = len(ks)
+        let start = select((offset > total), total, offset)
+        let raw_end = (start + limit)
+        let stop = select(((limit == 0) or (raw_end > total)), total, raw_end)
+        let count = (stop - start)
+        let fin = fold(range_seq(start, stop), ExportPageAcc(net, ks, vs, [total, start, count]), append_export_route_step)
+        return (true, fin.out)
+
+dec push_source_meta_step:
+    (acc: [int], sb: SourceBank) -> [int]:
+        let act = select(sb.active, 1, 0)
+        return push(push(push(acc, sb.source_id), act), shard_int_len(sb.deltas))
+
+dec stream_source_ids:
+    (net: TokenStreamNet) -> [int]:
+        let empty_o: [int] = []
+        return fold(net.sources, empty_o, push_source_meta_step)
+
+dec stream_source_page:
+    (net: TokenStreamNet, source_id: int, offset: int, limit: int) -> (bool, [int]):
+        let idx = find_source_idx(net.sources, source_id)
+        let ok = (((idx >= 0) and (offset >= 0)) and (limit >= 0))
+        return build_stream_source_page(ok, net, idx, offset, limit)
+
+dec build_stream_source_page:
+    (false: bool, _: TokenStreamNet, _: int, _: int, _: int) -> (bool, [int]):
+        return (false, [])
+    (true: bool, net: TokenStreamNet, idx: int, offset: int, limit: int) -> (bool, [int]):
+        let sb = net.sources[idx]
+        let (ks, vs) = shard_int_sorted_entries(sb.deltas)
+        let total = len(ks)
+        let start = select((offset > total), total, offset)
+        let raw_end = (start + limit)
+        let stop = select(((limit == 0) or (raw_end > total)), total, raw_end)
+        let count = (stop - start)
+        let act = select(sb.active, 1, 0)
+        let fin = fold(range_seq(start, stop), ExportPageAcc(net, ks, vs, [sb.source_id, act, total, start, count]), append_export_route_step)
+        return (true, fin.out)
+
+dec stream_import_route:
+    (net: TokenStreamNet, source_id: int, ctx: [int], tok_id: int, weight: int) -> TokenStreamNet:
+        return write_single_route(net, source_id, ctx, tok_id, weight)

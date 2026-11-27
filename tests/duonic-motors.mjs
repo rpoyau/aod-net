@@ -39,12 +39,15 @@ try {
         "lcx/phrase_smoke.dec",
         "boards/smoke_watch.dec",
         "game/routed_smoke.dec",
+        "lcx/stream_smoke.dec",
     ];
     const allDec = [
         "kernel/daemon.dec",
         "lcx/cortex.dec",
         "lcx/phrase.dec",
         "lcx/daemon.dec",
+        "lcx/stream.dec",
+        "lcx/stream_daemon.dec",
         "boards/frame.dec",
         "boards/motor.dec",
         "session.dec",
@@ -60,7 +63,7 @@ try {
         "plants/bus_multi_plant.dec",
     ];
 
-    // 1. Canonical format + 6-hook native Dec audit across all 25 .dec files in aod-net
+    // 1. Canonical format + 6-hook native Dec audit across all 28 .dec files in aod-net
     for (const rel of allDec) {
         runChecked(aodc, ["fmt", "--check", rel]);
         const audit = JSON.parse(runChecked(aodc, ["audit-dec", "--stdlib", stdlib, "--json", rel]));

@@ -86,3 +86,25 @@ node tests/watch-chess-checkers.mjs /tmp/aod-session watch
 node tests/watch-chess-checkers.mjs /tmp/aod-session contrast
 node tests/watch-chess-checkers.mjs /tmp/aod-session --verify-all
 ```
+
+## Sparse Routed Language Stream, External GPT-1 Teacher, & CPU / GPU / SSD Tiers (`lcx/stream.dec`, `aodnet/{tiers,teacher}.py`)
+
+`lcx/stream.dec` (`TokenStreamNet`) and `lcx/stream_daemon.dec` extend routed learning to GPT-1-scale vocabularies (`40,478+` token IDs) without importing floating-point neural weights into `SELF`:
+
+- **Sparse active-candidate routing (`ShardIntTable` + 2-level paged `BucketStore`):** Scores only observed continuations for active context prefixes (`span = 1..8`), returning `-1` (`"?"`) rather than guessing whenever no route clears positive margin.
+- **Per-source provenance & surgical causal isolation:** Tracks every teacher or experience channel separately (`source_id`, e.g., `1 = gpt1_teacher`, `2 = live_user`, `3 = corpus`), supporting passive `probe_source` / `probe_route` and physical `remove_source` / `restore_source` so you can verify exactly what came from GPT-1 vs. live grounded memory.
+- **Homeostatic drive & consolidation rest:** Prediction surprises intensify write drive (`+2 → +5`), accurate hits taper drive toward satiety (`+1`), and `rest_consolidate` relieves burden/deficit while pruning zero-weight cancelled candidates.
+- **Exact zero-float, cut-indexed CPU + GPU + SSD tiers (`aodnet/tiers.py`):**
+  1. **CPU / RAM:** Live compiled Pure-Wave `.dec` `aod-net-stream` daemon over `/net/bus`.
+  2. **GPU (`GpuExactIntSlab`):** Uses exact `torch.int64` CUDA/MPS scoring when a GPU is present (zero floats), falling back to a bit-identical CPU `int64` slab.
+  3. **SSD (`SsdRouteStore`):** Cut-indexed stdlib `sqlite3` WAL route bank preserving multi-source provenance across restarts with microsecond demand-hydration on hot-RAM misses.
+- **External `NOT-SELF` GPT-1 / corpus teacher bridge (`aodnet/teacher.py`):** Streams text corpora, JSONL contrast transcripts, or live HuggingFace `openai-community/openai-gpt` (GPT-1) top-1 + runner-up contrast tokens across `/net/bus`.
+
+```sh
+./net-host/build-stream.sh "$AOD_DEC" /tmp/aod-stream
+node tests/gpt1-teacher-stream.mjs /tmp/aod-stream /tmp/gpt1-stream.json
+AOD_STREAM_BIN=/tmp/aod-stream PYTHONPATH=. python3 -B -m unittest discover -s tests -p test_tiers_and_teacher.py -v
+# Optional: ingest from a live GPT-1 teacher on a host with torch + transformers
+python3 -m aodnet.teacher --bin /tmp/aod-stream --ssd /tmp/aod.sqlite gpt1-hf "The old lighthouse stood"
+```
+
