@@ -75,9 +75,48 @@ if (method === "--verify-all") {
         }
     }
 
+    const speechOrganOf = run => ({
+        cap: run.speechStats.afterCorrection[0],
+        occupied: run.speechStats.afterCorrection[1],
+        evictions: run.speechStats.afterCorrection[3],
+    });
     const report = {
         status: "PASS",
         scopedTotal: scopedTot,
+        perOrganCapacity: {
+            scopedCap6400: {speechOrgan: speechOrganOf(scoped)},
+            additiveBagCap6400: {speechOrgan: speechOrganOf(bag)},
+            modulo100: {speechOrgan: speechOrganOf(mod100)},
+            modulo101: {speechOrgan: speechOrganOf(mod101)},
+            starvedCap48: {speechOrgan: speechOrganOf(starved48)},
+            blankControl: {speechOrgan: speechOrganOf(blank)},
+        },
+        separateOutcomeBuckets: {
+            patternRecall: {
+                relocated: scoped.scores["new-words-relocated"],
+                onePixelChanged: scoped.scores["new-words-one-pixel-changed"],
+            },
+            unknownWordsAndUnobserved: {
+                unobservedBeforeCorrection: scoped.scores["unobserved-fact-after-dialogue"],
+                afterCorrectionSceneSwap: scoped.scores["after-correction-scene-swap"],
+                afterCorrectionNewQuestion: scoped.scores["after-correction-new-question"],
+            },
+            actionsAndAgency: {
+                boardWho: scoped.scores["board-who"],
+                boardWhere: scoped.scores["board-where"],
+                boardBoth: scoped.scores["board-both"],
+                heldOutPair: scoped.scores["held-out-pair"],
+            },
+            storyAndCupDialogue: {
+                cupWho: scoped.scores["cup-who"],
+                cupWhere: scoped.scores["cup-where"],
+            },
+        },
+        frozenNoRetrainingControl: {
+            blankSilent: `${blankTot.silent}/${blankTot.total}`,
+            zeroRetrainTransferSceneSwap: scoped.scores["after-correction-scene-swap"],
+            zeroRetrainTransferNewQuestion: scoped.scores["after-correction-new-question"],
+        },
         additiveBagControl: {
             total: totalScore(bag.scores),
             boardWhere: bag.scores["board-where"],

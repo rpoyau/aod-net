@@ -38,6 +38,7 @@ try {
         "lcx/transfer.dec",
         "lcx/phrase_smoke.dec",
         "boards/smoke_watch.dec",
+        "game/routed_smoke.dec",
     ];
     const allDec = [
         "kernel/daemon.dec",
@@ -49,6 +50,7 @@ try {
         "session.dec",
         "game/board.dec",
         "game/net.dec",
+        "game/routed.dec",
         "game/self_play.dec",
         "game/daemon.dec",
         "marie/net.dec",
@@ -58,7 +60,7 @@ try {
         "plants/bus_multi_plant.dec",
     ];
 
-    // 1. Canonical format + 6-hook native Dec audit across all 23 .dec files in aod-net
+    // 1. Canonical format + 6-hook native Dec audit across all 25 .dec files in aod-net
     for (const rel of allDec) {
         runChecked(aodc, ["fmt", "--check", rel]);
         const audit = JSON.parse(runChecked(aodc, ["audit-dec", "--stdlib", stdlib, "--json", rel]));
@@ -66,15 +68,19 @@ try {
         assert.equal(audit.hooks_passed, 6, `expected 6/6 hooks on ${rel}`);
     }
 
-    // 2. 3-mode exact parity (VM, ORC LLJIT -O2, standalone AOT -O2) on all 8 standalone programs
+    // 2. 4-mode exact parity (VM, serialized IR compile+exec, ORC LLJIT -O2, standalone AOT -O2) on all 9 standalone programs
     const parityResults = {};
     for (const rel of plants) {
         const stem = rel.split("/").pop().replace(".dec", "");
         const bin = join(workDir, `${stem}.elf`);
+        const irFile = join(workDir, `${stem}.ir.json`);
         const vmOut = runChecked(aodc, ["run", "--fuel", "150000000", "--stdlib", stdlib, rel]);
+        runChecked(aodc, ["compile", "--stdlib", stdlib, rel, "-o", irFile]);
+        const irOut = runChecked(aodc, ["exec", "--fuel", "150000000", irFile]);
         const jitOut = runChecked(aodc, ["jit", "-O2", "--fuel", "150000000", "--stdlib", stdlib, rel]);
         runChecked(aodc, ["build", "-O2", "--stdlib", stdlib, rel, "-o", bin]);
         const aotOut = runChecked(bin, ["--fuel", "150000000"]);
+        assert.equal(vmOut, irOut, `VM vs serialized IR mismatch on ${rel}`);
         assert.equal(vmOut, jitOut, `VM vs JIT mismatch on ${rel}`);
         assert.equal(vmOut, aotOut, `VM vs AOT mismatch on ${rel}`);
         parityResults[stem] = vmOut.trim().split("\n");

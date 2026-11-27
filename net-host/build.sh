@@ -30,6 +30,6 @@ cat > "$out" <<'EOF'
 #!/bin/sh
 self_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 self_base=$(basename -- "$0")
-exec "${self_dir}/${self_base}.elf" --fuel "${AOD_NET_FUEL:-2000000000}" --mount "${AOD_NET_MOUNT:-stdio:/net/bus}" -- "$@"
+exec "${self_dir}/${self_base}.elf" --fuel "${AOD_NET_FUEL:-2000000000}" --arena-cap "${AOD_NET_ARENA_CAP:-16777216}" --mount "${AOD_NET_MOUNT:-stdio:/net/bus}" -- "$@"
 EOF
 chmod 0755 "$out"

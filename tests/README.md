@@ -17,15 +17,29 @@ AOD_KERNEL_BIN=/tmp/aod-kernel PYTHONPATH=. python3 -B -m unittest discover -s t
 
 ### Universal `OperativeNet` and `DN02` multi-plant TCP bus (`tests/duonic-motors.mjs`)
 
-1. Runs `aodc fmt --check` and `aodc audit-dec --json` (`6/6` ontological hooks) across all 23 `.dec` files in `kernel/`, `lcx/`, `boards/`, `game/`, `marie/`, `plants/`, and `session.dec`.
-2. Verifies exact 3-mode output parity (`aodc run`, `aodc jit -O2`, and standalone container-sandboxed `aodc build -O2` ELF) across all five `NOT-SELF` plants (`plants/bounce.dec`, `plants/ballistic.dec`, `plants/chiral_rotor.dec`, `plants/threshold.dec`, `plants/maze.dec`) plus `lcx/transfer.dec`, `lcx/phrase_smoke.dec`, and `boards/smoke_watch.dec`.
+1. Runs `aodc fmt --check` and `aodc audit-dec --json` (`6/6` ontological hooks) across all 25 `.dec` files in `kernel/`, `lcx/`, `boards/`, `game/`, `marie/`, `plants/`, and `session.dec`.
+2. Verifies exact 4-mode output parity (`aodc run` VM, serialized IR `aodc compile` → `aodc exec`, `aodc jit -O2`, and standalone container-sandboxed `aodc build -O2` ELF) across all five `NOT-SELF` plants (`plants/bounce.dec`, `plants/ballistic.dec`, `plants/chiral_rotor.dec`, `plants/threshold.dec`, `plants/maze.dec`) plus `lcx/transfer.dec`, `lcx/phrase_smoke.dec`, `boards/smoke_watch.dec`, and `game/routed_smoke.dec`.
 3. Spawns `kernel/daemon.dec` (`--mount tcp-listen:127.0.0.1:0:/net/bus`) across `run`, `jit -O2`, and `aot -O2`, and connects `plants/bus_multi_plant.dec` over loopback TCP to drive both Ballistic Aim (`9/9` late hits) and Corridor Maze (`7/7` optimal exits) on the same unmodified daemon binary.
 
-### Tic-tac-toe series (`tests/run-series.mjs`)
+### Tic-tac-toe series (`tests/run-series.mjs` and `tests/routed-ttt.mjs`)
 
-Retains one native `game/daemon.dec` process for 128 self-play games, checks byte-for-byte transcript parity against a passive-read shadow run, validates rejected commands (`controls.jsonl`), checks matched-history causal divergence and restoration (`matched-history.jsonl`), and runs 32 paired-opponent games (`paired-opponent.jsonl`).
+`tests/run-series.mjs` retains one native `game/daemon.dec` process for 128 self-play games, checks byte-for-byte transcript parity against a passive-read shadow run (`5627c498...`), validates rejected commands (`controls.jsonl`), checks matched-history causal divergence and restoration (`matched-history.jsonl`), and runs 32 paired-opponent games (`paired-opponent.jsonl`).
 
-Each status row stores 74 integers (zero-based offsets):
+`tests/routed-ttt.mjs` verifies the selectable routed learner (`game/routed.dec`, `game/daemon.dec`, and unified `session.dec`):
+
+```sh
+node tests/routed-ttt.mjs /tmp/aod-net /tmp/aod-session /tmp/routed-ttt.json
+node tests/routed-ttt.mjs /tmp/aod-net /tmp/aod-session /tmp/routed-ttt-131k.json --full-131072
+```
+
+1. **Flat cut-8 intervention:** Passive `probe_contact_horizon 6 4` reproduces `[1,3,5,7] → [1,3,5,6] → [1,3,5,7]` with zero live-state mutation.
+2. **Cap=1 terminal preview & `--keep-alive` persistence:** Double `peek 2` / `peek_inspect 2` agrees without mutating live receipt/cut/graph; committing once retains route `42 -> -1`, resets the board, and survives disconnect/reconnect on a Unix socket `--keep-alive` daemon.
+3. **128-game rotating curriculum & 16-game observer blocks:** Verifies probe-on == probe-off (`193` allocated, `186` nonzero, `2d3d04182e...`), Game 9 eligibility (`475 -> (-1, 0)` vs. `75 -> (-1, -1)`), Cut 409 single-route removal/restoration (`8192: 5 → 1 → 5`), and exact 16-game block cut accounting.
+4. **Independent pair vs. recursive held-out capacity & 3 teaching orders:** Evaluates `pair`, `recursive (cap = 4096)` across all three canonical teaching orders, and (with `--full-131072`) native `131,072`-game / `109,062`-route replay against the frozen `long.json` and `order-control.json` digests inside the default `16M` arena cap.
+5. **Win/loss homeostasis, motivation & voluntary rest (`homeostatic` policy):** Verifies satiety tapering on consecutive wins, intensifying deficit urgency on consecutive losses, endogenous voluntary `rest_probe` / `rest` preserving 100% of learned routes against a matched forced-no-rest control, and both-color paired-opponent trials outperforming both fresh and raw `compat` baselines.
+6. **Unified `session.dec` multi-organ check:** Verifies separate capacity/occupancy/eviction accounting across Hot Mary, Tic-Tac-Toe, `PhraseCortex`, and `MoveMemory`.
+
+Each legacy `status` row stores 74 integers (zero-based offsets):
 
 | Offsets | Fields |
 |---|---|

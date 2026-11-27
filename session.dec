@@ -1,13 +1,14 @@
 namespace aod_net_session:
-    bind /marie/net -> /net
     bind /marie/net -> /marie_net
     bind /game/board -> /board
+    bind /game/net -> /net
     bind /game/net -> /ttt_net
+    bind /game/routed -> /ttt_routed
     bind /boards/frame -> /frame
 
 use /marie_net
 
-use /ttt_net
+use /ttt_routed
 
 use aod::core:
     fold, int, len, push, select, settle
@@ -24,8 +25,6 @@ use boards::motor:
 use lcx::phrase:
     BIND_ADDITIVE_BAG, BIND_PROMPT_SCOPED, PhraseCortex, PhraseScene, WordElection, check_pixel_trits, empty_phrase_scene, phrase_cortex_init, phrase_stats, phrase_try_speak, phrase_try_teach
 
-use marie::gate::net_try_door
-
 use stdlib::aod::net:
     format_ok_ints, parse_i64_bytes, parse_i64_csv, split_ascii_words
 
@@ -39,7 +38,7 @@ struct SessionState:
     staged_action_id: int
     staged_locus: int
     field: marie_net::Net
-    ttt: ttt_net::Net
+    ttt: ttt_routed::RoutedNet
     phrase: PhraseCortex
     scene: PhraseScene
     moves: MoveMemory
@@ -49,10 +48,35 @@ dec bool_flag:
     (flag: bool) -> int:
         return select(flag, 1, 0)
 
+dec marie_door_priority:
+    (9: int) -> int:
+        return 1
+    (2: int) -> int:
+        return 0
+    (label: int) -> int:
+        assert ((label >= -2) and (label < 2))
+        return 2
+
+dec marie_eval_door_pair:
+    (left: int, right: int, left_reading: [int], right_reading: [int]) -> (bool, [int]):
+        let a = left_reading[0]
+        let b = right_reading[0]
+        let pick_left = (marie_door_priority(a) >= marie_door_priority(b))
+        let chosen = select(pick_left, left, right)
+        return (true, [chosen, a, b])
+
+dec marie_try_door:
+    (n: marie_net::Net, cue: int, left: int, right: int, mode: int) -> (bool, [int]):
+        let distinct = (left != right)
+        let (ok_l, left_reading) = select(distinct, marie_net::net_try_query(n, cue, left, mode), (false, [0]))
+        let (ok_r, right_reading) = select(ok_l, marie_net::net_try_query(n, cue, right, mode), (false, [0]))
+        let fallback: [int] = []
+        return select(ok_r, marie_eval_door_pair(left, right, left_reading, right_reading), (false, fallback))
+
 dec init_session_state:
     (accepted: bool, self_id: int, speech_cap: int, bind_mode: int, modulo_slots: int, scope_kin: bool, cue_gain: int) -> SessionState:
         let f0 = marie_net::net_init(100, 100)
-        let t0 = ttt_net::net_init()
+        let t0 = ttt_routed::routed_init_flat()
         let p0 = phrase_cortex_init(bind_mode, speech_cap, modulo_slots)
         let m0 = move_memory_init(scope_kin, cue_gain)
         return SessionState(accepted, 0, self_id, 0, 1, false, 0, -1, f0, t0, p0, empty_phrase_scene(), m0, empty_frame())
@@ -82,8 +106,9 @@ dec summary_fields:
         return append_int_list(append_int_list([st.self_id, st.cut], ps), ms)
 
 dec ttt_fields:
-    (t: ttt_net::Net) -> [int]:
-        return [t.completed, t.ply, t.outcome, t.last, ttt_net::motor(t, 1)]
+    (t: ttt_routed::RoutedNet) -> [int]:
+        let b = t.board
+        return [b.completed, b.ply, b.outcome, b.last, ttt_routed::routed_choose_move(t)]
 
 dec cmd_reset:
     (st: SessionState, words: [bytes]) -> SessionState:
@@ -115,9 +140,9 @@ dec exec_marie_choose:
     (false: bool, st: SessionState, _: int, _: int) -> SessionState:
         return reply_err(st)
     (true: bool, st: SessionState, left_c: int, right_c: int) -> SessionState:
-        let (ok_d, res) = net_try_door(st.field, 0, left_c, right_c, 1)
-        let (_, rem_res) = net_try_door(st.field, 0, left_c, right_c, 3)
-        let (_, rst_res) = net_try_door(st.field, 0, left_c, right_c, 1)
+        let (ok_d, res) = marie_try_door(st.field, 0, left_c, right_c, 1)
+        let (_, rem_res) = marie_try_door(st.field, 0, left_c, right_c, 3)
+        let (_, rst_res) = marie_try_door(st.field, 0, left_c, right_c, 1)
         return finish_marie_choose(ok_d, st, res, rem_res, rst_res)
 
 dec finish_marie_choose:
@@ -151,41 +176,89 @@ dec exec_marie_observe:
         let next_st = SessionState(true, st.turns, st.self_id, (st.cut + 1), st.next_action_id, false, 0, -1, next_field, st.ttt, st.phrase, next_scene, st.moves, st.frame)
         return select((ok_f and col_ok), reply_ok(next_st, [bool_flag(eff), col, next_field.observations]), reply_err(st))
 
+dec cmd_ttt_configure:
+    (st: SessionState, w_mode: bytes, w_span: bytes, w_cap: bytes, w_pol: bytes) -> SessionState:
+        let (ok1, mode) = parse_i64_bytes(w_mode)
+        let (ok2, span) = parse_i64_bytes(w_span)
+        let (ok3, cap) = parse_i64_bytes(w_cap)
+        let (ok4, pol) = parse_i64_bytes(w_pol)
+        let parsed = (((ok1 and ok2) and ok3) and ok4)
+        let (ok_cfg, fresh_t) = select(parsed, ttt_routed::routed_try_configure(mode, span, cap, pol), (false, st.ttt))
+        let next_st = SessionState(true, st.turns, st.self_id, (st.cut + 1), st.next_action_id, false, 0, -1, st.field, fresh_t, st.phrase, st.scene, st.moves, st.frame)
+        return select(ok_cfg, reply_ok(next_st, ttt_routed::routed_inspect(fresh_t)), reply_err(st))
+
 dec cmd_ttt_next:
     (st: SessionState) -> SessionState:
-        let (ok, next_t) = ttt_net::net_try_next(st.ttt)
+        let (ok, next_t) = ttt_routed::routed_try_next(st.ttt)
         let next_st = SessionState(true, st.turns, st.self_id, (st.cut + 1), st.next_action_id, false, 0, -1, st.field, next_t, st.phrase, st.scene, st.moves, st.frame)
         return select(ok, reply_ok(next_st, ttt_fields(next_t)), reply_err(st))
 
 dec cmd_ttt_self_move:
     (st: SessionState) -> SessionState:
-        let (ok, next_t) = ttt_net::net_try_move(st.ttt)
+        let (ok, next_t) = ttt_routed::routed_try_move(st.ttt)
         return finish_ttt_self_move(ok, st, next_t)
 
 dec finish_ttt_self_move:
-    (false: bool, st: SessionState, _: ttt_net::Net) -> SessionState:
+    (false: bool, st: SessionState, _: ttt_routed::RoutedNet) -> SessionState:
         return reply_err(st)
-    (true: bool, st: SessionState, next_t: ttt_net::Net) -> SessionState:
+    (true: bool, st: SessionState, next_t: ttt_routed::RoutedNet) -> SessionState:
         let act_id = st.next_action_id
         let empty_px: [int] = []
-        let next_scene = PhraseScene(true, (next_t.last % 3), empty_px)
+        let next_scene = PhraseScene(true, (next_t.board.last % 3), empty_px)
         let next_st = SessionState(true, st.turns, st.self_id, (st.cut + 1), (act_id + 1), false, 0, -1, st.field, next_t, st.phrase, next_scene, st.moves, st.frame)
         return reply_ok(next_st, append_int_list([act_id], ttt_fields(next_t)))
 
 dec cmd_ttt_partner_move:
     (st: SessionState, w_cell: bytes) -> SessionState:
         let (ok_c, cell) = parse_i64_bytes(w_cell)
-        let (ok_t, next_t) = select(ok_c, ttt_net::net_try_input(st.ttt, cell), (false, st.ttt))
+        let (ok_t, next_t) = select(ok_c, ttt_routed::routed_try_input(st.ttt, cell), (false, st.ttt))
         return finish_ttt_partner_move(ok_t, st, next_t)
 
 dec finish_ttt_partner_move:
-    (false: bool, st: SessionState, _: ttt_net::Net) -> SessionState:
+    (false: bool, st: SessionState, _: ttt_routed::RoutedNet) -> SessionState:
         return reply_err(st)
-    (true: bool, st: SessionState, next_t: ttt_net::Net) -> SessionState:
+    (true: bool, st: SessionState, next_t: ttt_routed::RoutedNet) -> SessionState:
         let empty_px: [int] = []
-        let next_scene = PhraseScene(false, (next_t.last % 3), empty_px)
+        let next_scene = PhraseScene(false, (next_t.board.last % 3), empty_px)
         let next_st = SessionState(true, st.turns, st.self_id, (st.cut + 1), st.next_action_id, false, 0, -1, st.field, next_t, st.phrase, next_scene, st.moves, st.frame)
         return reply_ok(next_st, ttt_fields(next_t))
+
+dec cmd_ttt_peek:
+    (st: SessionState, w_cell: bytes) -> SessionState:
+        let (ok_c, cell) = parse_i64_bytes(w_cell)
+        let (ok_t, cand) = select(ok_c, ttt_routed::routed_try_input(st.ttt, cell), (false, st.ttt))
+        return select(ok_t, reply_ok(st, ttt_routed::routed_inspect(cand)), reply_err(st))
+
+dec cmd_ttt_route_get:
+    (st: SessionState, w_key: bytes) -> SessionState:
+        let (ok_k, key) = parse_i64_bytes(w_key)
+        return select(ok_k, reply_ok(st, ttt_routed::routed_get_key(st.ttt, key)), reply_err(st))
+
+dec cmd_ttt_probe_route:
+    (st: SessionState, w_d: bytes, w_dst: bytes) -> SessionState:
+        let (ok1, d) = parse_i64_bytes(w_d)
+        let (ok2, dst) = parse_i64_bytes(w_dst)
+        let (ok_p, res) = select((ok1 and ok2), ttt_routed::routed_probe_route(st.ttt, d, dst), (false, []))
+        return select(ok_p, reply_ok(st, res), reply_err(st))
+
+dec cmd_ttt_probe_contact:
+    (st: SessionState, w_cell: bytes) -> SessionState:
+        let (ok1, cell) = parse_i64_bytes(w_cell)
+        let (ok_p, res) = select(ok1, ttt_routed::routed_probe_contact(st.ttt, cell), (false, []))
+        return select(ok_p, reply_ok(st, res), reply_err(st))
+
+dec cmd_ttt_rest_probe:
+    (st: SessionState, w_seat: bytes) -> SessionState:
+        let (ok1, seat) = parse_i64_bytes(w_seat)
+        let (ok_p, res) = select(ok1, ttt_routed::routed_rest_probe(st.ttt, seat), (false, []))
+        return select(ok_p, reply_ok(st, res), reply_err(st))
+
+dec cmd_ttt_rest:
+    (st: SessionState, w_seat: bytes) -> SessionState:
+        let (ok1, seat) = parse_i64_bytes(w_seat)
+        let (ok_r, next_t) = select(ok1, ttt_routed::routed_try_rest(st.ttt, seat), (false, st.ttt))
+        let next_st = SessionState(true, st.turns, st.self_id, (st.cut + 1), st.next_action_id, false, 0, -1, st.field, next_t, st.phrase, st.scene, st.moves, st.frame)
+        return select(ok_r, reply_ok(next_st, ttt_routed::routed_inspect(next_t)), reply_err(st))
 
 dec cmd_stage_self_act:
     (st: SessionState, w_loc: bytes) -> SessionState:
@@ -299,16 +372,37 @@ dec dispatch_words:
         return SessionState(false, (st.turns + 1), st.self_id, st.cut, st.next_action_id, st.has_staged, st.staged_action_id, st.staged_locus, st.field, st.ttt, st.phrase, st.scene, st.moves, st.frame)
     (st: SessionState, words: [bytes]) where ((len(words) == 1) and (words[0] == b"stats")) -> SessionState:
         return reply_ok(st, summary_fields(st))
+    (st: SessionState, words: [bytes]) where ((len(words) == 1) and (words[0] == b"field_stats")) -> SessionState:
+        return reply_ok(st, marie_net::net_stats(st.field))
     (st: SessionState, words: [bytes]) where ((len(words) == 1) and (words[0] == b"phrase_stats")) -> SessionState:
         return reply_ok(st, phrase_stats(st.phrase))
     (st: SessionState, words: [bytes]) where ((len(words) == 1) and (words[0] == b"board_stats")) -> SessionState:
         return reply_ok(st, move_stats(st.moves))
     (st: SessionState, words: [bytes]) where ((len(words) == 1) and (words[0] == b"ttt_status")) -> SessionState:
         return reply_ok(st, ttt_fields(st.ttt))
+    (st: SessionState, words: [bytes]) where ((len(words) == 1) and (words[0] == b"ttt_inspect")) -> SessionState:
+        return reply_ok(st, ttt_routed::routed_inspect(st.ttt))
+    (st: SessionState, words: [bytes]) where ((len(words) == 1) and (words[0] == b"ttt_probe_bank")) -> SessionState:
+        let (ok_b, res) = ttt_routed::routed_probe_bank(st.ttt)
+        return select(ok_b, reply_ok(st, res), reply_err(st))
     (st: SessionState, words: [bytes]) where ((len(words) == 1) and (words[0] == b"ttt_next")) -> SessionState:
         return cmd_ttt_next(st)
     (st: SessionState, words: [bytes]) where ((len(words) == 1) and (words[0] == b"ttt_self_move")) -> SessionState:
         return cmd_ttt_self_move(st)
+    (st: SessionState, words: [bytes]) where ((len(words) == 5) and (words[0] == b"ttt_configure")) -> SessionState:
+        return cmd_ttt_configure(st, words[1], words[2], words[3], words[4])
+    (st: SessionState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"ttt_peek")) -> SessionState:
+        return cmd_ttt_peek(st, words[1])
+    (st: SessionState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"ttt_route_get")) -> SessionState:
+        return cmd_ttt_route_get(st, words[1])
+    (st: SessionState, words: [bytes]) where ((len(words) == 3) and (words[0] == b"ttt_probe_route")) -> SessionState:
+        return cmd_ttt_probe_route(st, words[1], words[2])
+    (st: SessionState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"ttt_probe_contact")) -> SessionState:
+        return cmd_ttt_probe_contact(st, words[1])
+    (st: SessionState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"ttt_rest_probe")) -> SessionState:
+        return cmd_ttt_rest_probe(st, words[1])
+    (st: SessionState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"ttt_rest")) -> SessionState:
+        return cmd_ttt_rest(st, words[1])
     (st: SessionState, words: [bytes]) where ((len(words) == 7) and (words[0] == b"reset")) -> SessionState:
         return cmd_reset(st, words)
     (st: SessionState, words: [bytes]) where ((len(words) == 3) and (words[0] == b"marie_self_choose")) -> SessionState:

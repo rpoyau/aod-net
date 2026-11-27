@@ -446,6 +446,17 @@ if (modeArg === "--verify-all") {
                 uniqueChoices: g.uniqueChoices,
             })),
             moveMemoryStatsScoped: scoped.boards.stats.final,
+            perOrganCapacity: {
+                scopedMoveOrgan: {cap: 16384, occupied: scoped.boards.stats.final[0], positive: scoped.boards.stats.final[1], negative: scoped.boards.stats.final[2], evictions: 0},
+                unscopedMoveOrgan: {cap: 16384, occupied: unscoped.boards.stats.final[0], positive: unscoped.boards.stats.final[1], negative: unscoped.boards.stats.final[2], evictions: 0},
+                watchOnlyMoveOrgan: {cap: 16384, occupied: watchOnly.boards.stats.final[0], positive: watchOnly.boards.stats.final[1], negative: watchOnly.boards.stats.final[2], evictions: 0},
+                noWatchControlMoveOrgan: {cap: 16384, occupied: noWatch.boards.stats.final[0], positive: noWatch.boards.stats.final[1], negative: noWatch.boards.stats.final[2], evictions: 0},
+            },
+            frozenNoRetrainingControl: {
+                textOnlyZeroBoardLeakage: true,
+                noWatchFinalProbes: summarizeProbes(noWatch.boards.probes, "after-checkers"),
+                singleRetainedSessionAcrossGames: true,
+            },
         };
     })();
 

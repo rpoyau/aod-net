@@ -4,7 +4,7 @@
 
 ## Build `aodc` and the universal `SELF` kernel daemon
 
-Use `aod-dec` v4 (`v4/net-duonic-io`). From the root of this checkout, set `AOD_DEC` to its absolute source directory.
+Use the matched `aod-dec` v4 checkout (`v4/net-duonic-io`) pinned in [COMPATIBILITY.json](COMPATIBILITY.json). From the root of this checkout, set `AOD_DEC` to its absolute source directory.
 
 ```sh
 cargo build --manifest-path "$AOD_DEC/Cargo.toml" --locked --offline --release -p aod-rt -p aodc
@@ -12,15 +12,15 @@ AODC="$AOD_DEC/target/release/aodc"
 ./net-host/build-kernel.sh "$AOD_DEC" /tmp/aod-kernel
 ```
 
-`kernel/daemon.dec` wraps `stdlib::aod::net::OperativeNet` (`S_k^+ = (X_k, M_k^C, R_k)`) over `/net/bus` using binary `DN02` frames. It contains **zero domain or game rules**:
+`kernel/daemon.dec` wraps `stdlib::aod::net::OperativeNet` (`S_k^+ = (X_k, M_k^C, R_k)`) over `/net/bus` using binary `DN02` frames (byte-compatible up to `65,535` relations, with checked diagnostics past `65,535` and optional versioned `DN03` 64-bit capacity negotiation in `stdlib::aod::net`). It contains **zero domain or game rules**:
 
-1. **Factorized state (`OperativeNet`, Main §8):** `PresentCoords` (`X_k`, `P_now(S_k^+) = X_k`), `ClosureMemory` (`M_k^C`, admitted contact prefixes, issued action lineage, and bounded outer-closure windows), and `RetainedRelation` (`R_k: [RetainedRelation]` indexed by sorted `KeyIndex` binary search on `(source_i, motor_slot)`, with physical structural removal `remove_source_relations` and finite-capacity endogenous shedding).
+1. **Factorized state (`OperativeNet`, Main §8):** `PresentCoords` (`X_k`, `P_now(S_k^+) = X_k`), `ClosureMemory` (`M_k^C`, admitted contact prefixes, issued action lineage, and bounded outer-closure windows), and `RetainedRelation` (`R_k: [RetainedRelation]` indexed by size-derived `KeyIndex` / partitioned `ShardIntTable` past `65,535` keys, with physical structural removal `remove_source_relations` and finite-capacity endogenous shedding).
 2. **Proprioceptive action-return & outer folding (Manual §00):** Inbound `DuonicBoundaryFrame`s deliver `[DuonicPulse]` sensor contacts, an `admissible: [bool]` motor hinge mask, certified return traversals `y` on the previously issued `action_id` (`r_a = y - u`, strictly enforcing `issue_cut < cut`), and optional `outer_close` window closure (`eq:awareness-carriage`).
 3. **Mindfulness & Operative Self (`DuonicMotorFrame`):** Evaluates rational awareness response with optional reflexive query `q_k = -J_k` (`eq:mindfulness-stability`), computes `actual`, `removed` (`R = ∅`), and `restored` motor choices, and performs per-source structural removal `R_k \ R_{k,i}` to emit the active `operative_sources` set (`I_k^op`) and `SELF` / `BETWEEN` / `NOT-SELF` / `Null` role classification on every cut.
 
 ## Run `NOT-SELF` plants against the universal kernel
 
-Five standalone Pure-Wave `.dec` plants under `plants/` (`bounce.dec`, `ballistic.dec`, `chiral_rotor.dec`, `threshold.dec`, `maze.dec`) and `plants/bus_multi_plant.dec` (driving multiple distinct plants sequentially against a single live TCP `kernel/daemon.dec`) run identically across Exact VM, ORC LLJIT `-O2`, and standalone container-sandboxed AOT `-O2`:
+Five standalone Pure-Wave `.dec` plants under `plants/` (`bounce.dec`, `ballistic.dec`, `chiral_rotor.dec`, `threshold.dec`, `maze.dec`) and `plants/bus_multi_plant.dec` (driving multiple distinct plants sequentially against a single live TCP `kernel/daemon.dec`) run identically across Exact VM, serialized IR (`aodc compile` → `aodc exec`), ORC LLJIT `-O2`, and standalone container-sandboxed AOT `-O2`:
 
 ```sh
 "$AODC" run --fuel 50000000 --stdlib "$AOD_DEC/stdlib" plants/bounce.dec
@@ -37,15 +37,22 @@ AOD_KERNEL_BIN=/tmp/aod-kernel python3 -m aodnet.games.rotation_id
 
 ## Tic-Tac-Toe (`game/`)
 
-`game/board.dec` (`NOT-SELF`) holds 3 × 3 board geometry, winning-line checks, and legal-square masks, while `ContactLearner` in `game/net.dec` (`SELF`) holds only nine channel residuals updated by FRG cross-return receipts (`measure_cross_return`) and `select_motor_contact`.
+`game/board.dec` (`NOT-SELF`) holds 3 × 3 board geometry, winning-line checks, and legal-square masks, while `ContactLearner` in `game/net.dec` and `RoutedNet` in `game/routed.dec` (`SELF`) use plain structs and `ShardIntTable` (zero `map[...]` syntactic sugar) to run:
+
+- **Selectable routing modes** (`configure flat|pair|recursive <span 1..9> <cap> compat|homeostatic`):
+  - Default `flat` + `compat` preserves the original 74-integer `status` response and 128-game trace (`5627c498...`) byte-for-byte.
+  - Independent `pair` (`span = 2`) allocates its own length-2 bank without higher-order routes competing for its slots.
+  - `recursive` (`span = 2..9`) forms higher-order routes over retained prefixes up to `cap` (`1..262,144+` via `ShardIntTable`), with separate `compat` (exact R03 cross-return replay) and `homeostatic` (win/loss homeostasis around setpoint `balance = 0`, satiety tapering on consecutive wins, intensifying deficit urgency on consecutive losses, closure overload fatigue, and endogenous voluntary `rest` retaining 100% of learned routes) policies.
+- **Passive inspection & causal tracing:** `peek`, `peek_inspect`, `route_inspect` (versioned 56-int schema v2), `route_graph_page`, `route_get`, `probe_route`, `probe_contact`, `probe_contact_horizon`, `probe_bank`, `probe_eligibility`, `rest_probe`, `rest`, `eval_path`, `play_game`, and `play_game_next`.
 
 ```sh
 "$AODC" run --fuel 30000000 --stdlib "$AOD_DEC/stdlib" game/self_play.dec
 ./net-host/build.sh "$AOD_DEC" /tmp/aod-net tic-tac-toe
-/tmp/aod-net
+./net-host/build-session.sh "$AOD_DEC" /tmp/aod-session
+node tests/routed-ttt.mjs /tmp/aod-net /tmp/aod-session
 ```
 
-Enter `move`, `play 4`, `peek 4`, `status`, `next`, or `quit`. See [tests/README.md](tests/README.md) for the 74-integer status format and series runner.
+Enter `move`, `play 4`, `peek 4`, `status`, `configure ...`, `route_inspect`, `rest_probe 1`, `rest 1`, `next`, or `quit`. See [tests/README.md](tests/README.md) for the 74-integer status format, 56-integer route inspection schema, and `--full-131072` native qualification runner.
 
 ## Hot Mary and two-door crossing (`marie/`)
 

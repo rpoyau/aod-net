@@ -776,6 +776,26 @@ const summary = {
         starvedSpeechOccupiedRelations: starvedFailedArm.afterTrainStats.speechRelations,
         starvedSpeechSheds: starvedFailedArm.afterTrainStats.speechSheds,
     },
+    perOrganCapacity: {
+        mainCap32: {
+            taskOrgan: {cap: 64, occupied: mainArm.afterTrainStats.taskRelations, evictions: mainArm.afterTrainStats.taskSheds},
+            speechOrgan: {cap: 32, occupied: mainArm.afterTrainStats.speechRelations, evictions: mainArm.afterTrainStats.speechSheds},
+        },
+        freshControl: {
+            taskOrgan: {cap: 64, occupied: freshArm.stats.taskRelations, evictions: freshArm.stats.taskSheds},
+            speechOrgan: {cap: 32, occupied: freshArm.stats.speechRelations, evictions: freshArm.stats.speechSheds},
+        },
+        starvedCap2: {
+            taskOrgan: {cap: 64, occupied: starvedFailedArm.afterTrainStats.taskRelations, evictions: starvedFailedArm.afterTrainStats.taskSheds},
+            speechOrgan: {cap: 2, occupied: starvedFailedArm.afterTrainStats.speechRelations, evictions: starvedFailedArm.afterTrainStats.speechSheds},
+        },
+    },
+    frozenNoRetrainingControl: {
+        ticTacToeSpeechTeachingCommands: 0,
+        heldoutHotMaryErrors: mainArm.heldoutHotMary.errors,
+        ticTacToeTransferErrors: mainArm.ticTacToeRetained.errors,
+        freshControlSilenceTotal: `${freshArm.ticTacToe.silence}/${freshArm.ticTacToe.total}`,
+    },
     arms: {
         mainCap32: mainArm,
         untaughtAmbiguousSilenceControl: silenceAmbiguousArm,
