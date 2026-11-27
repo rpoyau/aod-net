@@ -22,11 +22,20 @@ import re
 from pathlib import Path
 from typing import Iterable, Optional
 
+from aodnet.curriculum import (
+    DEFAULT_OFFLINE_SEARCH_FIXTURES,
+    GAME_INSTRUCTIONS,
+    KINDERGARTEN_READERS,
+    SOURCE_GAME_RULES,
+    SOURCE_GPT1_TEACHER,
+    SOURCE_KINDERGARTEN_BOOKS,
+    SOURCE_LIVE_GAMEPLAY,
+    SOURCE_LIVE_USER,
+    SOURCE_SEARCH_PROXY,
+)
 from aodnet.tiers import TieredStreamEngine, detect_hardware, format_csv
 
-SOURCE_GPT1_TEACHER = 1
-SOURCE_LIVE_USER = 2
-SOURCE_CORPUS = 3
+SOURCE_CORPUS = SOURCE_KINDERGARTEN_BOOKS
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9']+|[.,!?;:\-]")
 
@@ -282,14 +291,20 @@ def grounded_reply(
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="External NOT-SELF GPT-1 / corpus teacher bridge for AΩD-Net (CPU + GPU + SSD)."
+        description="External NOT-SELF curriculum / GPT-1 / search-proxy bridge for AΩD-Net (CPU + GPU + SSD)."
     )
-    parser.add_argument("--bin", default=None, help="Path to compiled aod-net-stream wrapper binary")
-    parser.add_argument("--ssd", default=None, help="Path to SQLite WAL SSD route store (.sqlite)")
-    parser.add_argument("--vocab", default=None, help="Path to vocab JSON (for corpus/ask modes)")
+    parser.add_argument("--bin", default=None, help="Path to compiled aod-net-stream or unified aod-session binary")
+    parser.add_argument("--ssd", default=None, help="Path to SSD route store (.t3b ternary store or .sqlite)")
+    parser.add_argument("--ssd-backend", default="auto", choices=("auto", "t3b", "sqlite"), help="SSD backend type")
+    parser.add_argument("--ssd-cap", type=int, default=None, help="Optional hard SSD route cap (cut-indexed eviction)")
+    parser.add_argument("--session-mode", action="store_true", help="Use stream_* commands for unified session.dec")
+    parser.add_argument("--vocab", default=None, help="Path to vocab JSON (for corpus/curriculum/ask modes)")
     parser.add_argument("--span", type=int, default=4, help="Max context prefix depth (1..8)")
     parser.add_argument("--hot-cap", type=int, default=65536, help="Hot CPU RAM route cap")
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_curr = sub.add_parser("curriculum", help="Ingest built-in kindergarten reading books + game instructions")
+    p_curr.add_argument("--passes", type=int, default=2, help="Number of reading passes (default 2)")
 
     p_corp = sub.add_parser("corpus", help="Ingest one or more text files into tiered AΩD-Net")
     p_corp.add_argument("--source-id", type=int, default=SOURCE_CORPUS)
@@ -304,8 +319,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_gpt1.add_argument("--steps", type=int, default=24)
     p_gpt1.add_argument("prompts", nargs="+")
 
-    p_ask = sub.add_parser("ask", help="Query tiered AΩD-Net (CPU + SSD demand-hydration)")
+    p_ask = sub.add_parser("ask", help="Query tiered AΩD-Net (CPU + SSD demand-hydration + optional search proxy)")
     p_ask.add_argument("--max-tokens", type=int, default=16)
+    p_ask.add_argument("--google-cse", action="store_true", help="Optional: use official Google CSE API on '?' refusal")
+    p_ask.add_argument("--search-proxy-url", default=None, help="Optional: HTTP JSON search proxy URL on '?' refusal")
+    p_ask.add_argument("--offline-search", action="store_true", help="Optional: offline fixture search proxy on '?'")
     p_ask.add_argument("prompt")
 
     p_rm = sub.add_parser("remove-source", help="Remove a provenance source across CPU, GPU, and SSD")
@@ -325,11 +343,37 @@ def main(argv: Optional[list[str]] = None) -> int:
         parser.error(f"subcommand '{args.cmd}' requires --bin and --ssd")
 
     vocab = TokenVocab(args.vocab)
-    engine = TieredStreamEngine(args.bin, args.ssd, span=args.span, hot_route_cap=args.hot_cap)
+    engine = TieredStreamEngine(
+        args.bin,
+        args.ssd,
+        span=args.span,
+        hot_route_cap=args.hot_cap,
+        cmd_prefix="stream_" if args.session_mode else "",
+        ssd_route_cap=args.ssd_cap,
+        ssd_backend=args.ssd_backend,
+    )
     try:
-        if engine.ssd.stats()["total_routes"] > 0:
+        if int(engine.ssd.stats()["total_routes"]) > 0:
             engine.warm_from_ssd()
-        if args.cmd == "corpus":
+        if args.cmd == "curriculum":
+            passes = max(1, int(args.passes))
+            r_books = ingest_text_corpus(
+                engine, vocab, list(KINDERGARTEN_READERS) * passes, source_id=SOURCE_KINDERGARTEN_BOOKS
+            )
+            r_rules = ingest_text_corpus(
+                engine, vocab, list(GAME_INSTRUCTIONS) * passes, source_id=SOURCE_GAME_RULES
+            )
+            print(
+                json.dumps(
+                    {
+                        "kindergarten_books": r_books,
+                        "game_instructions": r_rules,
+                        "ssd": engine.ssd.stats(),
+                    },
+                    indent=2,
+                )
+            )
+        elif args.cmd == "corpus":
             texts = [Path(f).read_text(encoding="utf-8") for f in args.files]
             res = ingest_text_corpus(engine, vocab, texts, source_id=args.source_id)
             print(json.dumps(res, indent=2))
@@ -345,7 +389,25 @@ def main(argv: Optional[list[str]] = None) -> int:
             res = ingest_from_gpt1_hf(engine, args.prompts, model_name=args.model, max_new_tokens=args.steps)
             print(json.dumps(res, indent=2))
         elif args.cmd == "ask":
-            res = grounded_reply(engine, vocab, args.prompt, max_tokens=args.max_tokens)
+            proxy = None
+            if args.google_cse:
+                from aodnet.search_proxy import GoogleCseSearchProxy
+
+                proxy = GoogleCseSearchProxy()
+            elif args.search_proxy_url:
+                from aodnet.search_proxy import HttpJsonSearchProxy
+
+                proxy = HttpJsonSearchProxy(args.search_proxy_url)
+            elif args.offline_search:
+                from aodnet.search_proxy import OfflineFixtureSearchProxy
+
+                proxy = OfflineFixtureSearchProxy(DEFAULT_OFFLINE_SEARCH_FIXTURES)
+            if proxy is not None:
+                from aodnet.search_proxy import ask_with_optional_search
+
+                res = ask_with_optional_search(engine, vocab, args.prompt, proxy=proxy, max_tokens=args.max_tokens)
+            else:
+                res = grounded_reply(engine, vocab, args.prompt, max_tokens=args.max_tokens)
             print(json.dumps(res, indent=2))
         elif args.cmd == "remove-source":
             engine.remove_source_all_tiers(args.source_id)

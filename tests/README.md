@@ -94,13 +94,15 @@ node tests/watch-chess-checkers.mjs /tmp/aod-session --verify-all
 
 Extends the Stage 1–3 session into Stage 4 (`17` written Chess & Checkers rules, `10` unseen paraphrase quizzes `0/10 → 9/10` in `AdditiveBag` / `0/10 → 10/10` in `PromptScoped`, `24` watched Chess plies + `120` watched Checkers plies across `watch` (`144` moves, `257` occupied addresses), `contrast` (`144` + `106` moves, `329` occupied addresses), `no-watch` (`0` moves), `contrast-scoped`, and `contrast-reverse`, `11` held-out tactical/forced/demonstrator probes, `3` guided verbal self-cueing trials for `"knight"`, `"queen"`, and `"king"` with `actual` / `SILENCE` / `restored` checks, and `4` full games played from the starting board with `MoveMemory` frozen).
 
-### Sparse GPT-1 teacher stream & CPU / GPU / SSD tiers (`tests/gpt1-teacher-stream.mjs`, `tests/test_tiers_and_teacher.py`)
+### Sparse language stream, unified games + curriculum, `.t3b` Ternary SSD, & optional search proxy (`tests/gpt1-teacher-stream.mjs`, `tests/test_tiers_and_teacher.py`, `tests/test_unified_session_cap.py`)
 
 ```sh
 ./net-host/build-stream.sh "$AOD_DEC" /tmp/aod-stream
+./net-host/build-session.sh "$AOD_DEC" /tmp/aod-session
 node tests/gpt1-teacher-stream.mjs /tmp/aod-stream /tmp/gpt1-stream.json
 AOD_STREAM_BIN=/tmp/aod-stream PYTHONPATH=. python3 -B -m unittest discover -s tests -p test_tiers_and_teacher.py -v
+AOD_SESSION_BIN=/tmp/aod-session PYTHONPATH=. python3 -B -m unittest discover -s tests -p test_unified_session_cap.py -v
 ```
 
-Verifies multi-source provenance isolation (`source 1 = GPT-1 teacher` vs. `source 2 = live user`), grounded `"?"` (`-1`) refusal on withheld prompts, passive `probe_source` and single-route `probe_route`, physical `remove_source` / exact `restore_source`, `40,478`-token GPT-1 vocabulary space sparse scaling (`10,240` token steps inside the default `16M` arena cap), homeostatic satiety tapering & voluntary `rest_consolidate` dead-route pruning, Unix socket `--keep-alive` persistence, exact CPU `.dec` == GPU `int64` slab parity, and SSD SQLite WAL cold-restart demand-hydration.
+Verifies multi-source provenance isolation (`1 = GPT-1 teacher`, `2 = live user`, `3 = kindergarten books`, `4 = live gameplay`, `5 = optional search proxy`, `6 = game rules`), grounded `"?"` (`-1`) refusal on withheld prompts, curiosity-triggered search firing only on `"?"` refusal, passive `probe_source` / `probe_route`, physical `remove_source` / exact `restore_source`, `40,478`-token GPT-1 vocabulary space sparse scaling (`10,240` steps), homeostatic satiety tapering & voluntary `rest_consolidate`, zero cross-organ interference while playing Hot Mary, Tic-Tac-Toe, and Chess/Checkers inside unified `session.dec`, exact CPU `.dec` == GPU `int64` slab parity, `.t3b` Ternary Branching Store `mmap` demand-hydration vs. SQLite compression, and tight-cap (`256`-route) eviction enforcement.
 

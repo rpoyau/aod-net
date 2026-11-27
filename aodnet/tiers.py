@@ -113,15 +113,17 @@ class PredResult:
 
 
 class StreamDaemonClient:
-    """Line-framed stdio client for the compiled Pure-Wave `.dec` `aod-net-stream` daemon."""
+    """Line-framed stdio client for standalone `aod-net-stream` (`cmd_prefix=''`) or unified `session.dec` (`cmd_prefix='stream_'`)."""
 
     def __init__(
         self,
         binary: str | Path,
         arena_cap: int = 16_777_216,
         fuel: int = 20_000_000_000,
+        cmd_prefix: str = "",
     ) -> None:
         self.binary = str(Path(binary).resolve())
+        self.cmd_prefix = cmd_prefix
         env = dict(os.environ)
         env["AOD_NET_ARENA_CAP"] = str(int(arena_cap))
         env["AOD_NET_FUEL"] = str(int(fuel))
@@ -135,6 +137,9 @@ class StreamDaemonClient:
             env=env,
         )
         assert self.proc.stdin is not None and self.proc.stdout is not None
+
+    def _scmd(self, name: str) -> str:
+        return f"{self.cmd_prefix}{name}"
 
     def raw(self, cmd: str) -> str:
         assert self.proc.stdin is not None and self.proc.stdout is not None
@@ -175,10 +180,10 @@ class StreamDaemonClient:
         return out
 
     def configure(self, span: int, route_cap: int, branch_cap: int, policy: str = "homeostatic") -> dict[str, int]:
-        return self._parse_inspect(self.ok(f"configure {span} {route_cap} {branch_cap} {policy}"))
+        return self._parse_inspect(self.ok(f"{self._scmd('configure')} {span} {route_cap} {branch_cap} {policy}"))
 
     def inspect(self) -> dict[str, int]:
-        return self._parse_inspect(self.ok("inspect"))
+        return self._parse_inspect(self.ok(self._scmd("inspect")))
 
     @staticmethod
     def _parse_inspect(vals: list[int]) -> dict[str, int]:
@@ -210,43 +215,44 @@ class StreamDaemonClient:
         }
 
     def predict(self, ctx: list[int]) -> PredResult:
-        r = self.ok(f"predict {format_csv(ctx)}")
+        r = self.ok(f"{self._scmd('predict')} {format_csv(ctx)}")
         return PredResult(r[0], r[1], r[2], r[3], r[4])
 
     def observe(self, source_id: int, target_tok: int, ctx: list[int]) -> list[int]:
-        return self.ok(f"observe {source_id} {target_tok} {format_csv(ctx)}")
+        return self.ok(f"{self._scmd('observe')} {source_id} {target_tok} {format_csv(ctx)}")
 
     def teach_contrast(self, source_id: int, target_tok: int, contrasts: list[int], ctx: list[int]) -> list[int]:
         return self.ok(
-            f"teach_contrast {source_id} {target_tok} {format_csv(contrasts)} {format_csv(ctx)}"
+            f"{self._scmd('teach_contrast')} {source_id} {target_tok} {format_csv(contrasts)} {format_csv(ctx)}"
         )
 
     def ingest(self, source_id: int, seq: list[int]) -> list[int]:
-        return self.ok(f"ingest {source_id} {format_csv(seq)}")
+        return self.ok(f"{self._scmd('ingest')} {source_id} {format_csv(seq)}")
 
     def generate(self, seed_ctx: list[int], max_steps: int = 16, eos_tok: int = -1) -> list[int]:
-        return self.ok(f"generate {max_steps} {eos_tok} {format_csv(seed_ctx)}")
+        return self.ok(f"{self._scmd('generate')} {max_steps} {eos_tok} {format_csv(seed_ctx)}")
 
     def remove_source(self, source_id: int) -> list[int]:
-        return self.ok(f"remove_source {source_id}")
+        return self.ok(f"{self._scmd('remove_source')} {source_id}")
 
     def restore_source(self, source_id: int) -> list[int]:
-        return self.ok(f"restore_source {source_id}")
+        return self.ok(f"{self._scmd('restore_source')} {source_id}")
 
     def probe_source(self, source_id: int, ctx: list[int]) -> list[int]:
-        return self.ok(f"probe_source {source_id} {format_csv(ctx)}")
+        return self.ok(f"{self._scmd('probe_source')} {source_id} {format_csv(ctx)}")
 
     def probe_route(self, depth: int, tok_id: int, ctx: list[int]) -> list[int]:
-        return self.ok(f"probe_route {depth} {tok_id} {format_csv(ctx)}")
+        return self.ok(f"{self._scmd('probe_route')} {depth} {tok_id} {format_csv(ctx)}")
 
     def rest_probe(self) -> list[int]:
-        return self.ok("rest_probe")
+        return self.ok(self._scmd("rest_probe"))
 
     def rest(self, consolidate: bool = False) -> dict[str, int]:
-        return self._parse_inspect(self.ok("rest_consolidate" if consolidate else "rest"))
+        cmd = self._scmd("rest_consolidate" if consolidate else "rest")
+        return self._parse_inspect(self.ok(cmd))
 
     def source_ids(self) -> list[tuple[int, bool, int]]:
-        vals = self.ok("source_ids")
+        vals = self.ok(self._scmd("source_ids"))
         out: list[tuple[int, bool, int]] = []
         for i in range(0, len(vals), 3):
             out.append((vals[i], vals[i + 1] == 1, vals[i + 2]))
@@ -256,7 +262,7 @@ class StreamDaemonClient:
         records: list[RouteRecord] = []
         offset = 0
         while True:
-            page = self.ok(f"source_page {source_id} {offset} {page_size}")
+            page = self.ok(f"{self._scmd('source_page')} {source_id} {offset} {page_size}")
             sid, active_flag, total, start, count = page[0], page[1], page[2], page[3], page[4]
             assert sid == source_id and start == offset
             idx = 5
@@ -283,8 +289,23 @@ class StreamDaemonClient:
                 break
         return records
 
+    def export_ttt_routes(self, page_size: int = 1024) -> list[tuple[int, int]]:
+        """Export Tic-Tac-Toe routed graph `(route_key, weight)` pairs from unified `session.dec`."""
+        pairs: list[tuple[int, int]] = []
+        offset = 0
+        while True:
+            page = self.ok(f"ttt_graph_page {offset} {page_size}")
+            total, start, count = page[0], page[1], page[2]
+            assert start == offset
+            for i in range(count):
+                pairs.append((page[3 + 2 * i], page[4 + 2 * i]))
+            offset += count
+            if offset >= total or count == 0:
+                break
+        return pairs
+
     def import_route(self, source_id: int, tok_id: int, weight: int, ctx: list[int]) -> list[int]:
-        return self.ok(f"import_route {source_id} {tok_id} {weight} {format_csv(ctx)}")
+        return self.ok(f"{self._scmd('import_route')} {source_id} {tok_id} {weight} {format_csv(ctx)}")
 
     def close(self) -> None:
         try:
@@ -462,9 +483,12 @@ class GpuExactIntSlab:
 class SsdRouteStore:
     """Cut-indexed exact-integer SQLite WAL persistent route store (zero floats, zero wall clock)."""
 
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(self, db_path: str | Path, max_routes: Optional[int] = None) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.max_routes = max_routes
+        self.last_evicted = 0
+        self.total_evicted = 0
         self.conn = sqlite3.connect(str(self.db_path))
         self.conn.execute("PRAGMA journal_mode=WAL;")
         self.conn.execute("PRAGMA synchronous=NORMAL;")
@@ -484,6 +508,13 @@ class SsdRouteStore:
                 active INTEGER NOT NULL,
                 last_cut INTEGER NOT NULL,
                 PRIMARY KEY (source_id, ctx_hash, tok_id)
+            );
+            CREATE TABLE IF NOT EXISTS organ_routes (
+                organ TEXT NOT NULL,
+                route_key INTEGER NOT NULL,
+                weight INTEGER NOT NULL,
+                last_cut INTEGER NOT NULL,
+                PRIMARY KEY (organ, route_key)
             );
             CREATE INDEX IF NOT EXISTS idx_routes_ctx ON routes (ctx_hash, depth, active);
             CREATE INDEX IF NOT EXISTS idx_routes_source ON routes (source_id, active);
@@ -518,6 +549,7 @@ class SsdRouteStore:
             )
             for r in records
         ]
+        evicted_now = 0
         with self.conn:
             self.conn.executemany(
                 """
@@ -526,6 +558,39 @@ class SsdRouteStore:
                 ON CONFLICT(source_id, ctx_hash, tok_id) DO UPDATE SET
                     weight=excluded.weight,
                     active=excluded.active,
+                    last_cut=excluded.last_cut
+                """,
+                rows,
+            )
+            if self.max_routes is not None:
+                total = int(self.conn.execute("SELECT COUNT(*) FROM routes").fetchone()[0])
+                if total > self.max_routes:
+                    drop_n = total - self.max_routes
+                    self.conn.execute(
+                        """
+                        DELETE FROM routes WHERE rowid IN (
+                            SELECT rowid FROM routes
+                            ORDER BY active ASC, last_cut ASC, ABS(weight) ASC, depth ASC,
+                                     source_id ASC, ctx_hash ASC, tok_id ASC
+                            LIMIT ?
+                        )
+                        """,
+                        (drop_n,),
+                    )
+                    evicted_now = drop_n
+        self.last_evicted = evicted_now
+        self.total_evicted += evicted_now
+        return len(rows)
+
+    def upsert_organ_routes(self, organ: str, pairs: Iterable[tuple[int, int]], last_cut: int) -> int:
+        rows = [(str(organ), int(rk), int(w), int(last_cut)) for rk, w in pairs if int(w) != 0]
+        with self.conn:
+            self.conn.executemany(
+                """
+                INSERT INTO organ_routes(organ, route_key, weight, last_cut)
+                VALUES(?, ?, ?, ?)
+                ON CONFLICT(organ, route_key) DO UPDATE SET
+                    weight=excluded.weight,
                     last_cut=excluded.last_cut
                 """,
                 rows,
@@ -572,7 +637,25 @@ class SsdRouteStore:
         )
         return [self._row_to_record(r) for r in self.conn.execute(sql, (int(limit),)).fetchall()]
 
-    def stats(self) -> dict[str, int]:
+    def organ_stats(self) -> dict[str, int]:
+        rows = self.conn.execute("SELECT organ, COUNT(*) FROM organ_routes GROUP BY organ").fetchall()
+        return {str(o): int(c) for o, c in rows}
+
+    def organ_digest_sha256(self, organ: str) -> str:
+        h = hashlib.sha256()
+        rows = self.conn.execute(
+            "SELECT route_key, weight FROM organ_routes WHERE organ=? ORDER BY route_key ASC",
+            (str(organ),),
+        ).fetchall()
+        for k, w in rows:
+            h.update(f"{k}:{w}\n".encode())
+        return h.hexdigest()
+
+    def checkpoint(self) -> int:
+        self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        return self.db_path.stat().st_size if self.db_path.exists() else 0
+
+    def stats(self) -> dict[str, object]:
         total = int(self.conn.execute("SELECT COUNT(*) FROM routes").fetchone()[0])
         active = int(self.conn.execute("SELECT COUNT(*) FROM routes WHERE active = 1").fetchone()[0])
         nonzero = int(
@@ -581,10 +664,14 @@ class SsdRouteStore:
         sources = int(self.conn.execute("SELECT COUNT(DISTINCT source_id) FROM routes").fetchone()[0])
         size_bytes = self.db_path.stat().st_size if self.db_path.exists() else 0
         return {
+            "backend": "sqlite-wal",
             "total_routes": total,
             "active_routes": active,
             "nonzero_routes": nonzero,
             "sources": sources,
+            "max_routes": self.max_routes,
+            "evicted_routes": self.total_evicted,
+            "organ_routes": self.organ_stats(),
             "disk_bytes": size_bytes,
         }
 
@@ -615,8 +702,27 @@ class SsdRouteStore:
         self.conn.close()
 
 
+def open_ssd_store(
+    ssd_path: str | Path,
+    max_routes: Optional[int] = None,
+    backend: str = "auto",
+):
+    """Open either the zero-omitting Ternary Branching Store (`.t3b`) or SQLite WAL store."""
+    p = Path(ssd_path)
+    chosen = backend
+    if chosen == "auto":
+        chosen = "t3b" if p.suffix.lower() in (".t3b", ".t3s", ".t3") else "sqlite"
+    if chosen == "t3b":
+        from aodnet.t3store import TernaryBranchStore
+
+        return TernaryBranchStore(p, max_routes=max_routes)
+    if chosen == "sqlite":
+        return SsdRouteStore(p, max_routes=max_routes)
+    raise ValueError(f"unknown SSD backend: {backend!r} (expected 'auto', 't3b', or 'sqlite')")
+
+
 class TieredStreamEngine:
-    """Coordinates Hot CPU `.dec` organ + Exact-Int GPU Slab + Cut-Indexed SSD Store."""
+    """Coordinates Hot CPU `.dec` organ + Exact-Int GPU Slab + Cut-Indexed SSD Store (`.t3b` or `.sqlite`)."""
 
     def __init__(
         self,
@@ -626,20 +732,24 @@ class TieredStreamEngine:
         hot_route_cap: int = 65_536,
         branch_cap: int = 32,
         policy: str = "homeostatic",
+        cmd_prefix: str = "",
+        ssd_route_cap: Optional[int] = None,
+        ssd_backend: str = "auto",
     ) -> None:
         self.span = span
         self.hot_route_cap = hot_route_cap
         self.branch_cap = branch_cap
         self.policy = policy
-        self.daemon = StreamDaemonClient(stream_bin)
+        self.cmd_prefix = cmd_prefix
+        self.daemon = StreamDaemonClient(stream_bin, cmd_prefix=cmd_prefix)
         self.daemon.configure(span, hot_route_cap, branch_cap, policy)
-        self.ssd = SsdRouteStore(ssd_path)
+        self.ssd = open_ssd_store(ssd_path, max_routes=ssd_route_cap, backend=ssd_backend)
         self.gpu = GpuExactIntSlab(span)
         self.hydrated_from_ssd = 0
         self.ssd_flushes = 0
         self.voluntary_rests = 0
         self._hot_keys: set[tuple[int, int, int, int]] = set()
-        self._partial_ram = self.ssd.stats()["active_routes"] > 0
+        self._partial_ram = int(self.ssd.stats()["active_routes"]) > 0
 
     def flush_to_ssd_and_gpu(self) -> dict[str, int]:
         """Persist every provenance-tagged source bank from hot CPU `.dec` to SSD and refresh GPU slab."""
@@ -650,9 +760,9 @@ class TieredStreamEngine:
             all_records.extend(self.daemon.export_source_routes(sid, last_cut=cut))
         written = self.ssd.upsert_routes(all_records)
         self._hot_keys = {
-            (r.source_id, r.depth, r.ctx_hash, r.tok_id) for r in all_records if r.active
+            (r.source_id, r.depth, r.ctx_hash, r.tok_id) for r in all_records if r.active and r.weight != 0
         }
-        self._partial_ram = len(self._hot_keys) < self.ssd.stats()["active_routes"]
+        self._partial_ram = len(self._hot_keys) < int(self.ssd.stats()["active_routes"])
         self.ssd.set_meta(
             {
                 "span": self.span,
@@ -665,7 +775,24 @@ class TieredStreamEngine:
         # Refresh GPU slab from full SSD active + inactive state (covers both hot and cold routes!)
         gpu_loaded = self.gpu.load_records(self.ssd.fetch_all(active_only=False))
         self.ssd_flushes += 1
-        return {"flushed_to_ssd": written, "gpu_loaded": gpu_loaded, "cut": cut}
+        return {
+            "flushed_to_ssd": written,
+            "evicted_from_ssd": self.ssd.last_evicted,
+            "gpu_loaded": gpu_loaded,
+            "cut": cut,
+        }
+
+    def flush_ttt_organ_to_ssd(self) -> dict[str, object]:
+        """Persist the live Tic-Tac-Toe routed organ from unified `session.dec` into the same SSD store."""
+        insp = self.daemon.ok("ttt_inspect")
+        cut = insp[11] if len(insp) > 11 else 0
+        pairs = self.daemon.export_ttt_routes()
+        written = self.ssd.upsert_organ_routes("ttt", pairs, last_cut=cut)
+        return {
+            "organ": "ttt",
+            "routes_persisted": written,
+            "digest_sha256": self.ssd.organ_digest_sha256("ttt"),
+        }
 
     def warm_from_ssd(self, max_hot_routes: Optional[int] = None) -> dict[str, int]:
         """Cold-restart warm-up: load full route set to GPU slab and top-salient routes to hot CPU `.dec`."""
@@ -678,8 +805,9 @@ class TieredStreamEngine:
             for r in hot_recs
             if (r.source_id, r.depth, r.ctx_hash, r.tok_id) not in self._hot_keys
         ]
+        imp = self.daemon._scmd("import_route")
         cmds = [
-            f"import_route {r.source_id} {r.tok_id} {r.weight} {format_csv(r.ctx_tokens)}"
+            f"{imp} {r.source_id} {r.tok_id} {r.weight} {format_csv(r.ctx_tokens)}"
             for r in missing
         ]
         for i in range(0, len(cmds), 64):
@@ -708,8 +836,9 @@ class TieredStreamEngine:
         ]
         if not missing:
             return hot, ("cpu-ram-hot" if hot.chosen >= 0 else "grounded-refusal")
+        imp = self.daemon._scmd("import_route")
         cmds = [
-            f"import_route {r.source_id} {r.tok_id} {r.weight} {format_csv(r.ctx_tokens)}"
+            f"{imp} {r.source_id} {r.tok_id} {r.weight} {format_csv(r.ctx_tokens)}"
             for r in missing
         ]
         self.daemon.ok_batch(cmds)
