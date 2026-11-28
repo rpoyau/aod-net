@@ -111,3 +111,20 @@ python3 -m aodnet.teacher --session-mode --bin /tmp/aod-session --ssd /tmp/aod.t
 python3 -m aodnet.teacher --session-mode --bin /tmp/aod-session --ssd /tmp/aod.t3b --vocab /tmp/vocab.json ask "in chess the knight"
 ```
 
+## Unified Pure-Wave `SELF` Engine with Respooling (`Fold↑`) & Surprise Unspooling (`Expose↓`) (`kernel/unified.dec`, `kernel/unified_daemon.dec`, `aodnet/unified.py`)
+
+`kernel/unified.dec` and `kernel/unified_daemon.dec` replace hardwired game/language organ splits with **one domain-agnostic Pure-Wave `.dec` `SELF`** speaking over `/net/bus` to pure external `NOT-SELF` sensor/actuator ports (`Hot Mary`, `Tic-Tac-Toe`, pairwise-bracket `Chess` & `Checkers`, `1D` lag-return plant, kindergarten/rule books, and optional curiosity-triggered search proxy):
+
+- **Zero domain rules or cross-organ gain tuning inside `SELF`:** `SELF` only sees `(port_id, contact_id)` contacts in its bounded `M^C` window (`32` events), selects an admissible action, and closes proprioceptive tickets via `return(action_id, readout_y, outcome ∈ {-1t, 0t, +1t})` (`A11–A12`).
+- **Canonical `A7`/`A9`/`A15–A16` invariants:** Per-port `ShardIntTable` route banks preserve cancelling `+w / -w` deltas (`A9`, surviving `rest_consolidate` and `.t3b` cold restart), toggle port availability without erasing routes (`A7`), and couple homeostatic burden to `stdlib::aod::sectors::awareness_mindfulness_eval` (`A15–A16`).
+- **Multi-octave Contact Fusion (`B0 × B0 → B1`) & Upward Chain Fusion (`B_r × B_r → B_{r+1}`, up to `B16`) with Top-Down Surprise Unspooling (`Exoshedding → Expose↓`):** Recurring winning cross-port pairs automatically fuse into `B1` cells (`eq:fusion-closure`) and climb via binary link-closure chain fusion (`eq:link-closure-ladder`) across arbitrary octaves (`B2, B3, B4, ...`), strictly rejecting `scale <= inner_scale` local impostors (`R04-NEW-041`), while losing votes peel from the outermost voting octave downward (`B_r → B_{r-1} → ... → B0`), preserving inner cells intact.
+- **Native Tesseract & Fractal-Octave Metrics (`/net/bus` `metrics`):** Reports exact zero-float `tesseract_total_cells` (`b0_cells + fused_cells_active`), 16-vertex `Q_4` chart count (`q4_tesseract_units`), base-8 octal fractal coordinate span (`00_8 -> ..._8`, `octal_digit_span`, `occupied_octaves`, `max_active_octave`), `contact_fusions`, `chain_fusions`, and the full per-rung `B0..B_max` histogram.
+- **Passive SADAR Boundary Window, Exact Rational Field Densities & REOS Sweeps (`/net/bus` `sadar_window <width>`, `compute_reos_price`):** Records bounded per-cut boundary telemetry (`signed_flux`, `abs_transport`, `reclosures`, `shed_surplus`, `top_octave`) strictly outside decision/export paths (so toggling tracing on/off leaves `.t3b` checkpoints 100% byte-identical) and computes exact `fractions.Fraction` field densities (`rho_cell`, `rho_q4`, `rho_flux`, `rho_trans`, `rho_bip`, `rho_shed`) and General Mechanics discrete REOS shadow prices (`lambda_a = -Delta rho / Delta R^(a)`) over cell-cap (`route_cap`) and window-width (`|omega|`) controls during live play.
+- **`.t3b` v2 Ternary Branching SSD & Exact-`int64` GPU Parity (`aodnet/t3store.py`, `aodnet/unified.py`):** Persists per-port `B0` tries, port availability flags, multi-octave `B1..B16` `FoldEntry` records in exact DAG creation order, and homeostatic state for bit-exact split-resume and exact CPU `.dec` == GPU `int64` scoring parity.
+
+```sh
+./net-host/build-unified.sh "$AOD_DEC" /tmp/aod-unified
+PYTHONPATH=. python3 -W error::ResourceWarning -m unittest tests/test_unified_v5_respool.py -v
+```
+
+

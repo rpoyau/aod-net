@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
-    echo "usage: $0 AOD_DEC_CHECKOUT OUTPUT_BINARY [tic-tac-toe|marie|kernel|lcx|stream|session]" >&2
+    echo "usage: $0 AOD_DEC_CHECKOUT OUTPUT_BINARY [tic-tac-toe|marie|kernel|lcx|stream|session|unified]" >&2
     exit 2
 fi
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -12,6 +12,7 @@ case "${3:-tic-tac-toe}" in
     lcx) entry_dec="$repo_root/lcx/daemon.dec" ;;
     stream) entry_dec="$repo_root/lcx/stream_daemon.dec" ;;
     session) entry_dec="$repo_root/session.dec" ;;
+    unified) entry_dec="$repo_root/kernel/unified_daemon.dec" ;;
     *) echo "unknown application" >&2; exit 2 ;;
 esac
 dec=$(CDPATH= cd -- "$1" && pwd)

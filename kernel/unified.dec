@@ -1,0 +1,1526 @@
+use aod::core:
+    fold, len, max, push, range_seq, ratio, select, set_at, slice
+
+use stdlib::aod::net:
+    ShardIntTable, empty_shard_int_table, shard_int_add, shard_int_contains, shard_int_get_or, shard_int_len, shard_int_nonzero_count, shard_int_put, shard_int_remove, shard_int_sorted_entries
+
+use stdlib::aod::sectors::awareness_mindfulness_eval
+
+const UNIFIED_SCHEMA_V1: int = 1
+
+const PAGE_SIZE: int = 64
+
+const MAX_ACTION_ID: int = 1000000
+
+const FOLD_ID_BASE: int = 900000
+
+const MAX_WINDOW: int = 32
+
+const MAX_SCALE: int = 16
+
+const MAX_FOLDS: int = 4096
+
+const MAX_SADAR_RING: int = 64
+
+const CTX_HASH_MOD: int = 10000000000000
+
+const CTX_HASH_OFFSET: int = 20000000000000
+
+const CTX_BIGRAM_BASE: int = 65537
+
+const CTX_TRIGRAM_BASE: int = 4294967296
+
+const HOMEO_MIN_BAL: int = -12
+
+const HOMEO_MAX_BAL: int = 12
+
+const HOMEO_MAX_BURDEN: int = 16
+
+const HOMEO_REST_BURDEN: int = 10
+
+const HOMEO_REST_DEFICIT: int = -8
+
+const EVICT_MODE_REFUSE: int = 0
+
+const EVICT_MODE_FIFO: int = 1
+
+struct ContactEvent:
+    port_id: int
+    contact_id: int
+    cut: int
+
+struct CandBucket:
+    depth: int
+    ctx_hash: int
+    ctx_contacts: [int]
+    cands: [int]
+
+struct BucketPage:
+    items: [CandBucket]
+
+struct BucketStore:
+    count: int
+    pages: [BucketPage]
+
+struct PortBank:
+    port_id: int
+    available: bool
+    active: bool
+    deltas: ShardIntTable
+
+struct AllocEntry:
+    port_id: int
+    route_key: int
+
+struct IssuedTicket:
+    has_pending: bool
+    action_id: int
+    issue_cut: int
+    chosen_action: int
+    admissible: [int]
+    ctx_contacts: [int]
+    ctx_ports: [int]
+    voting_folds: [int]
+
+struct FoldRecord:
+    fold_id: int
+    scale: int
+    inner_contacts: [int]
+    inner_ports: [int]
+    inner_action: int
+    commit_cut: int
+    lineage_hash: int
+    carried_r: int
+    closures: int
+    active: bool
+    removed: bool
+    exposed_count: int
+
+struct SheddingEvent:
+    cut: int
+    fold_id: int
+    closure_load: int
+    closure_cost: int
+    surplus: int
+    inner_count: int
+
+struct SadarTick:
+    cut: int
+    signed_flux: int
+    abs_transport: int
+    reclosures: int
+    shed_surplus: int
+    top_octave: int
+
+struct UnifiedHomeostasis:
+    balance: int
+    burden: int
+    win_streak: int
+    loss_streak: int
+    hits: int
+    misses: int
+    refusals: int
+    rest_count: int
+    folds_created: int
+    folds_exposed: int
+    shedding_events: int
+    last_drive: int
+    sadar_ring: [SadarTick]
+
+struct UnifiedNet:
+    span: int
+    route_cap: int
+    branch_cap: int
+    evict_mode: int
+    fold_enabled: bool
+    fold_threshold: int
+    closure_cap: int
+    cut: int
+    next_action_id: int
+    allocated_routes: int
+    accepted_inserts: int
+    refused_inserts: int
+    evictions: int
+    ctx_to_bucket: ShardIntTable
+    buckets: BucketStore
+    ports: [PortBank]
+    alloc_order: [AllocEntry]
+    window: [ContactEvent]
+    pending: IssuedTicket
+    folds: [FoldRecord]
+    last_shed: SheddingEvent
+    homeo: UnifiedHomeostasis
+
+struct UnifiedDecision:
+    chosen: int
+    best_score: int
+    second_score: int
+    cand_count: int
+    b0_score: int
+    fold_score: int
+    voting_folds: [int]
+
+struct PortProbeResult:
+    port_id: int
+    actual_action: int
+    actual_score: int
+    removed_action: int
+    removed_score: int
+    restored_action: int
+    score_changed: int
+    choice_changed: int
+
+struct FoldProbeResult:
+    fold_id: int
+    scale: int
+    actual_action: int
+    actual_score: int
+    removed_action: int
+    removed_score: int
+    restored_action: int
+    score_changed: int
+    choice_changed: int
+
+dec clamp_int:
+    (v: int, lo: int, hi: int) where (v < lo) -> int:
+        return lo
+    (v: int, _: int, hi: int) where (v > hi) -> int:
+        return hi
+    (v: int, _: int, _: int) -> int:
+        return v
+
+dec abs_int:
+    (v: int) where (v < 0) -> int:
+        return (0 - v)
+    (v: int) -> int:
+        return v
+
+struct ContainsIntAcc:
+    target: int
+    found: bool
+
+dec contains_int_step:
+    (acc: ContainsIntAcc, v: int) -> ContainsIntAcc:
+        return ContainsIntAcc(acc.target, (acc.found or (v == acc.target)))
+
+dec list_has_int:
+    (xs: [int], target: int) -> bool:
+        return fold(xs, ContainsIntAcc(target, false), contains_int_step).found
+
+dec depth_weight_multiplier:
+    (1: int) -> int:
+        return 1
+    (2: int) -> int:
+        return 3
+    (3: int) -> int:
+        return 6
+    (4: int) -> int:
+        return 10
+    (5: int) -> int:
+        return 15
+    (d: int) -> int:
+        return (d * 4)
+
+dec hash_ctx_step:
+    (acc: int, tok: int) -> int:
+        return (((acc * 1000003) + (tok + 7)) % CTX_HASH_MOD)
+
+dec encode_ctx_hash:
+    (ctx: [int]) where (len(ctx) == 0) -> int:
+        return 0
+    (ctx: [int]) where (len(ctx) == 1) -> int:
+        return (CTX_BIGRAM_BASE + ctx[0])
+    (ctx: [int]) where (len(ctx) == 2) -> int:
+        return ((CTX_TRIGRAM_BASE + (ctx[0] * 65536)) + ctx[1])
+    (ctx: [int]) -> int:
+        let seed = (len(ctx) * 1315423911)
+        let h = fold(ctx, seed, hash_ctx_step)
+        return (CTX_HASH_OFFSET + h)
+
+dec make_route_key:
+    (bid: int, act_id: int) -> int:
+        return (((bid + 1) * MAX_ACTION_ID) + act_id)
+
+dec route_key_bucket_id:
+    (rk: int) -> int:
+        return ((rk // MAX_ACTION_ID) - 1)
+
+dec route_key_action_id:
+    (rk: int) -> int:
+        return (rk % MAX_ACTION_ID)
+
+dec compute_fold_lineage_hash:
+    (scale: int, inner_c: [int], inner_p: [int], action: int, commit_cut: int) -> int:
+        let h0 = ((((scale * 1315423911) + (action * 31337)) + commit_cut) % CTX_HASH_MOD)
+        let h1 = fold(inner_c, h0, hash_ctx_step)
+        let h2 = fold(inner_p, h1, hash_ctx_step)
+        return (CTX_HASH_OFFSET + h2)
+
+dec empty_bucket_store:
+    () -> BucketStore:
+        let empty_pages: [BucketPage] = []
+        return BucketStore(0, empty_pages)
+
+dec bucket_get:
+    (store: BucketStore, bid: int) -> CandBucket:
+        let p = (bid // PAGE_SIZE)
+        let off = (bid % PAGE_SIZE)
+        return store.pages[p].items[off]
+
+dec bucket_set:
+    (store: BucketStore, bid: int, b: CandBucket) -> BucketStore:
+        let p = (bid // PAGE_SIZE)
+        let off = (bid % PAGE_SIZE)
+        let old_pg = store.pages[p]
+        let new_pg = BucketPage(set_at(old_pg.items, off, b))
+        return BucketStore(store.count, set_at(store.pages, p, new_pg))
+
+dec bucket_append:
+    (store: BucketStore, b: CandBucket) -> (BucketStore, int):
+        let bid = store.count
+        let p = (bid // PAGE_SIZE)
+        let need_page = (p >= len(store.pages))
+        return finish_bucket_append(need_page, store, bid, p, b)
+
+dec finish_bucket_append:
+    (true: bool, store: BucketStore, bid: int, _: int, b: CandBucket) -> (BucketStore, int):
+        let new_pg = BucketPage([b])
+        return (BucketStore((bid + 1), push(store.pages, new_pg)), bid)
+    (false: bool, store: BucketStore, bid: int, p: int, b: CandBucket) -> (BucketStore, int):
+        let old_pg = store.pages[p]
+        let new_pg = BucketPage(push(old_pg.items, b))
+        return (BucketStore((bid + 1), set_at(store.pages, p, new_pg)), bid)
+
+dec empty_ticket:
+    () -> IssuedTicket:
+        let e1: [int] = []
+        let e2: [int] = []
+        let e3: [int] = []
+        let e4: [int] = []
+        return IssuedTicket(false, 0, -1, -1, e1, e2, e3, e4)
+
+dec empty_shed:
+    () -> SheddingEvent:
+        return SheddingEvent(-1, -1, 0, 0, 0, 0)
+
+dec empty_homeo:
+    () -> UnifiedHomeostasis:
+        let es: [SadarTick] = []
+        return UnifiedHomeostasis(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, es)
+
+dec make_unified_net:
+    (span: int, route_cap: int, branch_cap: int, evict_mode: int, fold_enabled: bool, fold_threshold: int, closure_cap: int) -> UnifiedNet:
+        let sp = clamp_int(span, 1, 8)
+        let rc = select((route_cap < 1), 65536, route_cap)
+        let bc = clamp_int(branch_cap, 2, 64)
+        let em = select((evict_mode == EVICT_MODE_FIFO), EVICT_MODE_FIFO, EVICT_MODE_REFUSE)
+        let ft = clamp_int(fold_threshold, 1, 8)
+        let cc = select((closure_cap < 1), 4, closure_cap)
+        let ep: [PortBank] = []
+        let ea: [AllocEntry] = []
+        let ew: [ContactEvent] = []
+        let ef: [FoldRecord] = []
+        return UnifiedNet(sp, rc, bc, em, fold_enabled, ft, cc, 0, 1, 0, 0, 0, 0, empty_shard_int_table(512), empty_bucket_store(), ep, ea, ew, empty_ticket(), ef, empty_shed(), empty_homeo())
+
+struct PortFindAcc:
+    target_id: int
+    idx: int
+    found_idx: int
+
+dec find_port_step:
+    (acc: PortFindAcc, pb: PortBank) -> PortFindAcc:
+        let hit = ((acc.found_idx < 0) and (pb.port_id == acc.target_id))
+        return PortFindAcc(acc.target_id, (acc.idx + 1), select(hit, acc.idx, acc.found_idx))
+
+dec find_port_idx:
+    (ports: [PortBank], port_id: int) -> int:
+        return fold(ports, PortFindAcc(port_id, 0, -1), find_port_step).found_idx
+
+dec ensure_port:
+    (ports: [PortBank], port_id: int) -> ([PortBank], int):
+        let idx = find_port_idx(ports, port_id)
+        return finish_ensure_port((idx >= 0), ports, idx, port_id)
+
+dec finish_ensure_port:
+    (true: bool, ports: [PortBank], idx: int, _: int) -> ([PortBank], int):
+        return (ports, idx)
+    (false: bool, ports: [PortBank], _: int, port_id: int) -> ([PortBank], int):
+        let idx = len(ports)
+        let next_p = push(ports, PortBank(port_id, true, true, empty_shard_int_table(128)))
+        return (next_p, idx)
+
+dec is_port_live:
+    (ports: [PortBank], port_id: int, exclude_port: int) -> bool:
+        let idx = find_port_idx(ports, port_id)
+        return check_port_live((idx >= 0), ports, idx, port_id, exclude_port)
+
+dec check_port_live:
+    (false: bool, _: [PortBank], _: int, _: int, _: int) -> bool:
+        return false
+    (true: bool, ports: [PortBank], idx: int, port_id: int, exclude_port: int) -> bool:
+        let pb = ports[idx]
+        return ((pb.active and pb.available) and (port_id != exclude_port))
+
+dec window_contact_ids_step:
+    (acc: [int], ev: ContactEvent) -> [int]:
+        return push(acc, ev.contact_id)
+
+dec window_port_ids_step:
+    (acc: [int], ev: ContactEvent) -> [int]:
+        return push(acc, ev.port_id)
+
+dec window_contacts:
+    (win: [ContactEvent]) -> [int]:
+        let empty: [int] = []
+        return fold(win, empty, window_contact_ids_step)
+
+dec window_ports:
+    (win: [ContactEvent]) -> [int]:
+        let empty: [int] = []
+        return fold(win, empty, window_port_ids_step)
+
+dec unified_sense:
+    (net: UnifiedNet, port_id: int, contact_id: int) -> UnifiedNet:
+        let (ports1, _pidx) = ensure_port(net.ports, port_id)
+        let next_cut = (net.cut + 1)
+        let ev = ContactEvent(port_id, contact_id, next_cut)
+        let raw_win = push(net.window, ev)
+        let win = select((len(raw_win) > MAX_WINDOW), slice(raw_win, (len(raw_win) - MAX_WINDOW), len(raw_win)), raw_win)
+        return UnifiedNet(net.span, net.route_cap, net.branch_cap, net.evict_mode, net.fold_enabled, net.fold_threshold, net.closure_cap, next_cut, net.next_action_id, net.allocated_routes, net.accepted_inserts, net.refused_inserts, net.evictions, net.ctx_to_bucket, net.buckets, ports1, net.alloc_order, win, net.pending, net.folds, net.last_shed, net.homeo)
+
+dec unified_clear_window:
+    (net: UnifiedNet) -> UnifiedNet:
+        let ew: [ContactEvent] = []
+        return UnifiedNet(net.span, net.route_cap, net.branch_cap, net.evict_mode, net.fold_enabled, net.fold_threshold, net.closure_cap, net.cut, net.next_action_id, net.allocated_routes, net.accepted_inserts, net.refused_inserts, net.evictions, net.ctx_to_bucket, net.buckets, net.ports, net.alloc_order, ew, net.pending, net.folds, net.last_shed, net.homeo)
+
+dec unified_set_port_available:
+    (net: UnifiedNet, port_id: int, avail: bool) -> (bool, UnifiedNet):
+        let idx = find_port_idx(net.ports, port_id)
+        return apply_port_avail((idx >= 0), net, idx, avail)
+
+dec apply_port_avail:
+    (false: bool, net: UnifiedNet, _: int, _: bool) -> (bool, UnifiedNet):
+        return (false, net)
+    (true: bool, net: UnifiedNet, idx: int, avail: bool) -> (bool, UnifiedNet):
+        let pb = net.ports[idx]
+        let next_ports = set_at(net.ports, idx, PortBank(pb.port_id, avail, pb.active, pb.deltas))
+        return (true, UnifiedNet(net.span, net.route_cap, net.branch_cap, net.evict_mode, net.fold_enabled, net.fold_threshold, net.closure_cap, net.cut, net.next_action_id, net.allocated_routes, net.accepted_inserts, net.refused_inserts, net.evictions, net.ctx_to_bucket, net.buckets, next_ports, net.alloc_order, net.window, net.pending, net.folds, net.last_shed, net.homeo))
+
+dec unified_set_port_active:
+    (net: UnifiedNet, port_id: int, active: bool) -> (bool, UnifiedNet):
+        let idx = find_port_idx(net.ports, port_id)
+        return apply_port_active((idx >= 0), net, idx, active)
+
+dec apply_port_active:
+    (false: bool, net: UnifiedNet, _: int, _: bool) -> (bool, UnifiedNet):
+        return (false, net)
+    (true: bool, net: UnifiedNet, idx: int, active: bool) -> (bool, UnifiedNet):
+        let pb = net.ports[idx]
+        let next_ports = set_at(net.ports, idx, PortBank(pb.port_id, pb.available, active, pb.deltas))
+        return (true, UnifiedNet(net.span, net.route_cap, net.branch_cap, net.evict_mode, net.fold_enabled, net.fold_threshold, net.closure_cap, net.cut, net.next_action_id, net.allocated_routes, net.accepted_inserts, net.refused_inserts, net.evictions, net.ctx_to_bucket, net.buckets, next_ports, net.alloc_order, net.window, net.pending, net.folds, net.last_shed, net.homeo))
+
+struct SumPortsAcc:
+    route_key: int
+    exclude_port: int
+    total: int
+
+dec sum_ports_step:
+    (acc: SumPortsAcc, pb: PortBank) where ((not pb.active or not pb.available) or (pb.port_id == acc.exclude_port)) -> SumPortsAcc:
+        return acc
+    (acc: SumPortsAcc, pb: PortBank) -> SumPortsAcc:
+        let w = shard_int_get_or(pb.deltas, acc.route_key, 0)
+        return SumPortsAcc(acc.route_key, acc.exclude_port, (acc.total + w))
+
+dec b0_weight_for_key:
+    (ports: [PortBank], rk: int, exclude_port: int) -> int:
+        return fold(ports, SumPortsAcc(rk, exclude_port, 0), sum_ports_step).total
+
+struct ActiveDepthsAcc:
+    net: UnifiedNet
+    ctx: [int]
+    cl: int
+    bids: [int]
+    depths: [int]
+
+dec collect_depth_step:
+    (acc: ActiveDepthsAcc, d: int) -> ActiveDepthsAcc:
+        let sub = slice(acc.ctx, (acc.cl - d), acc.cl)
+        let ch = encode_ctx_hash(sub)
+        let bid = shard_int_get_or(acc.net.ctx_to_bucket, ch, -1)
+        return select((bid >= 0), ActiveDepthsAcc(acc.net, acc.ctx, acc.cl, push(acc.bids, bid), push(acc.depths, d)), acc)
+
+struct CollectCandsAcc:
+    buckets: BucketStore
+    cands: [int]
+
+dec push_unique_cand_step:
+    (xs: [int], tok: int) -> [int]:
+        return select(list_has_int(xs, tok), xs, push(xs, tok))
+
+dec collect_bucket_cands_step:
+    (acc: CollectCandsAcc, bid: int) -> CollectCandsAcc:
+        let b = bucket_get(acc.buckets, bid)
+        return CollectCandsAcc(acc.buckets, fold(b.cands, acc.cands, push_unique_cand_step))
+
+struct ScoreB0Acc:
+    ports: [PortBank]
+    bids: [int]
+    depths: [int]
+    action: int
+    exclude_port: int
+    total: int
+
+dec score_b0_depth_step:
+    (acc: ScoreB0Acc, i: int) -> ScoreB0Acc:
+        let rk = make_route_key(acc.bids[i], acc.action)
+        let w = b0_weight_for_key(acc.ports, rk, acc.exclude_port)
+        let mult = depth_weight_multiplier(acc.depths[i])
+        return ScoreB0Acc(acc.ports, acc.bids, acc.depths, acc.action, acc.exclude_port, (acc.total + (w * mult)))
+
+dec score_b0_action:
+    (ports: [PortBank], bids: [int], depths: [int], action: int, exclude_port: int) -> int:
+        return fold(range_seq(0, len(bids)), ScoreB0Acc(ports, bids, depths, action, exclude_port, 0), score_b0_depth_step).total
+
+struct CheckInnerMatchAcc:
+    win: [ContactEvent]
+    ports: [PortBank]
+    active_b1: [int]
+    exclude_port: int
+    inner_c: [int]
+    inner_p: [int]
+    ok: bool
+
+struct FindContactInWinAcc:
+    port_id: int
+    contact_id: int
+    found: bool
+
+dec find_contact_win_step:
+    (acc: FindContactInWinAcc, ev: ContactEvent) -> FindContactInWinAcc:
+        let hit = ((ev.port_id == acc.port_id) and (ev.contact_id == acc.contact_id))
+        return FindContactInWinAcc(acc.port_id, acc.contact_id, (acc.found or hit))
+
+dec window_has_port_contact:
+    (win: [ContactEvent], port_id: int, contact_id: int) -> bool:
+        return fold(win, FindContactInWinAcc(port_id, contact_id, false), find_contact_win_step).found
+
+dec check_inner_item_step:
+    (acc: CheckInnerMatchAcc, i: int) where not acc.ok -> CheckInnerMatchAcc:
+        return acc
+    (acc: CheckInnerMatchAcc, i: int) -> CheckInnerMatchAcc:
+        let c = acc.inner_c[i]
+        let p = acc.inner_p[i]
+        let is_fold_sym = (c >= FOLD_ID_BASE)
+        let ok_b1 = list_has_int(acc.active_b1, c)
+        let ok_b0 = (is_port_live(acc.ports, p, acc.exclude_port) and window_has_port_contact(acc.win, p, c))
+        let item_ok = select(is_fold_sym, ok_b1, ok_b0)
+        return CheckInnerMatchAcc(acc.win, acc.ports, acc.active_b1, acc.exclude_port, acc.inner_c, acc.inner_p, item_ok)
+
+dec fold_matches_window:
+    (f: FoldRecord, win: [ContactEvent], ports: [PortBank], active_b1: [int], exclude_port: int, exclude_fold: int) -> bool:
+        let eligible = (((f.active and not f.removed) and (f.fold_id != exclude_fold)) and (len(f.inner_contacts) > 0))
+        return check_fold_match(eligible, f, win, ports, active_b1, exclude_port)
+
+dec check_fold_match:
+    (false: bool, _: FoldRecord, _: [ContactEvent], _: [PortBank], _: [int], _: int) -> bool:
+        return false
+    (true: bool, f: FoldRecord, win: [ContactEvent], ports: [PortBank], active_b1: [int], exclude_port: int) -> bool:
+        return fold(range_seq(0, len(f.inner_contacts)), CheckInnerMatchAcc(win, ports, active_b1, exclude_port, f.inner_contacts, f.inner_ports, true), check_inner_item_step).ok
+
+dec max_fold_scale_step:
+    (acc: int, f: FoldRecord) -> int:
+        return max(acc, f.scale)
+
+dec max_fold_scale:
+    (folds: [FoldRecord]) -> int:
+        return fold(folds, 0, max_fold_scale_step)
+
+struct ActiveFoldsAcc:
+    win: [ContactEvent]
+    ports: [PortBank]
+    active_lower: [int]
+    target_scale: int
+    exclude_port: int
+    exclude_fold: int
+    matched: [int]
+
+dec collect_scale_folds_step:
+    (acc: ActiveFoldsAcc, f: FoldRecord) where (f.scale != acc.target_scale) -> ActiveFoldsAcc:
+        return acc
+    (acc: ActiveFoldsAcc, f: FoldRecord) -> ActiveFoldsAcc:
+        let hit = fold_matches_window(f, acc.win, acc.ports, acc.active_lower, acc.exclude_port, acc.exclude_fold)
+        return select(hit, ActiveFoldsAcc(acc.win, acc.ports, acc.active_lower, acc.target_scale, acc.exclude_port, acc.exclude_fold, push(acc.matched, f.fold_id)), acc)
+
+struct ScaleSweepAcc:
+    net: UnifiedNet
+    exclude_port: int
+    exclude_fold: int
+    active_ids: [int]
+
+dec collect_rung_step:
+    (acc: ScaleSweepAcc, rung: int) -> ScaleSweepAcc:
+        let matched = fold(acc.net.folds, ActiveFoldsAcc(acc.net.window, acc.net.ports, acc.active_ids, rung, acc.exclude_port, acc.exclude_fold, acc.active_ids), collect_scale_folds_step).matched
+        return ScaleSweepAcc(acc.net, acc.exclude_port, acc.exclude_fold, matched)
+
+dec active_fold_ids_for_window:
+    (net: UnifiedNet, exclude_port: int, exclude_fold: int) -> [int]:
+        let empty: [int] = []
+        let max_s = max_fold_scale(net.folds)
+        let active_ok = (net.fold_enabled and (max_s > 0))
+        return select(active_ok, fold(range_seq(1, (max_s + 1)), ScaleSweepAcc(net, exclude_port, exclude_fold, empty), collect_rung_step).active_ids, empty)
+
+struct ScoreFoldsAcc:
+    action: int
+    active_folds: [int]
+    total: int
+    voters: [int]
+
+dec score_folds_step:
+    (acc: ScoreFoldsAcc, f: FoldRecord) where (f.inner_action != acc.action) -> ScoreFoldsAcc:
+        return acc
+    (acc: ScoreFoldsAcc, f: FoldRecord) -> ScoreFoldsAcc:
+        let live = list_has_int(acc.active_folds, f.fold_id)
+        let contrib = select(live, (f.carried_r * (f.scale + 1)), 0)
+        let next_v = select((live and (contrib > 0)), push(acc.voters, f.fold_id), acc.voters)
+        return ScoreFoldsAcc(acc.action, acc.active_folds, (acc.total + contrib), next_v)
+
+struct CollectFoldActionsAcc:
+    active_folds: [int]
+    cands: [int]
+
+dec collect_fold_actions_step:
+    (acc: CollectFoldActionsAcc, f: FoldRecord) -> CollectFoldActionsAcc:
+        let live = list_has_int(acc.active_folds, f.fold_id)
+        let next_c = select(live, push_unique_cand_step(acc.cands, f.inner_action), acc.cands)
+        return CollectFoldActionsAcc(acc.active_folds, next_c)
+
+struct EvalCandidatesAcc:
+    net: UnifiedNet
+    bids: [int]
+    depths: [int]
+    active_folds: [int]
+    exclude_port: int
+    best_act: int
+    best_score: int
+    second_score: int
+    best_b0: int
+    best_fold: int
+    best_voters: [int]
+    tied: bool
+    seen: int
+
+dec eval_candidate_step:
+    (acc: EvalCandidatesAcc, act: int) -> EvalCandidatesAcc:
+        let s0 = score_b0_action(acc.net.ports, acc.bids, acc.depths, act, acc.exclude_port)
+        let ef: [int] = []
+        let sf = fold(acc.net.folds, ScoreFoldsAcc(act, acc.active_folds, 0, ef), score_folds_step)
+        let tot = (s0 + sf.total)
+        let first = (acc.seen == 0)
+        let better = (first or (tot > acc.best_score))
+        let eq_best = (not first and (tot == acc.best_score))
+        let next_best_act = select(better, act, acc.best_act)
+        let next_best_sc = select(better, tot, acc.best_score)
+        let next_sec = select(first, -999999999, select((tot > acc.best_score), acc.best_score, select(eq_best, tot, select((tot > acc.second_score), tot, acc.second_score))))
+        let next_tied = select(better, false, select(eq_best, true, acc.tied))
+        let next_b0 = select(better, s0, acc.best_b0)
+        let next_fs = select(better, sf.total, acc.best_fold)
+        let next_v = select(better, sf.voters, acc.best_voters)
+        return EvalCandidatesAcc(acc.net, acc.bids, acc.depths, acc.active_folds, acc.exclude_port, next_best_act, next_best_sc, next_sec, next_b0, next_fs, next_v, next_tied, (acc.seen + 1))
+
+dec decide_full:
+    (net: UnifiedNet, admissible: [int], exclude_port: int, exclude_fold: int) -> (UnifiedDecision, int):
+        let ctx = window_contacts(net.window)
+        let cl = len(ctx)
+        let max_d = select((cl < net.span), cl, net.span)
+        let e1: [int] = []
+        let e2: [int] = []
+        let ad = select((max_d > 0), fold(range_seq(1, (max_d + 1)), ActiveDepthsAcc(net, ctx, cl, e1, e2), collect_depth_step), ActiveDepthsAcc(net, ctx, cl, e1, e2))
+        let act_folds = active_fold_ids_for_window(net, exclude_port, exclude_fold)
+        let open_mode = (len(admissible) == 0)
+        let e3: [int] = []
+        let b0_cands = select(open_mode, fold(ad.bids, CollectCandsAcc(net.buckets, e3), collect_bucket_cands_step).cands, admissible)
+        let all_cands = select(open_mode, fold(net.folds, CollectFoldActionsAcc(act_folds, b0_cands), collect_fold_actions_step).cands, admissible)
+        return finish_decide_full(net, ad.bids, ad.depths, act_folds, all_cands, exclude_port)
+
+dec finish_decide_full:
+    (_: UnifiedNet, _: [int], _: [int], _: [int], cands: [int], _: int) where (len(cands) == 0) -> (UnifiedDecision, int):
+        let ev: [int] = []
+        return (UnifiedDecision(-1, 0, 0, 0, 0, 0, ev), -1)
+    (net: UnifiedNet, bids: [int], depths: [int], act_folds: [int], cands: [int], exclude_port: int) -> (UnifiedDecision, int):
+        let ev: [int] = []
+        let init = EvalCandidatesAcc(net, bids, depths, act_folds, exclude_port, -1, -999999999, -999999999, 0, 0, ev, false, 0)
+        let fin = fold(cands, init, eval_candidate_step)
+        let grounded = ((fin.best_score > 0) and not fin.tied)
+        let chosen = select(grounded, fin.best_act, -1)
+        let sec = select((fin.seen > 1), fin.second_score, 0)
+        let voters = select(grounded, fin.best_voters, ev)
+        return (UnifiedDecision(chosen, fin.best_score, sec, fin.seen, fin.best_b0, fin.best_fold, voters), fin.best_act)
+
+dec decide_with_filter:
+    (net: UnifiedNet, admissible: [int], exclude_port: int, exclude_fold: int) -> UnifiedDecision:
+        let (dec_r, _best_fb) = decide_full(net, admissible, exclude_port, exclude_fold)
+        return dec_r
+
+dec unified_peek:
+    (net: UnifiedNet, admissible: [int]) -> UnifiedDecision:
+        return decide_with_filter(net, admissible, -1, -1)
+
+dec unified_act:
+    (net: UnifiedNet, admissible: [int], fallback_first: bool) -> (bool, UnifiedNet, UnifiedDecision, int):
+        return exec_unified_act(net.pending.has_pending, net, admissible, fallback_first)
+
+dec exec_unified_act:
+    (true: bool, net: UnifiedNet, _: [int], _: bool) -> (bool, UnifiedNet, UnifiedDecision, int):
+        let ev: [int] = []
+        return (false, net, UnifiedDecision(-1, 0, 0, 0, 0, 0, ev), 0)
+    (false: bool, net: UnifiedNet, admissible: [int], fallback_first: bool) -> (bool, UnifiedNet, UnifiedDecision, int):
+        let (dec_r, best_fb) = decide_full(net, admissible, -1, -1)
+        let use_fb = (((dec_r.chosen < 0) and fallback_first) and (len(admissible) > 0))
+        let fb_act = select((best_fb >= 0), best_fb, admissible[0])
+        let chosen = select(use_fb, fb_act, dec_r.chosen)
+        let refused = (chosen < 0)
+        let next_cut = (net.cut + 1)
+        let aid = select(refused, 0, net.next_action_id)
+        let next_aid = select(refused, net.next_action_id, (net.next_action_id + 1))
+        let h = net.homeo
+        let next_h = select(refused, UnifiedHomeostasis(h.balance, h.burden, h.win_streak, h.loss_streak, h.hits, h.misses, (h.refusals + 1), h.rest_count, h.folds_created, h.folds_exposed, h.shedding_events, h.last_drive, h.sadar_ring), h)
+        let tick = select(refused, empty_ticket(), IssuedTicket(true, aid, next_cut, chosen, admissible, window_contacts(net.window), window_ports(net.window), dec_r.voting_folds))
+        let out_dec = UnifiedDecision(chosen, dec_r.best_score, dec_r.second_score, dec_r.cand_count, dec_r.b0_score, dec_r.fold_score, dec_r.voting_folds)
+        let next_net = UnifiedNet(net.span, net.route_cap, net.branch_cap, net.evict_mode, net.fold_enabled, net.fold_threshold, net.closure_cap, next_cut, next_aid, net.allocated_routes, net.accepted_inserts, net.refused_inserts, net.evictions, net.ctx_to_bucket, net.buckets, net.ports, net.alloc_order, net.window, tick, net.folds, net.last_shed, next_h)
+        return (true, next_net, out_dec, aid)
+
+dec evict_oldest_if_needed:
+    (net: UnifiedNet) where ((net.allocated_routes < net.route_cap) or (net.evict_mode != EVICT_MODE_FIFO)) -> UnifiedNet:
+        return net
+    (net: UnifiedNet) where (len(net.alloc_order) == 0) -> UnifiedNet:
+        return net
+    (net: UnifiedNet) -> UnifiedNet:
+        let victim = net.alloc_order[0]
+        let rest = slice(net.alloc_order, 1, len(net.alloc_order))
+        let pidx = find_port_idx(net.ports, victim.port_id)
+        return finish_evict_oldest((pidx >= 0), net, pidx, victim.route_key, rest)
+
+dec finish_evict_oldest:
+    (false: bool, net: UnifiedNet, _: int, _: int, rest: [AllocEntry]) -> UnifiedNet:
+        return UnifiedNet(net.span, net.route_cap, net.branch_cap, net.evict_mode, net.fold_enabled, net.fold_threshold, net.closure_cap, net.cut, net.next_action_id, net.allocated_routes, net.accepted_inserts, net.refused_inserts, net.evictions, net.ctx_to_bucket, net.buckets, net.ports, rest, net.window, net.pending, net.folds, net.last_shed, net.homeo)
+    (true: bool, net: UnifiedNet, pidx: int, rk: int, rest: [AllocEntry]) -> UnifiedNet:
+        let pb = net.ports[pidx]
+        let (had, _old_v, next_d) = shard_int_remove(pb.deltas, rk)
+        let next_ports = set_at(net.ports, pidx, PortBank(pb.port_id, pb.available, pb.active, next_d))
+        let next_alloc = select((had and (net.allocated_routes > 0)), (net.allocated_routes - 1), net.allocated_routes)
+        let next_ev = select(had, (net.evictions + 1), net.evictions)
+        return UnifiedNet(net.span, net.route_cap, net.branch_cap, net.evict_mode, net.fold_enabled, net.fold_threshold, net.closure_cap, net.cut, net.next_action_id, next_alloc, net.accepted_inserts, net.refused_inserts, next_ev, net.ctx_to_bucket, net.buckets, next_ports, rest, net.window, net.pending, net.folds, net.last_shed, net.homeo)
+
+dec write_b0_single_route:
+    (net: UnifiedNet, port_id: int, sub_ctx: [int], act_id: int, delta: int) where (((delta == 0) or (act_id < 0)) or (act_id >= MAX_ACTION_ID)) -> UnifiedNet:
+        return net
+    (net: UnifiedNet, port_id: int, sub_ctx: [int], act_id: int, delta: int) -> UnifiedNet:
+        let ch = encode_ctx_hash(sub_ctx)
+        let bid = shard_int_get_or(net.ctx_to_bucket, ch, -1)
+        return write_b0_with_bucket((bid >= 0), net, port_id, sub_ctx, ch, bid, act_id, delta)
+
+dec write_b0_with_bucket:
+    (true: bool, net: UnifiedNet, port_id: int, _: [int], _: int, bid: int, act_id: int, delta: int) -> UnifiedNet:
+        let b = bucket_get(net.buckets, bid)
+        let has_c = list_has_int(b.cands, act_id)
+        let room_branch = (has_c or (len(b.cands) < net.branch_cap))
+        return apply_b0_write(room_branch, has_c, net, port_id, bid, b, act_id, delta)
+    (false: bool, net: UnifiedNet, port_id: int, sub_ctx: [int], ch: int, _: int, act_id: int, delta: int) -> UnifiedNet:
+        let net_e = evict_oldest_if_needed(net)
+        return create_bucket_if_room((net_e.allocated_routes < net_e.route_cap), net_e, port_id, sub_ctx, ch, act_id, delta)
+
+dec create_bucket_if_room:
+    (false: bool, net: UnifiedNet, _: int, _: [int], _: int, _: int, _: int) -> UnifiedNet:
+        return UnifiedNet(net.span, net.route_cap, net.branch_cap, net.evict_mode, net.fold_enabled, net.fold_threshold, net.closure_cap, net.cut, net.next_action_id, net.allocated_routes, net.accepted_inserts, (net.refused_inserts + 1), net.evictions, net.ctx_to_bucket, net.buckets, net.ports, net.alloc_order, net.window, net.pending, net.folds, net.last_shed, net.homeo)
+    (true: bool, net: UnifiedNet, port_id: int, sub_ctx: [int], ch: int, act_id: int, delta: int) -> UnifiedNet:
+        let new_b = CandBucket(len(sub_ctx), ch, sub_ctx, [act_id])
+        let (next_bs, bid) = bucket_append(net.buckets, new_b)
+        let (_is_new_c, next_c2b) = shard_int_put(net.ctx_to_bucket, ch, bid)
+        let rk = make_route_key(bid, act_id)
+        let (ports1, pidx) = ensure_port(net.ports, port_id)
+        let pb = ports1[pidx]
+        let (_is_new_d, _old_d, next_d) = shard_int_add(pb.deltas, rk, delta)
+        let next_ports = set_at(ports1, pidx, PortBank(pb.port_id, pb.available, pb.active, next_d))
+        let next_order = select((net.evict_mode == EVICT_MODE_FIFO), push(net.alloc_order, AllocEntry(port_id, rk)), net.alloc_order)
+        return UnifiedNet(net.span, net.route_cap, net.branch_cap, net.evict_mode, net.fold_enabled, net.fold_threshold, net.closure_cap, net.cut, net.next_action_id, (net.allocated_routes + 1), (net.accepted_inserts + 1), net.refused_inserts, net.evictions, next_c2b, next_bs, next_ports, next_order, net.window, net.pending, net.folds, net.last_shed, net.homeo)
+
+dec apply_b0_write:
+    (false: bool, _: bool, net: UnifiedNet, _: int, _: int, _: CandBucket, _: int, _: int) -> UnifiedNet:
+        return UnifiedNet(net.span, net.route_cap, net.branch_cap, net.evict_mode, net.fold_enabled, net.fold_threshold, net.closure_cap, net.cut, net.next_action_id, net.allocated_routes, net.accepted_inserts, (net.refused_inserts + 1), net.evictions, net.ctx_to_bucket, net.buckets, net.ports, net.alloc_order, net.window, net.pending, net.folds, net.last_shed, net.homeo)
+    (true: bool, has_c: bool, net: UnifiedNet, port_id: int, bid: int, b: CandBucket, act_id: int, delta: int) -> UnifiedNet:
+        let rk = make_route_key(bid, act_id)
+        let (ports0, pidx0) = ensure_port(net.ports, port_id)
+        let exists_for_port = shard_int_contains(ports0[pidx0].deltas, rk)
+        let net_base = UnifiedNet(net.span, net.route_cap, net.branch_cap, net.evict_mode, net.fold_enabled, net.fold_threshold, net.closure_cap, net.cut, net.next_action_id, net.allocated_routes, net.accepted_inserts, net.refused_inserts, net.evictions, net.ctx_to_bucket, net.buckets, ports0, net.alloc_order, net.window, net.pending, net.folds, net.last_shed, net.homeo)
+        let net_e = select(exists_for_port, net_base, evict_oldest_if_needed(net_base))
+        let can_alloc = (exists_for_port or (net_e.allocated_routes < net_e.route_cap))
+        return commit_b0_write(can_alloc, exists_for_port, has_c, net_e, port_id, bid, b, rk, act_id, delta)
+
+dec commit_b0_write:
+    (false: bool, _: bool, _: bool, net: UnifiedNet, _: int, _: int, _: CandBucket, _: int, _: int, _: int) -> UnifiedNet:
+        return UnifiedNet(net.span, net.route_cap, net.branch_cap, net.evict_mode, net.fold_enabled, net.fold_threshold, net.closure_cap, net.cut, net.next_action_id, net.allocated_routes, net.accepted_inserts, (net.refused_inserts + 1), net.evictions, net.ctx_to_bucket, net.buckets, net.ports, net.alloc_order, net.window, net.pending, net.folds, net.last_shed, net.homeo)
+    (true: bool, exists_for_port: bool, has_c: bool, net: UnifiedNet, port_id: int, bid: int, b: CandBucket, rk: int, act_id: int, delta: int) -> UnifiedNet:
+        let next_bs = select(has_c, net.buckets, bucket_set(net.buckets, bid, CandBucket(b.depth, b.ctx_hash, b.ctx_contacts, push(b.cands, act_id))))
+        let pidx = find_port_idx(net.ports, port_id)
+        let pb = net.ports[pidx]
+        let (_is_new_d, _old_d, next_d) = shard_int_add(pb.deltas, rk, delta)
+        let next_ports = set_at(net.ports, pidx, PortBank(pb.port_id, pb.available, pb.active, next_d))
+        let next_alloc = select(exists_for_port, net.allocated_routes, (net.allocated_routes + 1))
+        let next_acc = select(exists_for_port, net.accepted_inserts, (net.accepted_inserts + 1))
+        let next_order = select((not exists_for_port and (net.evict_mode == EVICT_MODE_FIFO)), push(net.alloc_order, AllocEntry(port_id, rk)), net.alloc_order)
+        return UnifiedNet(net.span, net.route_cap, net.branch_cap, net.evict_mode, net.fold_enabled, net.fold_threshold, net.closure_cap, net.cut, net.next_action_id, next_alloc, next_acc, net.refused_inserts, net.evictions, net.ctx_to_bucket, next_bs, next_ports, next_order, net.window, net.pending, net.folds, net.last_shed, net.homeo)
+
+struct WriteDepthsAcc:
+    net: UnifiedNet
+    ctx: [int]
+    ports: [int]
+    cl: int
+    act_id: int
+    delta: int
+
+dec write_depth_step:
+    (acc: WriteDepthsAcc, d: int) -> WriteDepthsAcc:
+        let sub = slice(acc.ctx, (acc.cl - d), acc.cl)
+        let pid = acc.ports[(acc.cl - d)]
+        let next_net = write_b0_single_route(acc.net, pid, sub, acc.act_id, acc.delta)
+        return WriteDepthsAcc(next_net, acc.ctx, acc.ports, acc.cl, acc.act_id, acc.delta)
+
+dec write_all_b0_depths:
+    (net: UnifiedNet, ctx: [int], ctx_ports: [int], act_id: int, delta: int) -> UnifiedNet:
+        let cl = len(ctx)
+        let max_d = select((cl < net.span), cl, net.span)
+        return select((max_d <= 0), net, fold(range_seq(1, (max_d + 1)), WriteDepthsAcc(net, ctx, ctx_ports, cl, act_id, delta), write_depth_step).net)
+
+struct EqListAcc:
+    a: [int]
+    b: [int]
+    eq: bool
+
+dec eq_list_fold:
+    (acc: EqListAcc, i: int) -> EqListAcc:
+        return EqListAcc(acc.a, acc.b, (acc.eq and (acc.a[i] == acc.b[i])))
+
+dec int_lists_equal:
+    (a: [int], b: [int]) where (len(a) != len(b)) -> bool:
+        return false
+    (a: [int], b: [int]) -> bool:
+        return fold(range_seq(0, len(a)), EqListAcc(a, b, true), eq_list_fold).eq
+
+struct FindFoldAcc:
+    scale: int
+    action: int
+    inner_c: [int]
+    inner_p: [int]
+    idx: int
+    found: int
+
+dec find_fold_step:
+    (acc: FindFoldAcc, f: FoldRecord) where (acc.found >= 0) -> FindFoldAcc:
+        return acc
+    (acc: FindFoldAcc, f: FoldRecord) -> FindFoldAcc:
+        let hit = ((((f.scale == acc.scale) and (f.inner_action == acc.action)) and int_lists_equal(f.inner_contacts, acc.inner_c)) and int_lists_equal(f.inner_ports, acc.inner_p))
+        return FindFoldAcc(acc.scale, acc.action, acc.inner_c, acc.inner_p, (acc.idx + 1), select(hit, acc.idx, -1))
+
+struct FindFoldByIdAcc:
+    target_id: int
+    idx: int
+    found: int
+
+dec find_fold_by_id_step:
+    (acc: FindFoldByIdAcc, f: FoldRecord) -> FindFoldByIdAcc:
+        let hit = ((acc.found < 0) and (f.fold_id == acc.target_id))
+        return FindFoldByIdAcc(acc.target_id, (acc.idx + 1), select(hit, acc.idx, acc.found))
+
+dec find_fold_idx_by_id:
+    (folds: [FoldRecord], fold_id: int) -> int:
+        return fold(folds, FindFoldByIdAcc(fold_id, 0, -1), find_fold_by_id_step).found
+
+struct MaxInnerScaleAcc:
+    folds: [FoldRecord]
+    max_scale: int
+    valid: bool
+
+dec check_inner_scale_step:
+    (acc: MaxInnerScaleAcc, c: int) where not acc.valid -> MaxInnerScaleAcc:
+        return acc
+    (acc: MaxInnerScaleAcc, c: int) where (c < FOLD_ID_BASE) -> MaxInnerScaleAcc:
+        return MaxInnerScaleAcc(acc.folds, max(acc.max_scale, 0), true)
+    (acc: MaxInnerScaleAcc, c: int) -> MaxInnerScaleAcc:
+        let idx = find_fold_idx_by_id(acc.folds, c)
+        return select((idx >= 0), MaxInnerScaleAcc(acc.folds, max(acc.max_scale, acc.folds[idx].scale), true), MaxInnerScaleAcc(acc.folds, acc.max_scale, false))
+
+dec unified_fold_offer:
+    (net: UnifiedNet, scale: int, action: int, inner_ports: [int], inner_contacts: [int], carried_delta: int, force_admit: bool) -> (bool, UnifiedNet, int):
+        let basic_ok = (((((scale >= 1) and (scale <= MAX_SCALE)) and (len(inner_contacts) > 0)) and (len(inner_contacts) == len(inner_ports))) and ((action >= 0) and (action < MAX_ACTION_ID)))
+        let sc_check = select(basic_ok, fold(inner_contacts, MaxInnerScaleAcc(net.folds, -1, true), check_inner_scale_step), MaxInnerScaleAcc(net.folds, 99, false))
+        let scale_ok = ((basic_ok and sc_check.valid) and (scale > sc_check.max_scale))
+        return exec_fold_offer(scale_ok, net, scale, action, inner_ports, inner_contacts, carried_delta, force_admit)
+
+dec exec_fold_offer:
+    (false: bool, net: UnifiedNet, _: int, _: int, _: [int], _: [int], _: int, _: bool) -> (bool, UnifiedNet, int):
+        return (false, net, -1)
+    (true: bool, net: UnifiedNet, scale: int, action: int, inner_ports: [int], inner_contacts: [int], carried_delta: int, force_admit: bool) -> (bool, UnifiedNet, int):
+        let existing = fold(net.folds, FindFoldAcc(scale, action, inner_contacts, inner_ports, 0, -1), find_fold_step).found
+        return apply_fold_upsert((existing >= 0), net, existing, scale, action, inner_ports, inner_contacts, carried_delta, force_admit)
+
+dec apply_fold_upsert:
+    (true: bool, net: UnifiedNet, idx: int, _: int, _: int, _: [int], _: [int], carried_delta: int, force_admit: bool) -> (bool, UnifiedNet, int):
+        let f = net.folds[idx]
+        let next_cl = (f.closures + 1)
+        let next_r = (f.carried_r + carried_delta)
+        let next_act = (f.active or (force_admit or (next_cl >= net.fold_threshold)))
+        let became_active = (not f.active and next_act)
+        let updated = FoldRecord(f.fold_id, f.scale, f.inner_contacts, f.inner_ports, f.inner_action, f.commit_cut, f.lineage_hash, next_r, next_cl, next_act, f.removed, f.exposed_count)
+        let next_folds = set_at(net.folds, idx, updated)
+        let h = net.homeo
+        let next_h = UnifiedHomeostasis(h.balance, h.burden, h.win_streak, h.loss_streak, h.hits, h.misses, h.refusals, h.rest_count, (h.folds_created + select(became_active, 1, 0)), h.folds_exposed, h.shedding_events, h.last_drive, h.sadar_ring)
+        return (true, UnifiedNet(net.span, net.route_cap, net.branch_cap, net.evict_mode, net.fold_enabled, net.fold_threshold, net.closure_cap, net.cut, net.next_action_id, net.allocated_routes, net.accepted_inserts, net.refused_inserts, net.evictions, net.ctx_to_bucket, net.buckets, net.ports, net.alloc_order, net.window, net.pending, next_folds, net.last_shed, next_h), f.fold_id)
+    (false: bool, net: UnifiedNet, _: int, scale: int, action: int, inner_ports: [int], inner_contacts: [int], carried_delta: int, force_admit: bool) -> (bool, UnifiedNet, int):
+        let has_room = (len(net.folds) < MAX_FOLDS)
+        return create_new_fold(has_room, net, scale, action, inner_ports, inner_contacts, carried_delta, force_admit)
+
+dec create_new_fold:
+    (false: bool, net: UnifiedNet, _: int, _: int, _: [int], _: [int], _: int, _: bool) -> (bool, UnifiedNet, int):
+        return (false, net, -1)
+    (true: bool, net: UnifiedNet, scale: int, action: int, inner_ports: [int], inner_contacts: [int], carried_delta: int, force_admit: bool) -> (bool, UnifiedNet, int):
+        let fid = (FOLD_ID_BASE + len(net.folds))
+        let lhash = compute_fold_lineage_hash(scale, inner_contacts, inner_ports, action, net.cut)
+        let act = (force_admit or (1 >= net.fold_threshold))
+        let rec = FoldRecord(fid, scale, inner_contacts, inner_ports, action, net.cut, lhash, carried_delta, 1, act, false, 0)
+        let next_folds = push(net.folds, rec)
+        let h = net.homeo
+        let next_h = UnifiedHomeostasis(h.balance, h.burden, h.win_streak, h.loss_streak, h.hits, h.misses, h.refusals, h.rest_count, (h.folds_created + select(act, 1, 0)), h.folds_exposed, h.shedding_events, h.last_drive, h.sadar_ring)
+        return (true, UnifiedNet(net.span, net.route_cap, net.branch_cap, net.evict_mode, net.fold_enabled, net.fold_threshold, net.closure_cap, net.cut, net.next_action_id, net.allocated_routes, net.accepted_inserts, net.refused_inserts, net.evictions, net.ctx_to_bucket, net.buckets, net.ports, net.alloc_order, net.window, net.pending, next_folds, net.last_shed, next_h), fid)
+
+dec unified_expose_fold:
+    (net: UnifiedNet, fold_id: int, surprise_load: int) -> (bool, UnifiedNet, SheddingEvent):
+        let idx = find_fold_idx_by_id(net.folds, fold_id)
+        let load = (net.closure_cap + surprise_load)
+        let cost = net.closure_cap
+        let surplus = max(0, (load - cost))
+        let can_shed = ((idx >= 0) and (surplus > 0))
+        return exec_expose_fold(can_shed, net, idx, fold_id, load, cost, surplus)
+
+dec exec_expose_fold:
+    (false: bool, net: UnifiedNet, _: int, fold_id: int, load: int, cost: int, surplus: int) -> (bool, UnifiedNet, SheddingEvent):
+        return (false, net, SheddingEvent(net.cut, fold_id, load, cost, surplus, 0))
+    (true: bool, net: UnifiedNet, idx: int, fold_id: int, load: int, cost: int, surplus: int) -> (bool, UnifiedNet, SheddingEvent):
+        let f = net.folds[idx]
+        let updated = FoldRecord(f.fold_id, f.scale, f.inner_contacts, f.inner_ports, f.inner_action, f.commit_cut, f.lineage_hash, f.carried_r, 0, false, f.removed, (f.exposed_count + 1))
+        let next_folds = set_at(net.folds, idx, updated)
+        let ev = SheddingEvent(net.cut, fold_id, load, cost, surplus, len(f.inner_contacts))
+        let h = net.homeo
+        let next_h = UnifiedHomeostasis(h.balance, h.burden, h.win_streak, h.loss_streak, h.hits, h.misses, h.refusals, h.rest_count, h.folds_created, (h.folds_exposed + 1), (h.shedding_events + 1), h.last_drive, h.sadar_ring)
+        return (true, UnifiedNet(net.span, net.route_cap, net.branch_cap, net.evict_mode, net.fold_enabled, net.fold_threshold, net.closure_cap, net.cut, net.next_action_id, net.allocated_routes, net.accepted_inserts, net.refused_inserts, net.evictions, net.ctx_to_bucket, net.buckets, net.ports, net.alloc_order, net.window, net.pending, next_folds, ev, next_h), ev)
+
+dec unified_set_fold_removed:
+    (net: UnifiedNet, fold_id: int, rem: bool) -> (bool, UnifiedNet):
+        let idx = find_fold_idx_by_id(net.folds, fold_id)
+        return apply_fold_removed((idx >= 0), net, idx, rem)
+
+dec apply_fold_removed:
+    (false: bool, net: UnifiedNet, _: int, _: bool) -> (bool, UnifiedNet):
+        return (false, net)
+    (true: bool, net: UnifiedNet, idx: int, rem: bool) -> (bool, UnifiedNet):
+        let f = net.folds[idx]
+        let updated = FoldRecord(f.fold_id, f.scale, f.inner_contacts, f.inner_ports, f.inner_action, f.commit_cut, f.lineage_hash, f.carried_r, f.closures, f.active, rem, f.exposed_count)
+        let next_folds = set_at(net.folds, idx, updated)
+        return (true, UnifiedNet(net.span, net.route_cap, net.branch_cap, net.evict_mode, net.fold_enabled, net.fold_threshold, net.closure_cap, net.cut, net.next_action_id, net.allocated_routes, net.accepted_inserts, net.refused_inserts, net.evictions, net.ctx_to_bucket, net.buckets, net.ports, net.alloc_order, net.window, net.pending, next_folds, net.last_shed, net.homeo))
+
+struct SeenPairBeforeAcc:
+    ctx: [int]
+    ports: [int]
+    target_p: int
+    target_c: int
+    seen: bool
+
+dec seen_pair_before_step:
+    (acc: SeenPairBeforeAcc, j: int) -> SeenPairBeforeAcc:
+        let hit = ((acc.ports[j] == acc.target_p) and (acc.ctx[j] == acc.target_c))
+        return SeenPairBeforeAcc(acc.ctx, acc.ports, acc.target_p, acc.target_c, (acc.seen or hit))
+
+dec pair_seen_before:
+    (ctx: [int], ports: [int], idx: int, p: int, c: int) where (idx <= 0) -> bool:
+        return false
+    (ctx: [int], ports: [int], idx: int, p: int, c: int) -> bool:
+        return fold(range_seq(0, idx), SeenPairBeforeAcc(ctx, ports, p, c, false), seen_pair_before_step).seen
+
+struct RespoolWindowAcc:
+    net: UnifiedNet
+    ctx: [int]
+    ports: [int]
+    last_p: int
+    last_c: int
+    action: int
+    drive: int
+    found_other: bool
+
+dec respool_window_step:
+    (acc: RespoolWindowAcc, i: int) -> RespoolWindowAcc:
+        let p = acc.ports[i]
+        let c = acc.ctx[i]
+        let is_other = (p != acc.last_p)
+        let fresh = (is_other and not pair_seen_before(acc.ctx, acc.ports, i, p, c))
+        let next_net = select(fresh, respool_cross_pair(acc.net, p, c, acc.last_p, acc.last_c, acc.action, acc.drive), acc.net)
+        return RespoolWindowAcc(next_net, acc.ctx, acc.ports, acc.last_p, acc.last_c, acc.action, acc.drive, (acc.found_other or is_other))
+
+struct FilterRungVotersAcc:
+    folds: [FoldRecord]
+    target_scale: int
+    ids: [int]
+
+dec filter_rung_voter_step:
+    (acc: FilterRungVotersAcc, fid: int) -> FilterRungVotersAcc:
+        let idx = find_fold_idx_by_id(acc.folds, fid)
+        let match_r = ((idx >= 0) and (acc.folds[idx].scale == acc.target_scale))
+        let next_ids = select((match_r and not list_has_int(acc.ids, fid)), push(acc.ids, fid), acc.ids)
+        return FilterRungVotersAcc(acc.folds, acc.target_scale, next_ids)
+
+struct ChainPairAcc:
+    net: UnifiedNet
+    next_scale: int
+    voters: [int]
+    action: int
+    drive: int
+
+dec chain_pair_step:
+    (acc: ChainPairAcc, p_idx: int) -> ChainPairAcc:
+        let f1 = acc.voters[(p_idx * 2)]
+        let f2 = acc.voters[((p_idx * 2) + 1)]
+        let (_ok, next_net, _fid) = unified_fold_offer(acc.net, acc.next_scale, acc.action, [0, 0], [f1, f2], acc.drive, false)
+        return ChainPairAcc(next_net, acc.next_scale, acc.voters, acc.action, acc.drive)
+
+struct ChainLadderAcc:
+    net: UnifiedNet
+    voting_folds: [int]
+    action: int
+    drive: int
+
+dec chain_ladder_rung_step:
+    (acc: ChainLadderAcc, rung: int) -> ChainLadderAcc:
+        let e0: [int] = []
+        let rv = fold(acc.voting_folds, FilterRungVotersAcc(acc.net.folds, rung, e0), filter_rung_voter_step).ids
+        let raw_pairs = (len(rv) // 2)
+        let n_pairs = select((raw_pairs > 4), 4, raw_pairs)
+        let next_net = select((n_pairs > 0), fold(range_seq(0, n_pairs), ChainPairAcc(acc.net, (rung + 1), rv, acc.action, acc.drive), chain_pair_step).net, acc.net)
+        return ChainLadderAcc(next_net, acc.voting_folds, acc.action, acc.drive)
+
+dec maybe_auto_respool:
+    (net: UnifiedNet, ctx: [int], ctx_ports: [int], action: int, drive: int, voting_folds: [int]) where (not net.fold_enabled or (len(ctx) == 0)) -> UnifiedNet:
+        return net
+    (net: UnifiedNet, ctx: [int], ctx_ports: [int], action: int, drive: int, voting_folds: [int]) -> UnifiedNet:
+        let cl = len(ctx)
+        let last_p = ctx_ports[(cl - 1)]
+        let last_c = ctx[(cl - 1)]
+        let scan = fold(range_seq(0, (cl - 1)), RespoolWindowAcc(net, ctx, ctx_ports, last_p, last_c, action, drive, false), respool_window_step)
+        let net1 = select(scan.found_other, scan.net, respool_same_port(net, last_p, ctx, action, drive))
+        let max_s = max_fold_scale(net1.folds)
+        let top_r = select((max_s >= MAX_SCALE), (MAX_SCALE - 1), max_s)
+        let can_chain = ((len(voting_folds) >= 2) and (top_r >= 1))
+        return select(can_chain, fold(range_seq(1, (top_r + 1)), ChainLadderAcc(net1, voting_folds, action, drive), chain_ladder_rung_step).net, net1)
+
+dec respool_cross_pair:
+    (net: UnifiedNet, p_a: int, c_a: int, p_b: int, c_b: int, action: int, drive: int) -> UnifiedNet:
+        let (_ok, next_net, _fid) = unified_fold_offer(net, 1, action, [p_a, p_b], [c_a, c_b], drive, false)
+        return next_net
+
+dec respool_same_port:
+    (net: UnifiedNet, p: int, ctx: [int], action: int, drive: int) where (len(ctx) < 2) -> UnifiedNet:
+        return net
+    (net: UnifiedNet, p: int, ctx: [int], action: int, drive: int) -> UnifiedNet:
+        let cl = len(ctx)
+        let (_ok, next_net, _fid) = unified_fold_offer(net, 1, action, [p, p], [ctx[(cl - 2)], ctx[(cl - 1)]], drive, false)
+        return next_net
+
+struct MaxVoterScaleAcc:
+    folds: [FoldRecord]
+    top_scale: int
+
+dec max_voter_scale_step:
+    (acc: MaxVoterScaleAcc, fid: int) -> MaxVoterScaleAcc:
+        let idx = find_fold_idx_by_id(acc.folds, fid)
+        let sc = select((idx >= 0), acc.folds[idx].scale, 0)
+        return MaxVoterScaleAcc(acc.folds, max(acc.top_scale, sc))
+
+struct ExposeTopAcc:
+    net: UnifiedNet
+    target_scale: int
+    surprise: int
+    total_surplus: int
+
+dec expose_top_voter_step:
+    (acc: ExposeTopAcc, fid: int) -> ExposeTopAcc:
+        let idx = find_fold_idx_by_id(acc.net.folds, fid)
+        let is_top = ((idx >= 0) and (acc.net.folds[idx].scale == acc.target_scale))
+        return apply_expose_top_voter(is_top, acc, fid)
+
+dec apply_expose_top_voter:
+    (false: bool, acc: ExposeTopAcc, _: int) -> ExposeTopAcc:
+        return acc
+    (true: bool, acc: ExposeTopAcc, fid: int) -> ExposeTopAcc:
+        let (ok, next_net, ev) = unified_expose_fold(acc.net, fid, acc.surprise)
+        let added = select(ok, ev.surplus, 0)
+        return ExposeTopAcc(next_net, acc.target_scale, acc.surprise, (acc.total_surplus + added))
+
+dec expose_top_voters:
+    (net: UnifiedNet, voting_folds: [int], surprise: int) where (len(voting_folds) == 0) -> (UnifiedNet, int):
+        return (net, 0)
+    (net: UnifiedNet, voting_folds: [int], surprise: int) -> (UnifiedNet, int):
+        let top_sc = fold(voting_folds, MaxVoterScaleAcc(net.folds, 0), max_voter_scale_step).top_scale
+        return exec_expose_top_voters((top_sc > 0), net, voting_folds, top_sc, surprise)
+
+dec exec_expose_top_voters:
+    (false: bool, net: UnifiedNet, _: [int], _: int, _: int) -> (UnifiedNet, int):
+        return (net, 0)
+    (true: bool, net: UnifiedNet, voting_folds: [int], top_sc: int, surprise: int) -> (UnifiedNet, int):
+        let res = fold(voting_folds, ExposeTopAcc(net, top_sc, surprise, 0), expose_top_voter_step)
+        return (res.net, res.total_surplus)
+
+dec total_closures_step:
+    (acc: int, f: FoldRecord) -> int:
+        return (acc + f.closures)
+
+dec total_fold_closures:
+    (folds: [FoldRecord]) -> int:
+        return fold(folds, 0, total_closures_step)
+
+dec max_active_scale_step:
+    (acc: int, f: FoldRecord) -> int:
+        return select((f.active and not f.removed), max(acc, f.scale), acc)
+
+dec max_active_fold_scale:
+    (folds: [FoldRecord]) -> int:
+        return fold(folds, 0, max_active_scale_step)
+
+dec push_sadar_tick:
+    (ring: [SadarTick], tick: SadarTick) -> [SadarTick]:
+        let raw = push(ring, tick)
+        return select((len(raw) > MAX_SADAR_RING), slice(raw, (len(raw) - MAX_SADAR_RING), len(raw)), raw)
+
+dec apply_fold_phase:
+    (true: bool, _: bool, n_b0: UnifiedNet, tick: IssuedTicket, drive: int) -> (UnifiedNet, int):
+        return (maybe_auto_respool(n_b0, tick.ctx_contacts, tick.ctx_ports, tick.chosen_action, drive, tick.voting_folds), 0)
+    (false: bool, true: bool, n_b0: UnifiedNet, tick: IssuedTicket, drive: int) -> (UnifiedNet, int):
+        return expose_top_voters(n_b0, tick.voting_folds, (n_b0.homeo.burden + drive))
+    (false: bool, false: bool, n_b0: UnifiedNet, _: IssuedTicket, _: int) -> (UnifiedNet, int):
+        return (n_b0, 0)
+
+dec compute_homeo_drive:
+    (h: UnifiedHomeostasis, is_win: bool) -> int:
+        let deficit = select((h.balance < 0), abs_int(h.balance), 0)
+        let win_d = select((h.balance >= 6), 1, select((deficit >= 6), 4, 2))
+        let loss_d = clamp_int(((2 + (deficit // 3)) + select((h.loss_streak >= 2), 1, 0)), 2, 5)
+        return select(is_win, win_d, loss_d)
+
+dec update_homeo:
+    (h: UnifiedHomeostasis, outcome: t1, drive: int, next_ring: [SadarTick]) where (outcome == 1t) -> UnifiedHomeostasis:
+        let nb = clamp_int((h.balance + 2), HOMEO_MIN_BAL, HOMEO_MAX_BAL)
+        let nbur = clamp_int((h.burden - 1), 0, HOMEO_MAX_BURDEN)
+        return UnifiedHomeostasis(nb, nbur, (h.win_streak + 1), 0, (h.hits + 1), h.misses, h.refusals, h.rest_count, h.folds_created, h.folds_exposed, h.shedding_events, drive, next_ring)
+    (h: UnifiedHomeostasis, outcome: t1, drive: int, next_ring: [SadarTick]) where (outcome == -1t) -> UnifiedHomeostasis:
+        let nb = clamp_int((h.balance - 2), HOMEO_MIN_BAL, HOMEO_MAX_BAL)
+        let nbur = clamp_int((h.burden + 2), 0, HOMEO_MAX_BURDEN)
+        return UnifiedHomeostasis(nb, nbur, 0, (h.loss_streak + 1), h.hits, (h.misses + 1), h.refusals, h.rest_count, h.folds_created, h.folds_exposed, h.shedding_events, drive, next_ring)
+    (h: UnifiedHomeostasis, _: t1, _: int, next_ring: [SadarTick]) -> UnifiedHomeostasis:
+        return UnifiedHomeostasis(h.balance, h.burden, h.win_streak, h.loss_streak, h.hits, h.misses, h.refusals, h.rest_count, h.folds_created, h.folds_exposed, h.shedding_events, h.last_drive, next_ring)
+
+dec unified_return:
+    (net: UnifiedNet, action_id: int, readout_y: int, outcome: t1) -> (bool, UnifiedNet, int):
+        let tick = net.pending
+        let next_cut = (net.cut + 1)
+        let valid = (((tick.has_pending and (tick.action_id == action_id)) and (action_id > 0)) and (tick.issue_cut < next_cut))
+        return exec_unified_return(valid, net, tick, next_cut, readout_y, outcome)
+
+dec exec_unified_return:
+    (false: bool, net: UnifiedNet, _: IssuedTicket, _: int, _: int, _: t1) -> (bool, UnifiedNet, int):
+        return (false, net, 0)
+    (true: bool, net: UnifiedNet, tick: IssuedTicket, next_cut: int, readout_y: int, outcome: t1) -> (bool, UnifiedNet, int):
+        let prop_res = (readout_y - tick.chosen_action)
+        let is_win = (outcome == 1t)
+        let is_loss = (outcome == -1t)
+        let drive = select((outcome == 0t), 0, compute_homeo_drive(net.homeo, is_win))
+        let signed_delta = select(is_win, drive, select(is_loss, (0 - drive), 0))
+        let n_cut = UnifiedNet(net.span, net.route_cap, net.branch_cap, net.evict_mode, net.fold_enabled, net.fold_threshold, net.closure_cap, next_cut, net.next_action_id, net.allocated_routes, net.accepted_inserts, net.refused_inserts, net.evictions, net.ctx_to_bucket, net.buckets, net.ports, net.alloc_order, net.window, empty_ticket(), net.folds, net.last_shed, net.homeo)
+        let n_b0 = select((signed_delta != 0), write_all_b0_depths(n_cut, tick.ctx_contacts, tick.ctx_ports, tick.chosen_action, signed_delta), n_cut)
+        let closures_before = total_fold_closures(n_b0.folds)
+        let (n_fold, shed_surp) = apply_fold_phase(is_win, is_loss, n_b0, tick, drive)
+        let closures_after = total_fold_closures(n_fold.folds)
+        let reclosures_d = max(0, (closures_after - closures_before))
+        let top_oct = max_active_fold_scale(n_fold.folds)
+        let stick = SadarTick(next_cut, signed_delta, abs_int(signed_delta), reclosures_d, shed_surp, top_oct)
+        let next_ring = push_sadar_tick(n_fold.homeo.sadar_ring, stick)
+        let next_h = update_homeo(n_fold.homeo, outcome, drive, next_ring)
+        let fin = UnifiedNet(n_fold.span, n_fold.route_cap, n_fold.branch_cap, n_fold.evict_mode, n_fold.fold_enabled, n_fold.fold_threshold, n_fold.closure_cap, n_fold.cut, n_fold.next_action_id, n_fold.allocated_routes, n_fold.accepted_inserts, n_fold.refused_inserts, n_fold.evictions, n_fold.ctx_to_bucket, n_fold.buckets, n_fold.ports, n_fold.alloc_order, n_fold.window, n_fold.pending, n_fold.folds, n_fold.last_shed, next_h)
+        return (true, fin, prop_res)
+
+dec unified_rest_probe:
+    (net: UnifiedNet) -> [int]:
+        let h = net.homeo
+        let overload = ((h.burden >= HOMEO_REST_BURDEN) or (h.balance <= HOMEO_REST_DEFICIT))
+        let want = select(overload, 1, 0)
+        let p_den = (1 + (h.burden // 4))
+        let m_out = awareness_mindfulness_eval(ratio(p_den, 1), 0/1r, 1/1r, 0/1r, 6)
+        let no_del_i = select(m_out.no_delay_stable_at_one, 1, 0)
+        let ex_del_i = select(m_out.extra_delay_stable_at_one, 1, 0)
+        return [want, h.balance, h.burden, h.win_streak, h.loss_streak, h.rest_count, h.folds_created, h.folds_exposed, h.shedding_events, no_del_i, ex_del_i]
+
+struct AnyPortNonzeroAcc:
+    rk: int
+    any_nz: bool
+
+dec any_port_nz_step:
+    (acc: AnyPortNonzeroAcc, pb: PortBank) -> AnyPortNonzeroAcc:
+        let w = shard_int_get_or(pb.deltas, acc.rk, 0)
+        return AnyPortNonzeroAcc(acc.rk, (acc.any_nz or (w != 0)))
+
+struct PruneCandAcc:
+    ports: [PortBank]
+    bid: int
+    kept: [int]
+    pruned: int
+
+dec prune_cand_safe_step:
+    (acc: PruneCandAcc, act_id: int) -> PruneCandAcc:
+        let rk = make_route_key(acc.bid, act_id)
+        let any_nz = fold(acc.ports, AnyPortNonzeroAcc(rk, false), any_port_nz_step).any_nz
+        return select(any_nz, PruneCandAcc(acc.ports, acc.bid, push(acc.kept, act_id), acc.pruned), PruneCandAcc(acc.ports, acc.bid, acc.kept, (acc.pruned + 1)))
+
+struct ConsolidateNetAcc:
+    net: UnifiedNet
+    pruned: int
+
+dec consolidate_bucket_step:
+    (acc: ConsolidateNetAcc, bid: int) -> ConsolidateNetAcc:
+        let b = bucket_get(acc.net.buckets, bid)
+        let empty: [int] = []
+        let pc = fold(b.cands, PruneCandAcc(acc.net.ports, bid, empty, 0), prune_cand_safe_step)
+        return apply_bucket_prune((pc.pruned == 0), acc, bid, b, pc.kept, pc.pruned)
+
+dec apply_bucket_prune:
+    (true: bool, acc: ConsolidateNetAcc, _: int, _: CandBucket, _: [int], _: int) -> ConsolidateNetAcc:
+        return acc
+    (false: bool, acc: ConsolidateNetAcc, bid: int, b: CandBucket, kept: [int], pruned: int) -> ConsolidateNetAcc:
+        let n = acc.net
+        let next_bs = bucket_set(n.buckets, bid, CandBucket(b.depth, b.ctx_hash, b.ctx_contacts, kept))
+        let next_n = UnifiedNet(n.span, n.route_cap, n.branch_cap, n.evict_mode, n.fold_enabled, n.fold_threshold, n.closure_cap, n.cut, n.next_action_id, n.allocated_routes, n.accepted_inserts, n.refused_inserts, n.evictions, n.ctx_to_bucket, next_bs, n.ports, n.alloc_order, n.window, n.pending, n.folds, n.last_shed, n.homeo)
+        return ConsolidateNetAcc(next_n, (acc.pruned + pruned))
+
+dec unified_rest:
+    (net: UnifiedNet, consolidate: bool) -> UnifiedNet:
+        let h = net.homeo
+        let next_bal = select((h.balance < 0), clamp_int((h.balance + 4), HOMEO_MIN_BAL, 0), select((h.balance > 0), clamp_int((h.balance - 4), 0, HOMEO_MAX_BAL), 0))
+        let next_bur = (h.burden // 2)
+        let con = select((consolidate and (net.buckets.count > 0)), fold(range_seq(0, net.buckets.count), ConsolidateNetAcc(net, 0), consolidate_bucket_step), ConsolidateNetAcc(net, 0))
+        let n = con.net
+        let next_h = UnifiedHomeostasis(next_bal, next_bur, 0, 0, h.hits, h.misses, h.refusals, (h.rest_count + 1), h.folds_created, h.folds_exposed, h.shedding_events, 0, h.sadar_ring)
+        return UnifiedNet(n.span, n.route_cap, n.branch_cap, n.evict_mode, n.fold_enabled, n.fold_threshold, n.closure_cap, (n.cut + 1), n.next_action_id, n.allocated_routes, n.accepted_inserts, n.refused_inserts, n.evictions, n.ctx_to_bucket, n.buckets, n.ports, n.alloc_order, n.window, n.pending, n.folds, n.last_shed, next_h)
+
+dec unified_probe_port:
+    (net: UnifiedNet, port_id: int, admissible: [int]) -> PortProbeResult:
+        let actual = decide_with_filter(net, admissible, -1, -1)
+        let removed = decide_with_filter(net, admissible, port_id, -1)
+        let s_chg = select(((removed.best_score != actual.best_score) or (removed.second_score != actual.second_score)), 1, 0)
+        let c_chg = select((removed.chosen != actual.chosen), 1, 0)
+        return PortProbeResult(port_id, actual.chosen, actual.best_score, removed.chosen, removed.best_score, actual.chosen, s_chg, c_chg)
+
+dec unified_probe_fold:
+    (net: UnifiedNet, fold_id: int, admissible: [int]) -> FoldProbeResult:
+        let idx = find_fold_idx_by_id(net.folds, fold_id)
+        let sc = select((idx >= 0), net.folds[idx].scale, 0)
+        let actual = decide_with_filter(net, admissible, -1, -1)
+        let removed = decide_with_filter(net, admissible, -1, fold_id)
+        let s_chg = select(((removed.best_score != actual.best_score) or (removed.second_score != actual.second_score)), 1, 0)
+        let c_chg = select((removed.chosen != actual.chosen), 1, 0)
+        return FoldProbeResult(fold_id, sc, actual.chosen, actual.best_score, removed.chosen, removed.best_score, actual.chosen, s_chg, c_chg)
+
+struct OpPortScanAcc:
+    net: UnifiedNet
+    admissible: [int]
+    base_chosen: int
+    base_score: int
+    base_second: int
+    ops: [int]
+
+dec scan_op_port_step:
+    (acc: OpPortScanAcc, pb: PortBank) where (not pb.active or not pb.available) -> OpPortScanAcc:
+        return acc
+    (acc: OpPortScanAcc, pb: PortBank) -> OpPortScanAcc:
+        let rem = decide_with_filter(acc.net, acc.admissible, pb.port_id, -1)
+        let diff = (((rem.chosen != acc.base_chosen) or (rem.best_score != acc.base_score)) or (rem.second_score != acc.base_second))
+        return select(diff, OpPortScanAcc(acc.net, acc.admissible, acc.base_chosen, acc.base_score, acc.base_second, push(acc.ops, pb.port_id)), acc)
+
+dec unified_operative_ports:
+    (net: UnifiedNet, admissible: [int]) -> [int]:
+        let base = decide_with_filter(net, admissible, -1, -1)
+        let empty: [int] = []
+        return fold(net.ports, OpPortScanAcc(net, admissible, base.chosen, base.best_score, base.second_score, empty), scan_op_port_step).ops
+
+dec count_active_folds_step:
+    (acc: int, f: FoldRecord) -> int:
+        return (acc + select((f.active and not f.removed), 1, 0))
+
+dec count_live_ports_step:
+    (acc: int, pb: PortBank) -> int:
+        return (acc + select((pb.active and pb.available), 1, 0))
+
+dec unified_inspect:
+    (net: UnifiedNet) -> [int]:
+        let active_f = fold(net.folds, 0, count_active_folds_step)
+        let live_p = fold(net.ports, 0, count_live_ports_step)
+        let h = net.homeo
+        let fe_i = select(net.fold_enabled, 1, 0)
+        let pend_i = select(net.pending.has_pending, 1, 0)
+        return [UNIFIED_SCHEMA_V1, net.span, net.route_cap, net.branch_cap, net.evict_mode, fe_i, net.cut, net.allocated_routes, net.accepted_inserts, net.refused_inserts, net.evictions, net.buckets.count, len(net.ports), live_p, len(net.folds), active_f, pend_i, h.balance, h.burden, h.hits, h.misses, h.refusals, h.rest_count, h.folds_created, h.folds_exposed, h.shedding_events]
+
+dec push_port_meta_step:
+    (acc: [int], pb: PortBank) -> [int]:
+        let act = select(pb.active, 1, 0)
+        let avail = select(pb.available, 1, 0)
+        return push(push(push(push(acc, pb.port_id), act), avail), shard_int_len(pb.deltas))
+
+dec unified_port_ids:
+    (net: UnifiedNet) -> [int]:
+        let empty: [int] = []
+        return fold(net.ports, empty, push_port_meta_step)
+
+struct ExportPortPageAcc:
+    net: UnifiedNet
+    keys: [int]
+    vals: [int]
+    out: [int]
+
+dec push_int_step:
+    (xs: [int], v: int) -> [int]:
+        return push(xs, v)
+
+dec append_port_route_step:
+    (acc: ExportPortPageAcc, idx: int) -> ExportPortPageAcc:
+        let rk = acc.keys[idx]
+        let w = acc.vals[idx]
+        let bid = route_key_bucket_id(rk)
+        let act_id = route_key_action_id(rk)
+        let b = bucket_get(acc.net.buckets, bid)
+        let p0 = push(push(push(acc.out, b.depth), act_id), w)
+        let p1 = fold(b.ctx_contacts, p0, push_int_step)
+        return ExportPortPageAcc(acc.net, acc.keys, acc.vals, p1)
+
+dec unified_port_page:
+    (net: UnifiedNet, port_id: int, offset: int, limit: int) -> (bool, [int]):
+        let idx = find_port_idx(net.ports, port_id)
+        let ok = (((idx >= 0) and (offset >= 0)) and (limit >= 0))
+        return build_port_page(ok, net, idx, offset, limit)
+
+dec build_port_page:
+    (false: bool, _: UnifiedNet, _: int, _: int, _: int) -> (bool, [int]):
+        return (false, [])
+    (true: bool, net: UnifiedNet, idx: int, offset: int, limit: int) -> (bool, [int]):
+        let pb = net.ports[idx]
+        let (ks, vs) = shard_int_sorted_entries(pb.deltas)
+        let total = len(ks)
+        let start = select((offset > total), total, offset)
+        let raw_end = (start + limit)
+        let stop = select(((limit == 0) or (raw_end > total)), total, raw_end)
+        let count = (stop - start)
+        let act = select(pb.active, 1, 0)
+        let avail = select(pb.available, 1, 0)
+        let fin = fold(range_seq(start, stop), ExportPortPageAcc(net, ks, vs, [pb.port_id, act, avail, total, start, count]), append_port_route_step)
+        return (true, fin.out)
+
+dec unified_fold_get:
+    (net: UnifiedNet, idx: int) -> (bool, [int]):
+        let ok = ((idx >= 0) and (idx < len(net.folds)))
+        return finish_fold_get(ok, net, idx)
+
+dec finish_fold_get:
+    (false: bool, _: UnifiedNet, _: int) -> (bool, [int]):
+        return (false, [])
+    (true: bool, net: UnifiedNet, idx: int) -> (bool, [int]):
+        let f = net.folds[idx]
+        let act_i = select(f.active, 1, 0)
+        let rem_i = select(f.removed, 1, 0)
+        let base = [f.fold_id, f.scale, f.inner_action, f.commit_cut, f.lineage_hash, f.carried_r, f.closures, act_i, rem_i, f.exposed_count, len(f.inner_contacts)]
+        let p1 = fold(f.inner_ports, base, push_int_step)
+        let p2 = fold(f.inner_contacts, p1, push_int_step)
+        return (true, p2)
+
+dec unified_last_shed:
+    (net: UnifiedNet) -> [int]:
+        let s = net.last_shed
+        return [s.cut, s.fold_id, s.closure_load, s.closure_cost, s.surplus, s.inner_count]
+
+dec existing_port_route_weight:
+    (net: UnifiedNet, port_id: int, ctx: [int], act_id: int) -> int:
+        let ch = encode_ctx_hash(ctx)
+        let bid = shard_int_get_or(net.ctx_to_bucket, ch, -1)
+        let pidx = find_port_idx(net.ports, port_id)
+        return select(((bid >= 0) and (pidx >= 0)), shard_int_get_or(net.ports[pidx].deltas, make_route_key(bid, act_id), 0), 0)
+
+dec unified_import_route:
+    (net: UnifiedNet, port_id: int, ctx: [int], act_id: int, weight: int) -> UnifiedNet:
+        let cur = existing_port_route_weight(net, port_id, ctx, act_id)
+        let delta = (weight - cur)
+        return write_b0_single_route(net, port_id, ctx, act_id, delta)
+
+dec unified_import_fold:
+    (net: UnifiedNet, scale: int, action: int, commit_cut: int, carried_r: int, closures: int, active: bool, removed: bool, exposed_count: int, inner_ports: [int], inner_contacts: [int]) -> (bool, UnifiedNet, int):
+        let basic_ok = (((((scale >= 1) and (scale <= MAX_SCALE)) and (len(inner_contacts) > 0)) and (len(inner_contacts) == len(inner_ports))) and ((action >= 0) and (action < MAX_ACTION_ID)))
+        let sc_check = select(basic_ok, fold(inner_contacts, MaxInnerScaleAcc(net.folds, -1, true), check_inner_scale_step), MaxInnerScaleAcc(net.folds, 99, false))
+        let scale_ok = ((basic_ok and sc_check.valid) and (scale > sc_check.max_scale))
+        return exec_import_fold(scale_ok, net, scale, action, commit_cut, carried_r, closures, active, removed, exposed_count, inner_ports, inner_contacts)
+
+dec exec_import_fold:
+    (false: bool, net: UnifiedNet, _: int, _: int, _: int, _: int, _: int, _: bool, _: bool, _: int, _: [int], _: [int]) -> (bool, UnifiedNet, int):
+        return (false, net, -1)
+    (true: bool, net: UnifiedNet, scale: int, action: int, commit_cut: int, carried_r: int, closures: int, active: bool, removed: bool, exposed_count: int, inner_ports: [int], inner_contacts: [int]) -> (bool, UnifiedNet, int):
+        let existing = fold(net.folds, FindFoldAcc(scale, action, inner_contacts, inner_ports, 0, -1), find_fold_step).found
+        return apply_import_fold((existing >= 0), net, existing, scale, action, commit_cut, carried_r, closures, active, removed, exposed_count, inner_ports, inner_contacts)
+
+dec apply_import_fold:
+    (true: bool, net: UnifiedNet, idx: int, _: int, _: int, commit_cut: int, carried_r: int, closures: int, active: bool, removed: bool, exposed_count: int, _: [int], _: [int]) -> (bool, UnifiedNet, int):
+        let f = net.folds[idx]
+        let updated = FoldRecord(f.fold_id, f.scale, f.inner_contacts, f.inner_ports, f.inner_action, commit_cut, f.lineage_hash, carried_r, closures, active, removed, exposed_count)
+        let next_folds = set_at(net.folds, idx, updated)
+        return (true, UnifiedNet(net.span, net.route_cap, net.branch_cap, net.evict_mode, net.fold_enabled, net.fold_threshold, net.closure_cap, net.cut, net.next_action_id, net.allocated_routes, net.accepted_inserts, net.refused_inserts, net.evictions, net.ctx_to_bucket, net.buckets, net.ports, net.alloc_order, net.window, net.pending, next_folds, net.last_shed, net.homeo), f.fold_id)
+    (false: bool, net: UnifiedNet, _: int, scale: int, action: int, commit_cut: int, carried_r: int, closures: int, active: bool, removed: bool, exposed_count: int, inner_ports: [int], inner_contacts: [int]) -> (bool, UnifiedNet, int):
+        let has_room = (len(net.folds) < MAX_FOLDS)
+        return insert_imported_fold(has_room, net, scale, action, commit_cut, carried_r, closures, active, removed, exposed_count, inner_ports, inner_contacts)
+
+dec insert_imported_fold:
+    (false: bool, net: UnifiedNet, _: int, _: int, _: int, _: int, _: int, _: bool, _: bool, _: int, _: [int], _: [int]) -> (bool, UnifiedNet, int):
+        return (false, net, -1)
+    (true: bool, net: UnifiedNet, scale: int, action: int, commit_cut: int, carried_r: int, closures: int, active: bool, removed: bool, exposed_count: int, inner_ports: [int], inner_contacts: [int]) -> (bool, UnifiedNet, int):
+        let fid = (FOLD_ID_BASE + len(net.folds))
+        let lhash = compute_fold_lineage_hash(scale, inner_contacts, inner_ports, action, commit_cut)
+        let rec = FoldRecord(fid, scale, inner_contacts, inner_ports, action, commit_cut, lhash, carried_r, closures, active, removed, exposed_count)
+        let next_folds = push(net.folds, rec)
+        return (true, UnifiedNet(net.span, net.route_cap, net.branch_cap, net.evict_mode, net.fold_enabled, net.fold_threshold, net.closure_cap, net.cut, net.next_action_id, net.allocated_routes, net.accepted_inserts, net.refused_inserts, net.evictions, net.ctx_to_bucket, net.buckets, net.ports, net.alloc_order, net.window, net.pending, next_folds, net.last_shed, net.homeo), fid)
+
+dec unified_import_homeo:
+    (net: UnifiedNet, cut: int, bal: int, bur: int, ws: int, ls: int) -> UnifiedNet:
+        let h = net.homeo
+        let c_bal = clamp_int(bal, HOMEO_MIN_BAL, HOMEO_MAX_BAL)
+        let c_bur = clamp_int(bur, 0, HOMEO_MAX_BURDEN)
+        let c_cut = select((cut < 0), net.cut, cut)
+        let c_ws = select((ws < 0), 0, ws)
+        let c_ls = select((ls < 0), 0, ls)
+        let next_h = UnifiedHomeostasis(c_bal, c_bur, c_ws, c_ls, h.hits, h.misses, h.refusals, h.rest_count, h.folds_created, h.folds_exposed, h.shedding_events, h.last_drive, h.sadar_ring)
+        return UnifiedNet(net.span, net.route_cap, net.branch_cap, net.evict_mode, net.fold_enabled, net.fold_threshold, net.closure_cap, c_cut, net.next_action_id, net.allocated_routes, net.accepted_inserts, net.refused_inserts, net.evictions, net.ctx_to_bucket, net.buckets, net.ports, net.alloc_order, net.window, net.pending, net.folds, net.last_shed, next_h)
+
+dec octal_digit_span:
+    (addr: int) where (addr < 8) -> int:
+        return 1
+    (addr: int) where (addr < 64) -> int:
+        return 2
+    (addr: int) where (addr < 512) -> int:
+        return 3
+    (addr: int) where (addr < 4096) -> int:
+        return 4
+    (addr: int) where (addr < 32768) -> int:
+        return 5
+    (addr: int) where (addr < 262144) -> int:
+        return 6
+    (addr: int) where (addr < 2097152) -> int:
+        return 7
+    (_: int) -> int:
+        return 8
+
+struct FoldMetricsAcc:
+    fused_active: int
+    max_active_scale: int
+    max_ever_scale: int
+    contact_total: int
+    contact_active: int
+    contact_closures: int
+    chain_total: int
+    chain_active: int
+    chain_closures: int
+    chain_max_rung: int
+
+dec fold_metrics_step:
+    (acc: FoldMetricsAcc, f: FoldRecord) -> FoldMetricsAcc:
+        let is_live = (f.active and not f.removed)
+        let is_contact = (f.scale == 1)
+        let is_chain = (f.scale >= 2)
+        let next_fa = (acc.fused_active + select(is_live, 1, 0))
+        let next_mas = select(is_live, max(acc.max_active_scale, f.scale), acc.max_active_scale)
+        let next_mes = max(acc.max_ever_scale, f.scale)
+        let next_ct = (acc.contact_total + select(is_contact, 1, 0))
+        let next_ca = (acc.contact_active + select((is_contact and is_live), 1, 0))
+        let next_cc = (acc.contact_closures + select(is_contact, f.closures, 0))
+        let next_ht = (acc.chain_total + select(is_chain, 1, 0))
+        let next_ha = (acc.chain_active + select((is_chain and is_live), 1, 0))
+        let next_hc = (acc.chain_closures + select(is_chain, f.closures, 0))
+        let next_cmr = select((is_chain and is_live), max(acc.chain_max_rung, f.scale), acc.chain_max_rung)
+        return FoldMetricsAcc(next_fa, next_mas, next_mes, next_ct, next_ca, next_cc, next_ht, next_ha, next_hc, next_cmr)
+
+struct CountRungAcc:
+    target_scale: int
+    cnt: int
+
+dec count_active_at_rung_step:
+    (acc: CountRungAcc, f: FoldRecord) -> CountRungAcc:
+        let hit = (((f.scale == acc.target_scale) and f.active) and not f.removed)
+        return CountRungAcc(acc.target_scale, (acc.cnt + select(hit, 1, 0)))
+
+struct HistBuildAcc:
+    folds: [FoldRecord]
+    hist: [int]
+    occupied: int
+
+dec build_rung_hist_step:
+    (acc: HistBuildAcc, rung: int) -> HistBuildAcc:
+        let c = fold(acc.folds, CountRungAcc(rung, 0), count_active_at_rung_step).cnt
+        return HistBuildAcc(acc.folds, push(acc.hist, c), (acc.occupied + select((c > 0), 1, 0)))
+
+dec unified_metrics:
+    (net: UnifiedNet) -> [int]:
+        let b0_cells = net.allocated_routes
+        let fm = fold(net.folds, FoldMetricsAcc(0, 0, 0, 0, 0, 0, 0, 0, 0, 0), fold_metrics_step)
+        let total_cells = (b0_cells + fm.fused_active)
+        let q4_units = select((total_cells > 0), ((total_cells + 15) // 16), 0)
+        let max_addr = select((total_cells > 0), (total_cells - 1), 0)
+        let oct_span = octal_digit_span(max_addr)
+        let base_occ = select((b0_cells > 0), 1, 0)
+        let hb = select((fm.max_ever_scale > 0), fold(range_seq(1, (fm.max_ever_scale + 1)), HistBuildAcc(net.folds, [b0_cells], base_occ), build_rung_hist_step), HistBuildAcc(net.folds, [b0_cells], base_occ))
+        let hdr = [UNIFIED_SCHEMA_V1, b0_cells, net.buckets.count, len(net.folds), fm.fused_active, total_cells, q4_units, fm.max_active_scale, fm.max_ever_scale, hb.occupied, max_addr, oct_span, fm.contact_total, fm.contact_active, fm.contact_closures, fm.chain_total, fm.chain_active, fm.chain_closures, fm.chain_max_rung, len(hb.hist)]
+        return fold(hb.hist, hdr, push_int_step)
+
+struct SadarWindowAcc:
+    signed_flux: int
+    abs_transport: int
+    reclosures: int
+    shed_surplus: int
+    max_octave: int
+
+dec sadar_window_step:
+    (acc: SadarWindowAcc, t: SadarTick) -> SadarWindowAcc:
+        return SadarWindowAcc((acc.signed_flux + t.signed_flux), (acc.abs_transport + t.abs_transport), (acc.reclosures + t.reclosures), (acc.shed_surplus + t.shed_surplus), max(acc.max_octave, t.top_octave))
+
+dec slice_sadar_tail:
+    (ring: [SadarTick], take: int) where (take <= 0) -> [SadarTick]:
+        let empty_r: [SadarTick] = []
+        return empty_r
+    (ring: [SadarTick], take: int) -> [SadarTick]:
+        let rlen = len(ring)
+        return slice(ring, (rlen - take), rlen)
+
+dec sadar_span_cuts:
+    (sub: [SadarTick]) where (len(sub) == 0) -> int:
+        return 0
+    (sub: [SadarTick]) -> int:
+        return ((sub[(len(sub) - 1)].cut - sub[0].cut) + 1)
+
+dec unified_sadar_window:
+    (net: UnifiedNet, width: int) -> [int]:
+        let ring = net.homeo.sadar_ring
+        let rlen = len(ring)
+        let req = select((width <= 0), rlen, width)
+        let take = select((req > rlen), rlen, req)
+        let sub = slice_sadar_tail(ring, take)
+        let acc = fold(sub, SadarWindowAcc(0, 0, 0, 0, 0), sadar_window_step)
+        let span_cuts = sadar_span_cuts(sub)
+        let active_f = fold(net.folds, 0, count_active_folds_step)
+        let total_cells = (net.allocated_routes + active_f)
+        let q4_units = select((total_cells > 0), ((total_cells + 15) // 16), 0)
+        let q4_capacity = (q4_units * 16)
+        return [UNIFIED_SCHEMA_V1, width, take, total_cells, net.route_cap, q4_capacity, acc.signed_flux, acc.abs_transport, acc.reclosures, acc.shed_surplus, acc.max_octave, span_cuts]

@@ -17,8 +17,8 @@ AOD_KERNEL_BIN=/tmp/aod-kernel PYTHONPATH=. python3 -B -m unittest discover -s t
 
 ### Universal `OperativeNet` and `DN02` multi-plant TCP bus (`tests/duonic-motors.mjs`)
 
-1. Runs `aodc fmt --check` and `aodc audit-dec --json` (`6/6` ontological hooks) across all 28 `.dec` files in `kernel/`, `lcx/`, `boards/`, `game/`, `marie/`, `plants/`, and `session.dec`.
-2. Verifies exact 4-mode output parity (`aodc run` VM, serialized IR `aodc compile` → `aodc exec`, `aodc jit -O2`, and standalone container-sandboxed `aodc build -O2` ELF) across all five `NOT-SELF` plants (`plants/bounce.dec`, `plants/ballistic.dec`, `plants/chiral_rotor.dec`, `plants/threshold.dec`, `plants/maze.dec`) plus `lcx/transfer.dec`, `lcx/phrase_smoke.dec`, `lcx/stream_smoke.dec`, `boards/smoke_watch.dec`, and `game/routed_smoke.dec`.
+1. Runs `aodc fmt --check` and `aodc audit-dec --json` (`6/6` ontological hooks) across all 31 `.dec` files in `kernel/`, `lcx/`, `boards/`, `game/`, `marie/`, `plants/`, and `session.dec`.
+2. Verifies exact 4-mode output parity (`aodc run` VM, serialized IR `aodc compile` → `aodc exec`, `aodc jit -O2`, and standalone container-sandboxed `aodc build -O2` ELF) across all five `NOT-SELF` plants (`plants/bounce.dec`, `plants/ballistic.dec`, `plants/chiral_rotor.dec`, `plants/threshold.dec`, `plants/maze.dec`) plus `lcx/transfer.dec`, `lcx/phrase_smoke.dec`, `lcx/stream_smoke.dec`, `boards/smoke_watch.dec`, `game/routed_smoke.dec`, and `kernel/unified_smoke.dec`.
 3. Spawns `kernel/daemon.dec` (`--mount tcp-listen:127.0.0.1:0:/net/bus`) across `run`, `jit -O2`, and `aot -O2`, and connects `plants/bus_multi_plant.dec` over loopback TCP to drive both Ballistic Aim (`9/9` late hits) and Corridor Maze (`7/7` optimal exits) on the same unmodified daemon binary.
 
 ### Tic-tac-toe series (`tests/run-series.mjs` and `tests/routed-ttt.mjs`)
@@ -105,4 +105,21 @@ AOD_SESSION_BIN=/tmp/aod-session PYTHONPATH=. python3 -B -m unittest discover -s
 ```
 
 Verifies multi-source provenance isolation (`1 = GPT-1 teacher`, `2 = live user`, `3 = kindergarten books`, `4 = live gameplay`, `5 = optional search proxy`, `6 = game rules`), grounded `"?"` (`-1`) refusal on withheld prompts, curiosity-triggered search firing only on `"?"` refusal, passive `probe_source` / `probe_route`, physical `remove_source` / exact `restore_source`, `40,478`-token GPT-1 vocabulary space sparse scaling (`10,240` steps), homeostatic satiety tapering & voluntary `rest_consolidate`, zero cross-organ interference while playing Hot Mary, Tic-Tac-Toe, and Chess/Checkers inside unified `session.dec`, exact CPU `.dec` == GPU `int64` slab parity, `.t3b` Ternary Branching Store `mmap` demand-hydration vs. SQLite compression, and tight-cap (`256`-route) eviction enforcement.
+
+### Unified Pure-Wave `SELF` 5-Gate Respool/Unspool, Learn-to-Learn & SADAR/REOS Suite (`tests/test_unified_v5_respool.py`)
+
+```sh
+./net-host/build-unified.sh "$AOD_DEC" /tmp/aod-unified
+PYTHONPATH=. python3 -W error::ResourceWarning -m unittest tests/test_unified_v5_respool.py -v
+PYTHONPATH=. python3 -O -W error::ResourceWarning -m unittest tests/test_unified_v5_respool.py -v
+```
+
+Verifies all five v5 architectural gates against the compiled Pure-Wave `kernel/unified_daemon.dec` binary, `GpuUnifiedSlab` (exact `int64`), and `.t3b` v2 Ternary Branching Store:
+
+1. **Gate 1 (`A0–A16` invariants & 1D lag self-return):** Verifies zero domain logic inside `kernel/unified.dec` / `kernel/unified_daemon.dec`, `A11–A12` proprioceptive ticket enforcement, `A7` dropout without erasure, `A9` cancelling `+w / -w` operativity surviving `rest_consolidate` and `.t3b` cold restart, `A15–A16` mindfulness stabilization (`RC-010`), and 64-cut 1D lag-return regulation (learning limit cycle vs. `-128` neutral drift + exact cut-32 `.t3b` split-resume).
+2. **Gate 2 & 2b (`A8`/`A17` multi-octave `B0 → B1 → B2 → B3 → B4` contact/chain fusion, top-down `Expose↓`, & Tesseract/Octave metrics):** Verifies `R04-NEW-041` local impostor rejection (`scale <= inner_scale`) across octaves, independent `probe_fold` causal shifts, endogenous 5-octave binary link-closure climbing (`B0:2, B1:8, B2:4, B3:2, B4:1`, `00_8 -> 20_8`), top-down surprise peeling (`B4 → B3 → B2`) preserving inner rungs intact, and bit-identical CPU `.dec` == GPU `int64` == `.t3b` cold restart parity.
+3. **Gate 3 (Single live unified `SELF` across 4 worlds + books):** Plays Hot Mary (`6/6` held-out), Tic-Tac-Toe (`10/10`), pairwise-bracket Chess & Checkers (same unseen board steered to `knight b1-a3` vs. `bishop f1-b5` by English rule words), and kindergarten story continuation on one live daemon, persisted & reproduced across `.t3b` cold restart.
+4. **Gate 4 (4-Arm Causal "Learn-to-Learn" + FIFO capacity sweep):** Evaluates 20 unseen symmetric tactical boards across `actual` (`B0+B1+B2` + text/search), physical `remove_port(text, search)` & `restore_port`, `flat_B0_only` (`fold_enabled=False`) ablation, and adversarial `misleading_advice` hijacking followed by automatic endogenous `Exoshedding → Expose↓` recovery, plus `own`/`tutor`/`both` FIFO capacity-pressure comparison.
+5. **Gate 5 (Exact rational field densities, live REOS control sweeps, passive-observer byte-identity & live vs. playback divergence):** Verifies byte-identical `.t3b` checkpoints with `metrics`/`sadar_window` tracing toggled on vs. off during Tic-Tac-Toe play, live closed-loop sensory return vs. recorded playback motor divergence, balanced-sign `A9` transport (`rho_flux == 0` while `rho_trans == 2` and `rho_bip > 0`), and exact rational REOS shadow prices (`lambda_a = -Delta rho / Delta R^(a)`) over cell-cap (`route_cap ∈ {32, 64, 256}`) and window-width (`|omega| ∈ {10, 20, 40}`) controls during live play.
+
 

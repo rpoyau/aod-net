@@ -31,7 +31,7 @@ from typing import Iterable, Optional
 
 MAGIC_START = b"T3BS"
 MAGIC_END = b"T3BE"
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 
 # Fixed trit widths per token / organ key (MSB-first base-3 digits 0,1,2 <-> -1t,0t,+1t):
 # 13 trits = 3^13 = 1,594,323 > MAX_TOK_ID (1,000,000)
@@ -47,6 +47,24 @@ FLAG_HAS_EDGE = 0x08
 FLAG_HAS_LEAF = 0x10
 
 _CHILD_FLAGS = (FLAG_CHILD_NEG, FLAG_CHILD_ZERO, FLAG_CHILD_POS)
+
+
+@dataclass(frozen=True)
+class FoldEntry:
+    """Certified higher-scale (`B1`/`B2`) respooled fold record persisted in `.t3b`."""
+
+    fold_id: int
+    scale: int
+    inner_ports: tuple[int, ...]
+    inner_contacts: tuple[int, ...]
+    inner_action: int
+    commit_cut: int
+    lineage_hash: int
+    carried_r: int
+    closures: int
+    active: bool
+    removed: bool
+    exposed_count: int
 
 
 def encode_uvarint(val: int, out: bytearray) -> None:
@@ -405,7 +423,9 @@ class _HeaderInfo:
     stream_route_count: int
     evicted_routes: int
     source_active: dict[int, bool]
+    source_available: dict[int, bool]
     organ_roots: dict[str, tuple[int, int]]  # organ -> (root_off, count)
+    folds: list[FoldEntry]
     meta: dict[str, object]
 
 
@@ -415,7 +435,8 @@ class TernaryBranchStore:
     Drop-in compatible with `SsdRouteStore`'s API (`upsert_routes`, `set_source_active`,
     `query_context_routes`, `fetch_all`, `fetch_top_salient`, `set_meta`, `get_meta`,
     `upsert_organ_routes`, `organ_stats`, `organ_digest_sha256`, `stats`, `digest_sha256`,
-    `close`), storing zero-omitted balanced-ternary radix tries instead of SQLite B-trees.
+    `close`), storing zero-omitted balanced-ternary radix tries instead of SQLite B-trees,
+    plus v2 hierarchical `FoldEntry` (`B1`/`B2`) records and per-port availability flags.
     """
 
     def __init__(self, path: str | Path, max_routes: Optional[int] = None) -> None:
@@ -431,7 +452,9 @@ class TernaryBranchStore:
             stream_route_count=0,
             evicted_routes=0,
             source_active={},
+            source_available={},
             organ_roots={},
+            folds=[],
             meta={},
         )
         self.last_evicted = 0
@@ -471,7 +494,7 @@ class TernaryBranchStore:
             raise ValueError("corrupt .t3b header checksum")
         pos = header_off
         ver, _flags, max_cut, max_routes, s_root, s_cnt, evicted = struct.unpack_from("<HHQQQQQ", self._mm, pos)
-        if ver != FORMAT_VERSION:
+        if ver not in (1, FORMAT_VERSION):
             raise ValueError(f"unsupported .t3b version {ver}")
         pos += struct.calcsize("<HHQQQQQ")
         n_src, pos = decode_uvarint(self._mm, pos)
@@ -492,6 +515,53 @@ class TernaryBranchStore:
             organ_roots[name] = (r_off, r_cnt)
         mlen, pos = decode_uvarint(self._mm, pos)
         meta = json.loads(bytes(self._mm[pos : pos + mlen]).decode("utf-8")) if mlen > 0 else {}
+        pos += mlen
+        source_available: dict[int, bool] = {}
+        folds: list[FoldEntry] = []
+        if ver >= 2 and pos < size - 16:
+            n_avail, pos = decode_uvarint(self._mm, pos)
+            for _ in range(n_avail):
+                sid, pos = decode_uvarint(self._mm, pos)
+                av = self._mm[pos] == 1
+                pos += 1
+                source_available[sid] = av
+            n_folds, pos = decode_uvarint(self._mm, pos)
+            for _ in range(n_folds):
+                fid, pos = decode_uvarint(self._mm, pos)
+                sc, pos = decode_uvarint(self._mm, pos)
+                iact, pos = decode_uvarint(self._mm, pos)
+                ccut, pos = decode_uvarint(self._mm, pos)
+                lhash, pos = decode_uvarint(self._mm, pos)
+                cr, pos = decode_svarint(self._mm, pos)
+                cl, pos = decode_uvarint(self._mm, pos)
+                fb = self._mm[pos]
+                pos += 1
+                ec, pos = decode_uvarint(self._mm, pos)
+                n_in, pos = decode_uvarint(self._mm, pos)
+                ips = []
+                for _ in range(n_in):
+                    pv, pos = decode_uvarint(self._mm, pos)
+                    ips.append(pv)
+                ics = []
+                for _ in range(n_in):
+                    cv, pos = decode_uvarint(self._mm, pos)
+                    ics.append(cv)
+                folds.append(
+                    FoldEntry(
+                        fold_id=fid,
+                        scale=sc,
+                        inner_ports=tuple(ips),
+                        inner_contacts=tuple(ics),
+                        inner_action=iact,
+                        commit_cut=ccut,
+                        lineage_hash=lhash,
+                        carried_r=cr,
+                        closures=cl,
+                        active=bool(fb & 0x01),
+                        removed=bool(fb & 0x02),
+                        exposed_count=ec,
+                    )
+                )
         self._header = _HeaderInfo(
             max_cut=max_cut,
             max_routes=max_routes,
@@ -499,7 +569,9 @@ class TernaryBranchStore:
             stream_route_count=s_cnt,
             evicted_routes=evicted,
             source_active=source_active,
+            source_available=source_available,
             organ_roots=organ_roots,
+            folds=folds,
             meta=meta,
         )
 
@@ -645,6 +717,29 @@ class TernaryBranchStore:
         meta_bytes = json.dumps(self._header.meta, sort_keys=True).encode("utf-8") if self._header.meta else b""
         encode_uvarint(len(meta_bytes), out)
         out.extend(meta_bytes)
+        avail_items = sorted(self._header.source_available.items())
+        encode_uvarint(len(avail_items), out)
+        for sid, av in avail_items:
+            encode_uvarint(sid, out)
+            out.append(1 if av else 0)
+        folds_sorted = sorted(self._header.folds, key=lambda f: f.fold_id)
+        encode_uvarint(len(folds_sorted), out)
+        for f in folds_sorted:
+            encode_uvarint(int(f.fold_id), out)
+            encode_uvarint(int(f.scale), out)
+            encode_uvarint(int(f.inner_action), out)
+            encode_uvarint(max(0, int(f.commit_cut)), out)
+            encode_uvarint(max(0, int(f.lineage_hash)), out)
+            encode_svarint(int(f.carried_r), out)
+            encode_uvarint(max(0, int(f.closures)), out)
+            fb = (0x01 if f.active else 0) | (0x02 if f.removed else 0)
+            out.append(fb)
+            encode_uvarint(max(0, int(f.exposed_count)), out)
+            encode_uvarint(len(f.inner_contacts), out)
+            for pv in f.inner_ports:
+                encode_uvarint(max(0, int(pv)), out)
+            for cv in f.inner_contacts:
+                encode_uvarint(max(0, int(cv)), out)
         crc = zlib.crc32(memoryview(out)[header_off:]) & 0xFFFFFFFF
         out.extend(struct.pack("<Q4sI", header_off, MAGIC_END, crc))
 
@@ -698,6 +793,37 @@ class TernaryBranchStore:
         self._header.source_active[int(source_id)] = bool(active)
         self._commit()
         return 1
+
+    def set_source_available(self, source_id: int, available: bool) -> int:
+        self._header.source_available[int(source_id)] = bool(available)
+        self._commit()
+        return 1
+
+    def get_source_available(self, source_id: int) -> bool:
+        return self._header.source_available.get(int(source_id), True)
+
+    def upsert_folds(self, folds: Iterable[FoldEntry]) -> int:
+        by_id = {f.fold_id: f for f in self._header.folds}
+        n = 0
+        for f in folds:
+            by_id[int(f.fold_id)] = f
+            n += 1
+        self._header.folds = sorted(by_id.values(), key=lambda x: x.fold_id)
+        self._commit()
+        return n
+
+    def fetch_folds(self, active_only: bool = False) -> list[FoldEntry]:
+        if active_only:
+            return [f for f in self._header.folds if f.active and not f.removed]
+        return list(self._header.folds)
+
+    def fold_digest_sha256(self) -> str:
+        h = hashlib.sha256()
+        for f in sorted(self._header.folds, key=lambda x: x.fold_id):
+            h.update(
+                f"{f.fold_id}:{f.scale}:{f.inner_action}:{f.commit_cut}:{f.lineage_hash}:{f.carried_r}:{f.closures}:{int(f.active)}:{int(f.removed)}:{f.exposed_count}:{f.inner_ports}:{f.inner_contacts}\n".encode()
+            )
+        return h.hexdigest()
 
     def query_context_routes(self, ctx: list[int], span: int, active_only: bool = True) -> list:
         """Direct single-walk mmap lookup over the `.t3b` ternary trie (zero full-file load)."""
@@ -772,6 +898,8 @@ class TernaryBranchStore:
             "active_routes": active,
             "nonzero_routes": nonzero,
             "sources": len(self._header.source_active),
+            "folds_total": len(self._header.folds),
+            "active_folds": sum(1 for f in self._header.folds if f.active and not f.removed),
             "max_routes": self.max_routes,
             "evicted_routes": self.total_evicted,
             "organ_routes": self.organ_stats(),
