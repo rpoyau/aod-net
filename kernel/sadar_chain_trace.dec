@@ -1,0 +1,238 @@
+use aod::core:
+    fold, len, push, range_seq, select
+
+use unified:
+    EVICT_MODE_FIFO, FoldRecord, UnifiedNet, make_unified_net, unified_act, unified_clear_window, unified_frg_decompose, unified_last_shed, unified_peek, unified_port_ids, unified_rest, unified_return, unified_sadar_coverage, unified_sense, unified_set_fold_removed, unified_set_port_active
+
+dec cue_step:
+    (net: UnifiedNet, i: int) -> UnifiedNet:
+        return unified_sense(net, 50, (50001 + i))
+
+dec rest_step:
+    (net: UnifiedNet, _i: int) -> UnifiedNet:
+        return unified_rest(net, false)
+
+dec frame_two_port:
+    (net: UnifiedNet) -> UnifiedNet:
+        let cues = fold(range_seq(0, 8), unified_clear_window(net), cue_step)
+        return unified_sense(cues, 30, 30099)
+
+dec frame_rest_lag:
+    (net: UnifiedNet, k_between: int) -> UnifiedNet:
+        let pre = (32 - k_between)
+        let n1 = fold(range_seq(0, pre), net, rest_step)
+        let cues = fold(range_seq(0, 8), unified_clear_window(n1), cue_step)
+        let n2 = fold(range_seq(0, k_between), cues, rest_step)
+        return unified_sense(n2, 30, 30099)
+
+dec teach_two_port:
+    (net: UnifiedNet, action: int) -> UnifiedNet:
+        let (issued, pending, decision, ticket) = unified_act(frame_two_port(net), [action], true)
+        assert (issued and (decision.chosen == action))
+        let (ok, trained, residual) = unified_return(pending, ticket, action, 1t)
+        assert (ok and (residual == 0))
+        return trained
+
+dec teach_77_step:
+    (net: UnifiedNet, _i: int) -> UnifiedNet:
+        return teach_two_port(net, 77)
+
+dec teach_88_step:
+    (net: UnifiedNet, _i: int) -> UnifiedNet:
+        return teach_two_port(net, 88)
+
+dec scores_pair:
+    (net: UnifiedNet) -> [int]:
+        return [unified_peek(net, [77]).best_score, unified_peek(net, [88]).best_score]
+
+struct ReuseAcc:
+    base_net: UnifiedNet
+    b4_hash: int
+    hashes: [int]
+
+dec list_has:
+    (xs: [int], target: int) -> bool:
+        return (fold(xs, [target, 0], list_has_step)[1] == 1)
+
+dec list_has_step:
+    (acc: [int], v: int) -> [int]:
+        return [acc[0], select((v == acc[0]), 1, acc[1])]
+
+dec slot_reuse_run_step:
+    (acc: ReuseAcc, r: int) -> ReuseAcc:
+        let c_id = (50200 + r)
+        let f0 = unified_sense(unified_sense(unified_clear_window(acc.base_net), 50, c_id), 30, 30099)
+        let (ok_a, pend, dec_a, aid) = unified_act(f0, [88], true)
+        assert (ok_a and (dec_a.chosen == 88))
+        let (ok_r, nxt, res) = unified_return(pend, aid, 88, 1t)
+        assert ((ok_r and (res == 0)) and (len(nxt.folds) == 30))
+        let f29 = nxt.folds[29]
+        assert (((f29.fold_id == 900029) and (f29.scale == 1)) and (f29.inner_contacts == [c_id, 30099]))
+        assert ((f29.lineage_hash != acc.b4_hash) and not list_has(acc.hashes, f29.lineage_hash))
+        emit [r, f29.fold_id, f29.scale, f29.inner_contacts[0], f29.inner_contacts[1], f29.lineage_hash]
+        return ReuseAcc(acc.base_net, acc.b4_hash, push(acc.hashes, f29.lineage_hash))
+
+struct CadenceLessonAcc:
+    net: UnifiedNet
+    k_between: int
+
+dec cadence_lesson_step:
+    (acc: CadenceLessonAcc, _i: int) -> CadenceLessonAcc:
+        let framed = frame_rest_lag(acc.net, acc.k_between)
+        let (ok_a, pend, dec_a, aid) = unified_act(framed, [77], true)
+        assert (ok_a and (dec_a.chosen == 77))
+        let (ok_r, nxt, res) = unified_return(pend, aid, 77, 1t)
+        assert (ok_r and (res == 0))
+        return CadenceLessonAcc(nxt, acc.k_between)
+
+dec run_cadence_arm:
+    (k_between: int) -> [int]:
+        let n0 = make_unified_net(2, 2048, 32, EVICT_MODE_FIFO, true, 2, 4)
+        let trained = fold(range_seq(0, 8), CadenceLessonAcc(n0, k_between), cadence_lesson_step).net
+        let probe = frame_rest_lag(trained, k_between)
+        let frg = unified_frg_decompose(probe, 50, 30, 77)
+        assert ((trained.cut == 344) and (frg[8] == (8 + k_between)))
+        assert ((len(trained.folds) == 15) and trained.folds[14].active)
+        assert ((trained.folds[14].fold_id == 900014) and (trained.folds[14].scale == 4))
+        let row = [k_between, frg[8], frg[0], frg[4], frg[5], len(trained.folds), trained.folds[14].fold_id]
+        emit row
+        return row
+
+dec filler99_step:
+    (net: UnifiedNet, d: int) -> UnifiedNet:
+        return unified_sense(net, 99, (99000 + d))
+
+dec frame_with_port99:
+    (net: UnifiedNet) -> UnifiedNet:
+        let cues = fold(range_seq(0, 8), unified_clear_window(net), cue_step)
+        let mid = fold(range_seq(0, 23), cues, filler99_step)
+        return unified_sense(mid, 30, 30099)
+
+dec teach_with_port99_step:
+    (net: UnifiedNet, _i: int) -> UnifiedNet:
+        let (ok_a, pend, dec_a, aid) = unified_act(frame_with_port99(net), [77], true)
+        assert (ok_a and (dec_a.chosen == 77))
+        let (ok_r, nxt, res) = unified_return(pend, aid, 77, 1t)
+        assert (ok_r and (res == 0))
+        return nxt
+
+dec count_port99_folds_step:
+    (acc: int, f: FoldRecord) -> int:
+        let hit = list_has(f.inner_ports, 99)
+        return select(hit, (acc + 1), acc)
+
+struct Port99LookupAcc:
+    pids: [int]
+    routes: int
+
+dec find_port99_routes_clean:
+    (pids: [int]) -> int:
+        return fold(range_seq(0, (len(pids) // 4)), Port99LookupAcc(pids, -1), find_port99_lookup_step).routes
+
+dec find_port99_lookup_step:
+    (acc: Port99LookupAcc, idx: int) -> Port99LookupAcc:
+        let base = (idx * 4)
+        let hit = (acc.pids[base] == 99)
+        return Port99LookupAcc(acc.pids, select(hit, acc.pids[(base + 3)], acc.routes))
+
+dec disabled_port_witness:
+    () -> int:
+        let n0 = make_unified_net(2, 2048, 32, EVICT_MODE_FIFO, true, 2, 4)
+        let n1 = unified_clear_window(unified_sense(n0, 99, 99999))
+        let (ok_off, n_off) = unified_set_port_active(n1, 99, false)
+        assert ok_off
+        let trained = fold(range_seq(0, 6), n_off, teach_with_port99_step)
+        let p99_folds = fold(trained.folds, 0, count_port99_folds_step)
+        let p99_routes = find_port99_routes_clean(unified_port_ids(trained))
+        assert (((len(trained.folds) == 14) and (p99_folds == 0)) and (p99_routes == 0))
+        let probe_off = frame_with_port99(trained)
+        let sc_off = unified_peek(probe_off, [77]).best_score
+        let (ok_on, restored) = unified_set_port_active(probe_off, 99, true)
+        assert ok_on
+        let sc_on = unified_peek(restored, [77]).best_score
+        assert (sc_on == sc_off)
+        emit [len(trained.folds), p99_folds, p99_routes, sc_off, sc_on]
+        return 0
+
+dec single_lineage_900029_witness:
+    () -> int:
+        let initial = make_unified_net(2, 2048, 32, EVICT_MODE_FIFO, true, 2, 4)
+        let primed = fold(range_seq(0, 10), initial, teach_77_step)
+        let at_176 = fold(range_seq(0, 6), primed, teach_88_step)
+        assert ((at_176.cut == 176) and (len(at_176.folds) == 29))
+        let p27 = at_176.folds[27]
+        let p28 = at_176.folds[28]
+        assert (((p27.fold_id == 900027) and (p27.scale == 3)) and p27.active)
+        assert (((p28.fold_id == 900028) and (p28.scale == 3)) and p28.active)
+        let (ok_rm28, excl_176) = unified_set_fold_removed(at_176, 900028, true)
+        let (ok_rs28, rest_176) = unified_set_fold_removed(excl_176, 900028, false)
+        assert ((ok_rm28 and ok_rs28) and (rest_176 == at_176))
+        let intact_187 = teach_two_port(at_176, 88)
+        let excl_187 = teach_two_port(excl_176, 88)
+        let rest_187 = teach_two_port(rest_176, 88)
+        assert (((intact_187 == rest_187) and (intact_187.cut == 187)) and (excl_187.cut == 187))
+        assert ((len(intact_187.folds) == 30) and (len(excl_187.folds) == 29))
+        let f29_187 = intact_187.folds[29]
+        assert (((f29_187.fold_id == 900029) and (f29_187.scale == 4)) and (f29_187.inner_action == 88))
+        assert (((f29_187.closures == 1) and not f29_187.active) and (f29_187.inner_contacts == [900027, 900028]))
+        emit [187, f29_187.fold_id, f29_187.scale, f29_187.closures, 0, len(intact_187.folds), len(excl_187.folds), f29_187.lineage_hash]
+        let intact_198 = teach_two_port(intact_187, 88)
+        let excl_198 = teach_two_port(excl_187, 88)
+        let rest_198 = teach_two_port(rest_187, 88)
+        assert (((intact_198 == rest_198) and (intact_198.cut == 198)) and (excl_198.cut == 198))
+        assert ((intact_198.folds[29].active and (intact_198.folds[29].closures == 2)) and (len(excl_198.folds) == 29))
+        emit [198, intact_198.folds[29].fold_id, intact_198.folds[29].scale, intact_198.folds[29].closures, 1, len(intact_198.folds), len(excl_198.folds)]
+        let at_242 = fold(range_seq(0, 4), intact_198, teach_88_step)
+        assert ((at_242.cut == 242) and (len(at_242.folds) == 30))
+        let top = at_242.folds[29]
+        assert ((((top.fold_id == 900029) and (top.scale == 4)) and (top.carried_r == 6)) and (top.lineage_hash == f29_187.lineage_hash))
+        let frame_242 = frame_two_port(at_242)
+        let frg_77 = unified_frg_decompose(frame_242, 50, 30, 77)
+        let frg_88 = unified_frg_decompose(frame_242, 50, 30, 88)
+        assert (frg_77 == [436, 39, 13, 0, 52, 384, 52, 384, 8])
+        assert (frg_88 == [454, 36, 12, 0, 48, 406, 48, 406, 8])
+        emit frg_77
+        emit frg_88
+        let (ok_rm29, rm29_242) = unified_set_fold_removed(at_242, 900029, true)
+        let (ok_rs29, rs29_242) = unified_set_fold_removed(rm29_242, 900029, false)
+        assert ((ok_rm29 and ok_rs29) and (rs29_242 == at_242))
+        let excl_frame_242 = frame_two_port(rm29_242)
+        assert ((scores_pair(frame_242) == [436, 454]) and (scores_pair(excl_frame_242) == [436, 424]))
+        let (ok_p, pend, ch_on, tid) = unified_act(frame_242, [77, 88], false)
+        let (ok_off, _p_off, ch_off, tid_off) = unified_act(excl_frame_242, [77, 88], false)
+        let (ok_bk, pend_bk, ch_bk, tid_bk) = unified_act(frame_two_port(rs29_242), [77, 88], false)
+        assert (((ok_p and ok_off) and ok_bk) and ((tid == tid_off) and (tid == tid_bk)))
+        assert ((((ch_on.chosen == 88) and (ch_off.chosen == 77)) and (ch_bk.chosen == 88)) and (pend_bk == pend))
+        assert (pend.cut == 252)
+        emit [pend.cut, tid, ch_on.chosen, ch_off.chosen, ch_bk.chosen, ch_on.best_score, ch_off.best_score]
+        let (ok_ex, exposed, res_ex) = unified_return(pend, tid, ch_on.chosen, -1t)
+        assert ((ok_ex and (res_ex == 0)) and not exposed.folds[29].active)
+        assert ((exposed.folds[27] == at_242.folds[27]) and (exposed.folds[28] == at_242.folds[28]))
+        let shed_253 = unified_last_shed(exposed)
+        let cov_253 = unified_sadar_coverage(exposed, 253)
+        assert (shed_253 == [253, 900029, 6, 4, 2, 2])
+        assert (cov_253 == [23, 256, 11, 253, 0, 253, 0, 2, 0, 2])
+        emit shed_253
+        emit cov_253
+        let cut_264 = teach_two_port(exposed, 88)
+        let cut_275 = teach_two_port(cut_264, 88)
+        let again = cut_275.folds[29]
+        assert ((not cut_264.folds[29].active and again.active) and (again.closures == 2))
+        assert (((again.fold_id == 900029) and (again.lineage_hash == f29_187.lineage_hash)) and (again.inner_contacts == [900027, 900028]))
+        emit [cut_275.cut, again.fold_id, again.closures, again.lineage_hash]
+        let empty_h: [int] = []
+        let reuse = fold(range_seq(0, 8), ReuseAcc(excl_176, f29_187.lineage_hash, empty_h), slot_reuse_run_step)
+        assert (len(reuse.hashes) == 8)
+        return 0
+
+dec main:
+    () -> int:
+        assert (single_lineage_900029_witness() == 0)
+        let r0 = run_cadence_arm(0)
+        let r1 = run_cadence_arm(1)
+        let r24 = run_cadence_arm(24)
+        let r32 = run_cadence_arm(32)
+        assert (((r0[2] == r1[2]) and (r0[2] == r24[2])) and (r0[2] == r32[2]))
+        assert (((r0[4] == r1[4]) and (r0[4] == r24[4])) and (r0[4] == r32[4]))
+        assert (disabled_port_witness() == 0)
+        return 0

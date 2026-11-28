@@ -38,6 +38,8 @@ from aodnet.tiers import (
 
 # Canonical external NOT-SELF sensor/actuator port IDs (SELF never interprets these IDs)
 PORT_HOT_MARY = 10
+PORT_HOT_MARY_Y = 11
+PORT_HOT_MARY_AMB = 12
 PORT_TTT_BOARD = 20
 PORT_CHESS_BOARD = 30
 PORT_REGULATOR_1D = 40
@@ -243,46 +245,114 @@ class UnifiedDaemonClient:
         }
 
     def sadar_window(self, width: int = 20) -> dict[str, object]:
-        """Passive SADAR boundary window query returning exact rational field densities (zero floats).
+        """Passive cut-indexed SADAR boundary window query returning exact rational densities.
 
+        Evaluates the half-open cut interval `(window_start, window_end]` where
+        `window_end = cut` and `window_cuts = window_end - window_start`.
         Reading `sadar_window` never mutates `SELF` state and preserves `.t3b` byte-identity.
         """
         v = self.ok(f"sadar_window {int(width)}")
-        if len(v) != 12 or v[0] != 1:
+        if len(v) != 17 or v[0] != 2:
             raise ValueError(f"unexpected unified sadar_window payload: {v}")
-        obs = v[2]
-        total_cells = v[3]
-        route_cap = v[4]
-        q4_cap = v[5]
-        signed_flux = v[6]
-        abs_transport = v[7]
-        reclosures = v[8]
-        shed_surplus = v[9]
-        rho_cell = Fraction(total_cells, route_cap) if route_cap > 0 else Fraction(0)
+        w_start = v[2]
+        w_end = v[3]
+        w_cuts = v[4]
+        returns_in_window = v[5]
+        b0_cells = v[6]
+        active_folds = v[7]
+        total_cells = v[8]
+        route_cap = v[9]
+        total_cap = v[10]
+        q4_cap = v[11]
+        signed_flux = v[12]
+        abs_transport = v[13]
+        reclosures = v[14]
+        shed_surplus = v[15]
+        max_octave = v[16]
+        rho_b0 = Fraction(b0_cells, route_cap) if route_cap > 0 else Fraction(0)
+        rho_cell = Fraction(total_cells, total_cap) if total_cap > 0 else Fraction(0)
         rho_q4 = Fraction(total_cells, q4_cap) if q4_cap > 0 else Fraction(0)
-        rho_flux = Fraction(signed_flux, obs) if obs > 0 else Fraction(0)
-        rho_trans = Fraction(abs_transport, obs) if obs > 0 else Fraction(0)
-        rho_bip = Fraction(reclosures, obs) if obs > 0 else Fraction(0)
-        rho_shed = Fraction(shed_surplus, obs) if obs > 0 else Fraction(0)
+        rho_flux = Fraction(signed_flux, w_cuts) if w_cuts > 0 else Fraction(0)
+        rho_trans = Fraction(abs_transport, w_cuts) if w_cuts > 0 else Fraction(0)
+        rho_bip = Fraction(reclosures, w_cuts) if w_cuts > 0 else Fraction(0)
+        rho_shed = Fraction(shed_surplus, w_cuts) if w_cuts > 0 else Fraction(0)
+        rho_flux_per_return = Fraction(signed_flux, returns_in_window) if returns_in_window > 0 else Fraction(0)
+        rho_trans_per_return = Fraction(abs_transport, returns_in_window) if returns_in_window > 0 else Fraction(0)
         return {
             "schema": v[0],
             "requested_width": v[1],
-            "observed_steps": obs,
+            "window_start": w_start,
+            "window_end": w_end,
+            "window_cuts": w_cuts,
+            "returns_in_window": returns_in_window,
+            "b0_cells": b0_cells,
+            "active_folds": active_folds,
             "tesseract_total_cells": total_cells,
             "route_cap": route_cap,
+            "total_cap": total_cap,
             "q4_capacity": q4_cap,
             "signed_flux": signed_flux,
             "abs_transport": abs_transport,
             "reclosures": reclosures,
             "shed_surplus": shed_surplus,
-            "max_octave": v[10],
-            "span_cuts": v[11],
+            "max_octave": max_octave,
+            "rho_b0": rho_b0,
             "rho_cell": rho_cell,
             "rho_q4": rho_q4,
             "rho_flux": rho_flux,
             "rho_trans": rho_trans,
             "rho_bip": rho_bip,
             "rho_shed": rho_shed,
+            "rho_flux_per_return": rho_flux_per_return,
+            "rho_trans_per_return": rho_trans_per_return,
+        }
+
+    def sadar_coverage(self, width: int = 20) -> dict[str, int | str]:
+        """Passive SADAR ring coverage and emitted-surplus witness query.
+
+        Returns exact ring length/capacity, oldest/newest covered cuts, requested window bounds,
+        truncation flag (`1` when `ring_len == ring_cap` and `window_start < oldest_cut`),
+        emitted exoshedding surplus in ring, observed recipient admissions (`0` — recipient
+        admission is unobserved in v5), unobserved surplus, and `recipient_admission_status`.
+        Never mutates `SELF` state.
+        """
+        v = self.ok(f"sadar_coverage {int(width)}")
+        if len(v) != 10:
+            raise ValueError(f"unexpected unified sadar_coverage payload: {v}")
+        return {
+            "ring_len": v[0],
+            "ring_cap": v[1],
+            "oldest_cut": v[2],
+            "newest_cut": v[3],
+            "window_start": v[4],
+            "window_end": v[5],
+            "truncated": v[6],
+            "emitted_surplus": v[7],
+            "observed_recipient_admissions": v[8],
+            "unobserved_surplus": v[9],
+            "recipient_admission_status": "unobserved",
+        }
+
+    def frg_decompose(self, port_a: int, port_b: int, action: int) -> dict[str, int]:
+        """Passive two-port joint-vs-single-port score excess and contact-window lag decomposition.
+
+        Evaluates `joint`, `port_a_only`, `port_b_only`, `neither`, `t0 = port_a_only + port_b_only`,
+        and `excess = joint - t0` alongside `b0_score`, `fold_score`, and inter-port cut lag
+        `last(port_b) - first(port_a)` in the current contact window. Never mutates `SELF` state.
+        """
+        v = self.ok(f"frg_decompose {int(port_a)} {int(port_b)} {int(action)}")
+        if len(v) != 9:
+            raise ValueError(f"unexpected unified frg_decompose payload: {v}")
+        return {
+            "joint_score": v[0],
+            "port_a_score": v[1],
+            "port_b_score": v[2],
+            "neither_score": v[3],
+            "t0_sum": v[4],
+            "excess": v[5],
+            "joint_b0_score": v[6],
+            "joint_fold_score": v[7],
+            "window_lag_cuts": v[8],
         }
 
     def sense(self, port_id: int, contact_id: int) -> list[int]:
@@ -454,9 +524,10 @@ class UnifiedDaemonClient:
     def import_route(self, port_id: int, ctx: Iterable[int], act_id: int, weight: int) -> list[int]:
         return self.ok(f"import_route {int(port_id)} {int(act_id)} {int(weight)} {format_csv(ctx)}")
 
-    def import_fold(self, f: FoldEntry) -> tuple[int, int]:
+    def import_fold(self, f: FoldEntry, last_commit_cut: Optional[int] = None) -> tuple[int, int]:
+        lcut = int(f.commit_cut) if last_commit_cut is None else int(last_commit_cut)
         r = self.ok(
-            f"import_fold {int(f.scale)} {int(f.inner_action)} {int(f.commit_cut)} {int(f.carried_r)} "
+            f"import_fold {int(f.scale)} {int(f.inner_action)} {int(f.commit_cut)} {lcut} {int(f.carried_r)} "
             f"{int(f.closures)} {1 if f.active else 0} {1 if f.removed else 0} {int(f.exposed_count)} "
             f"{format_csv(f.inner_ports)} {format_csv(f.inner_contacts)}"
         )
@@ -464,6 +535,122 @@ class UnifiedDaemonClient:
 
     def import_homeo(self, cut: int, balance: int, burden: int, win_streak: int, loss_streak: int) -> list[int]:
         return self.ok(f"import_homeo {int(cut)} {int(balance)} {int(burden)} {int(win_streak)} {int(loss_streak)}")
+
+    def import_window_event(self, port_id: int, contact_id: int, cut: int) -> list[int]:
+        return self.ok(f"import_window_event {int(port_id)} {int(contact_id)} {int(cut)}")
+
+    def import_ticket(
+        self,
+        has_pending: bool,
+        action_id: int,
+        issue_cut: int,
+        chosen_action: int,
+        admissible: Iterable[int],
+        ctx_contacts: Iterable[int],
+        ctx_ports: Iterable[int],
+        voting_folds: Iterable[int],
+    ) -> list[int]:
+        hp = 1 if has_pending else 0
+        return self.ok(
+            f"import_ticket {hp} {int(action_id)} {int(issue_cut)} {int(chosen_action)} "
+            f"{format_csv(admissible)} {format_csv(ctx_contacts)} {format_csv(ctx_ports)} {format_csv(voting_folds)}"
+        )
+
+    def import_sadar_tick(self, cut: int, sf: int, at: int, rec: int, shed: int, top: int) -> list[int]:
+        return self.ok(f"import_sadar_tick {int(cut)} {int(sf)} {int(at)} {int(rec)} {int(shed)} {int(top)}")
+
+    def import_homeo_full(self, vals: Iterable[int]) -> list[int]:
+        return self.ok(f"import_homeo_full {format_csv(vals)}")
+
+    def import_last_shed(
+        self, cut: int, fold_id: int, load: int, cost: int, surplus: int, inner_count: int
+    ) -> list[int]:
+        return self.ok(
+            f"import_last_shed {int(cut)} {int(fold_id)} {int(load)} {int(cost)} {int(surplus)} {int(inner_count)}"
+        )
+
+    def export_alloc_order(self, page_size: int = 256) -> list[list[int]]:
+        out: list[list[int]] = []
+        offset = 0
+        while True:
+            vals = self.ok(f"alloc_page {offset} {page_size}")
+            total, _start, cnt = vals[0], vals[1], vals[2]
+            pos = 3
+            for _ in range(cnt):
+                pid = vals[pos]
+                act_id = vals[pos + 1]
+                depth = vals[pos + 2]
+                ctx = vals[pos + 3 : pos + 3 + depth]
+                pos += 3 + depth
+                out.append([pid, act_id, *ctx])
+            offset += cnt
+            if cnt == 0 or offset >= total:
+                break
+        return out
+
+    def export_window(self) -> list[list[int]]:
+        vals = self.ok("export_window")
+        n = vals[0]
+        out: list[list[int]] = []
+        pos = 1
+        for _ in range(n):
+            out.append([vals[pos], vals[pos + 1], vals[pos + 2]])
+            pos += 3
+        return out
+
+    def export_ticket(self) -> dict[str, object]:
+        vals = self.ok("export_ticket")
+        pos = 0
+        hp = vals[pos] == 1
+        aid = vals[pos + 1]
+        icut = vals[pos + 2]
+        cact = vals[pos + 3]
+        next_aid = vals[pos + 4]
+        n_adm = vals[pos + 5]
+        pos = 6
+        adm = vals[pos : pos + n_adm]
+        pos += n_adm
+        n_ctx = vals[pos]
+        pos += 1
+        ctx = vals[pos : pos + n_ctx]
+        pos += n_ctx
+        cports = vals[pos : pos + n_ctx]
+        pos += n_ctx
+        n_vf = vals[pos]
+        pos += 1
+        vf = vals[pos : pos + n_vf]
+        return {
+            "has_pending": hp,
+            "action_id": aid,
+            "issue_cut": icut,
+            "chosen_action": cact,
+            "next_action_id": next_aid,
+            "admissible": adm,
+            "ctx_contacts": ctx,
+            "ctx_ports": cports,
+            "voting_folds": vf,
+        }
+
+    def export_homeo_full(self) -> tuple[list[int], list[int]]:
+        vals = self.ok("export_homeo_full")
+        if len(vals) != 23:
+            raise ValueError(f"unexpected export_homeo_full payload: {vals}")
+        return vals[:17], vals[17:23]
+
+    def export_sadar_ring(self, page_size: int = 64) -> list[list[int]]:
+        out: list[list[int]] = []
+        offset = 0
+        while True:
+            vals = self.ok(f"sadar_ring_page {offset} {page_size}")
+            total, _start, cnt = vals[0], vals[1], vals[2]
+            pos = 3
+            for _ in range(cnt):
+                out.append(vals[pos : pos + 6])
+                pos += 6
+            offset += cnt
+            if cnt == 0 or offset >= total:
+                break
+        return out
 
     def export_all_routes(self, page_size: int = 256) -> tuple[list[RouteRecord], dict[int, bool], dict[int, bool]]:
         info = self.inspect()
@@ -502,14 +689,17 @@ class UnifiedDaemonClient:
                 offset += cnt
         return records, port_active, port_avail
 
-    def export_all_folds(self) -> list[FoldEntry]:
+    def export_all_folds_with_cuts(self) -> tuple[list[FoldEntry], dict[int, int]]:
         n = self.inspect()["folds_total"]
         folds: list[FoldEntry] = []
+        last_cuts: dict[int, int] = {}
         for idx in range(n):
             v = self.ok(f"fold_get {idx}")
-            n_in = v[10]
-            ips = tuple(v[11 : 11 + n_in])
-            ics = tuple(v[11 + n_in : 11 + 2 * n_in])
+            lcut = v[10]
+            n_in = v[11]
+            ips = tuple(v[12 : 12 + n_in])
+            ics = tuple(v[12 + n_in : 12 + 2 * n_in])
+            last_cuts[v[0]] = lcut
             folds.append(
                 FoldEntry(
                     fold_id=v[0],
@@ -526,6 +716,10 @@ class UnifiedDaemonClient:
                     exposed_count=v[9],
                 )
             )
+        return folds, last_cuts
+
+    def export_all_folds(self) -> list[FoldEntry]:
+        folds, _cuts = self.export_all_folds_with_cuts()
         return folds
 
     def close(self) -> None:
@@ -820,11 +1014,20 @@ class UnifiedTieredEngine:
     def sadar_window(self, width: int = 20) -> dict[str, object]:
         return self.cpu.sadar_window(width)
 
+    def sadar_coverage(self, width: int = 20) -> dict[str, int | str]:
+        return self.cpu.sadar_coverage(width)
+
+    def frg_decompose(self, port_a: int, port_b: int, action: int) -> dict[str, int]:
+        return self.cpu.frg_decompose(port_a, port_b, action)
+
     def sync_to_ssd(self) -> dict[str, object]:
         routes, port_active, port_avail = self.cpu.export_all_routes()
-        folds = self.cpu.export_all_folds()
-        info = self.cpu.inspect()
-        rp = self.cpu.rest_probe()
+        folds, fold_last_cuts = self.cpu.export_all_folds_with_cuts()
+        alloc_order = self.cpu.export_alloc_order()
+        window_events = self.cpu.export_window()
+        ticket = self.cpu.export_ticket()
+        homeo_vals, last_shed_vals = self.cpu.export_homeo_full()
+        sadar_ring = self.cpu.export_sadar_ring()
         self.ssd.upsert_routes(routes)
         for pid, act in sorted(port_active.items()):
             self.ssd.set_source_active(pid, act)
@@ -835,11 +1038,22 @@ class UnifiedTieredEngine:
             {
                 "vocab": self.vocab.to_meta(),
                 "homeo": {
-                    "cut": info["cut"],
-                    "balance": rp["balance"],
-                    "burden": rp["burden"],
-                    "win_streak": rp["win_streak"],
-                    "loss_streak": rp["loss_streak"],
+                    "cut": homeo_vals[0],
+                    "balance": homeo_vals[5],
+                    "burden": homeo_vals[6],
+                    "win_streak": homeo_vals[7],
+                    "loss_streak": homeo_vals[8],
+                },
+                "continuation": {
+                    "alloc_order": alloc_order,
+                    "port_active": {str(k): bool(v) for k, v in sorted(port_active.items())},
+                    "port_avail": {str(k): bool(v) for k, v in sorted(port_avail.items())},
+                    "fold_last_cuts": {str(k): int(v) for k, v in sorted(fold_last_cuts.items())},
+                    "window": window_events,
+                    "ticket": ticket,
+                    "homeo_full": homeo_vals,
+                    "last_shed": last_shed_vals,
+                    "sadar_ring": sadar_ring,
                 },
             }
         )
@@ -858,31 +1072,107 @@ class UnifiedTieredEngine:
     def hydrate_all_from_ssd(self) -> dict[str, int]:
         routes = self.ssd.fetch_all(active_only=False)
         folds = self.ssd.fetch_folds(active_only=False)
+        meta = self.ssd.get_meta()
+        cont = meta.get("continuation")
         port_active: dict[int, bool] = {}
         port_avail: dict[int, bool] = {}
-        for r in routes:
+        route_map: dict[tuple[int, int, tuple[int, ...]], RouteRecord] = {
+            (r.source_id, r.tok_id, tuple(r.ctx_tokens)): r for r in routes
+        }
+
+        if isinstance(cont, dict) and isinstance(cont.get("alloc_order"), list):
+            ordered_routes: list[RouteRecord] = []
+            for entry in cont["alloc_order"]:
+                pid = int(entry[0])
+                act_id = int(entry[1])
+                ctx = tuple(int(c) for c in entry[2:])
+                rec = route_map.get((pid, act_id, ctx))
+                if rec is not None:
+                    ordered_routes.append(rec)
+            resident_routes = ordered_routes
+        else:
+            resident_routes = list(routes)
+
+        for r in resident_routes:
             port_active[r.source_id] = bool(r.active)
             port_avail[r.source_id] = self.ssd.get_source_available(r.source_id)
             self.cpu.import_route(r.source_id, r.ctx_tokens, r.tok_id, r.weight)
+
+        if isinstance(cont, dict):
+            raw_pa = cont.get("port_active")
+            if isinstance(raw_pa, dict):
+                for k, v in raw_pa.items():
+                    port_active[int(k)] = bool(v)
+            raw_pv = cont.get("port_avail")
+            if isinstance(raw_pv, dict):
+                for k, v in raw_pv.items():
+                    port_avail[int(k)] = bool(v)
+
+        fold_last_cuts: dict[int, int] = {}
+        if isinstance(cont, dict) and isinstance(cont.get("fold_last_cuts"), dict):
+            for k, v in cont["fold_last_cuts"].items():
+                fold_last_cuts[int(k)] = int(v)
+
+        for f in sorted(folds, key=lambda x: x.fold_id):
+            self.cpu.import_fold(f, last_commit_cut=fold_last_cuts.get(f.fold_id, f.commit_cut))
+
+        self.cpu.clear_window()
+        self.window.clear()
+        if isinstance(cont, dict) and isinstance(cont.get("window"), list):
+            for ev in cont["window"]:
+                pid, cid, cut = int(ev[0]), int(ev[1]), int(ev[2])
+                self.cpu.import_window_event(pid, cid, cut)
+                self.window.append((pid, cid))
+            if len(self.window) > MAX_WINDOW:
+                self.window = self.window[-MAX_WINDOW:]
+
+        # Restore port availability/activity flags after window events ensure all seen ports exist
+        existing_pids = {pid for pid, _a, _av, _cnt in self.cpu.port_ids()}
         for pid, act in sorted(port_active.items()):
-            if not act:
+            if pid in existing_pids and not act:
                 self.cpu.remove_port(pid)
         for pid, av in sorted(port_avail.items()):
-            if not av:
+            if pid in existing_pids and not av:
                 self.cpu.set_port_available(pid, False)
-        for f in sorted(folds, key=lambda x: x.fold_id):
-            self.cpu.import_fold(f)
-        homeo = self.ssd.get_meta().get("homeo")
-        if isinstance(homeo, dict):
-            self.cpu.import_homeo(
-                int(homeo.get("cut", 0)),
-                int(homeo.get("balance", 0)),
-                int(homeo.get("burden", 0)),
-                int(homeo.get("win_streak", 0)),
-                int(homeo.get("loss_streak", 0)),
+
+        if isinstance(cont, dict) and isinstance(cont.get("ticket"), dict):
+            tk = cont["ticket"]
+            self.cpu.import_ticket(
+                bool(tk.get("has_pending", False)),
+                int(tk.get("action_id", 0)),
+                int(tk.get("issue_cut", -1)),
+                int(tk.get("chosen_action", -1)),
+                [int(x) for x in tk.get("admissible", [])],
+                [int(x) for x in tk.get("ctx_contacts", [])],
+                [int(x) for x in tk.get("ctx_ports", [])],
+                [int(x) for x in tk.get("voting_folds", [])],
             )
-        self.gpu.load_snapshot(routes, port_active, port_avail, folds)
-        return {"routes_hydrated": len(routes), "folds_hydrated": len(folds)}
+
+        if isinstance(cont, dict) and isinstance(cont.get("sadar_ring"), list):
+            for tick in cont["sadar_ring"]:
+                self.cpu.import_sadar_tick(
+                    int(tick[0]), int(tick[1]), int(tick[2]), int(tick[3]), int(tick[4]), int(tick[5])
+                )
+
+        if isinstance(cont, dict) and isinstance(cont.get("last_shed"), list) and len(cont["last_shed"]) == 6:
+            ls = cont["last_shed"]
+            self.cpu.import_last_shed(int(ls[0]), int(ls[1]), int(ls[2]), int(ls[3]), int(ls[4]), int(ls[5]))
+
+        if isinstance(cont, dict) and isinstance(cont.get("homeo_full"), list) and len(cont["homeo_full"]) == 17:
+            self.cpu.import_homeo_full([int(x) for x in cont["homeo_full"]])
+        else:
+            homeo = meta.get("homeo")
+            if isinstance(homeo, dict):
+                self.cpu.import_homeo(
+                    int(homeo.get("cut", 0)),
+                    int(homeo.get("balance", 0)),
+                    int(homeo.get("burden", 0)),
+                    int(homeo.get("win_streak", 0)),
+                    int(homeo.get("loss_streak", 0)),
+                )
+
+        self.gpu.load_snapshot(resident_routes, port_active, port_avail, folds)
+        return {"routes_hydrated": len(resident_routes), "folds_hydrated": len(folds)}
 
     def verify_gpu_parity(self, admissible: Iterable[int] = ()) -> UnifiedDecisionResult:
         self.refresh_gpu_from_cpu()
@@ -951,55 +1241,88 @@ class Regulator1DWorld:
 
 
 class HotMaryWorld:
-    """External 4-corner Hot Mary thermal panels with directional heat-gradient sensors."""
+    """External 4-corner Hot Mary thermal panels with two orthogonal heat-gradient sensors.
 
-    # Each panel: (hot_corner, cool_corner, gradient_signature_contacts)
-    TRAIN_PANELS: tuple[tuple[int, int, tuple[int, ...]], ...] = (
-        (0, 3, (1010, 1020, 1103)),
-        (1, 2, (1011, 1021, 1102)),
-        (2, 1, (1012, 1022, 1101)),
-        (3, 0, (1013, 1023, 1100)),
-        (0, 3, (1030, 1040, 1103)),
-        (1, 2, (1031, 1041, 1102)),
-        (2, 1, (1032, 1042, 1101)),
-        (3, 0, (1033, 1043, 1100)),
+    Corners: `0 = Top-Left, 1 = Top-Right, 2 = Bottom-Left, 3 = Bottom-Right`.
+    No single sensor token encodes the cool corner:
+    - `PORT_HOT_MARY_AMB` (`12`): unique per-room ambient thermometer (unseen on held-out rooms).
+    - `PORT_HOT_MARY` (`10`): horizontal heat gradient (`1301 = LEFT_HOTTER`, `1302 = RIGHT_HOTTER`).
+    - `PORT_HOT_MARY_Y` (`11`): vertical heat gradient (`1311 = TOP_HOTTER`, `1312 = BOTTOM_HOTTER`).
+    Either axis alone matches two distinct corners (exact tie / refusal); only their
+    conjunctive `B1` contact fusion identifies the opposite cool corner from hot/cold feedback.
+    """
+
+    LR_LEFT_HOT = 1301
+    LR_RIGHT_HOT = 1302
+    TB_TOP_HOT = 1311
+    TB_BOTTOM_HOT = 1312
+
+    # Each panel: (hot_corner, cool_corner, (ambient_room_id, lr_gradient, tb_gradient))
+    TRAIN_PANELS: tuple[tuple[int, int, tuple[int, int, int]], ...] = (
+        (0, 3, (1320, LR_LEFT_HOT, TB_TOP_HOT)),
+        (1, 2, (1321, LR_RIGHT_HOT, TB_TOP_HOT)),
+        (2, 1, (1322, LR_LEFT_HOT, TB_BOTTOM_HOT)),
+        (3, 0, (1323, LR_RIGHT_HOT, TB_BOTTOM_HOT)),
+        (0, 3, (1324, LR_LEFT_HOT, TB_TOP_HOT)),
+        (1, 2, (1325, LR_RIGHT_HOT, TB_TOP_HOT)),
+        (2, 1, (1326, LR_LEFT_HOT, TB_BOTTOM_HOT)),
+        (3, 0, (1327, LR_RIGHT_HOT, TB_BOTTOM_HOT)),
     )
-    HELDOUT_PANELS: tuple[tuple[int, int, tuple[int, ...]], ...] = (
-        (0, 3, (1050, 1060, 1103)),
-        (1, 2, (1051, 1061, 1102)),
-        (2, 1, (1052, 1062, 1101)),
-        (3, 0, (1053, 1063, 1100)),
-        (0, 3, (1070, 1080, 1103)),
-        (3, 0, (1073, 1083, 1100)),
+    HELDOUT_PANELS: tuple[tuple[int, int, tuple[int, int, int]], ...] = (
+        (0, 3, (1360, LR_LEFT_HOT, TB_TOP_HOT)),
+        (1, 2, (1361, LR_RIGHT_HOT, TB_TOP_HOT)),
+        (2, 1, (1362, LR_LEFT_HOT, TB_BOTTOM_HOT)),
+        (3, 0, (1363, LR_RIGHT_HOT, TB_BOTTOM_HOT)),
+        (0, 3, (1364, LR_LEFT_HOT, TB_TOP_HOT)),
+        (3, 0, (1365, LR_RIGHT_HOT, TB_BOTTOM_HOT)),
     )
     CORNER_ACTIONS = [100, 101, 102, 103]
+
+    @classmethod
+    def sense_panel(
+        cls,
+        eng: UnifiedTieredEngine,
+        contacts: tuple[int, int, int],
+        guide_text: Optional[str] = None,
+    ) -> None:
+        amb_c, lr_c, tb_c = contacts
+        eng.clear_window()
+        if guide_text:
+            eng.sense_text(PORT_BOOK_TEXT, guide_text)
+        eng.sense(PORT_HOT_MARY, lr_c)
+        eng.sense(PORT_HOT_MARY_AMB, amb_c)
+        eng.sense(PORT_HOT_MARY_Y, tb_c)
 
     @classmethod
     def run_panel(
         cls,
         eng: UnifiedTieredEngine,
-        panel: tuple[int, int, tuple[int, ...]],
+        panel: tuple[int, int, tuple[int, int, int]],
         train: bool = True,
         guide_text: Optional[str] = None,
     ) -> bool:
-        hot_c, cool_c, contacts = panel
-        eng.clear_window()
-        if guide_text:
-            eng.sense_text(PORT_BOOK_TEXT, guide_text)
-        eng.sense_batch(PORT_HOT_MARY, contacts)
+        _hot_c, cool_c, contacts = panel
+        cls.sense_panel(eng, contacts, guide_text=guide_text)
         if train:
-            # First try own choice; if it fails, demonstrate cool corner via constrained admissible=[cool]
+            # Pure post-choice hot/cold thermal feedback (no answer leaked in sensors):
+            # try own choice first; if hot (-1), explore untried corners in balanced order until cool (+1).
             dec, aid = eng.act(cls.CORNER_ACTIONS, fallback_first=True)
             chosen_corner = dec.chosen - 100
             good = chosen_corner == cool_c
             eng.return_action(aid, dec.chosen, 1 if good else -1)
             if not good:
-                eng.clear_window()
-                if guide_text:
-                    eng.sense_text(PORT_BOOK_TEXT, guide_text)
-                eng.sense_batch(PORT_HOT_MARY, contacts)
-                _, aid2 = eng.act([100 + cool_c], fallback_first=True)
-                eng.return_action(aid2, 100 + cool_c, 1)
+                tried = {dec.chosen}
+                start = contacts[0] % 4
+                probe_order = [100 + ((start + k) % 4) for k in range(4)]
+                for cand in probe_order:
+                    if cand in tried:
+                        continue
+                    cls.sense_panel(eng, contacts, guide_text=guide_text)
+                    d2, aid2 = eng.act([cand], fallback_first=True)
+                    hit = (d2.chosen - 100) == cool_c
+                    eng.return_action(aid2, d2.chosen, 1 if hit else -1)
+                    if hit:
+                        break
             return good
         dec = eng.peek(cls.CORNER_ACTIONS)
         return (dec.chosen - 100) == cool_c
@@ -1056,6 +1379,52 @@ class TicTacToeWorld:
         return legal[seed % len(legal)]
 
     @classmethod
+    def _minimax_score(cls, board: tuple[int, ...], turn: int, memo: dict[tuple[tuple[int, ...], int], int]) -> int:
+        key = (board, turn)
+        if key in memo:
+            return memo[key]
+        w = cls.winner(list(board))
+        if w != 0:
+            memo[key] = w
+            return w
+        legal = [i for i, v in enumerate(board) if v == 0]
+        if not legal:
+            memo[key] = 0
+            return 0
+        if turn == 1:
+            best = -2
+            for m in legal:
+                nb = list(board)
+                nb[m] = 1
+                s = cls._minimax_score(tuple(nb), -1, memo)
+                if s > best:
+                    best = s
+        else:
+            best = 2
+            for m in legal:
+                nb = list(board)
+                nb[m] = -1
+                s = cls._minimax_score(tuple(nb), 1, memo)
+                if s < best:
+                    best = s
+        memo[key] = best
+        return best
+
+    @classmethod
+    def minimax_opponent_move(cls, board: list[int], seed: int = 0) -> int:
+        """Independent perfect-play O opponent minimizing X's outcome (deterministic tie-break by seed)."""
+        legal = cls.legal_moves(board)
+        memo: dict[tuple[tuple[int, ...], int], int] = {}
+        scored: list[tuple[int, int]] = []
+        for m in legal:
+            nb = list(board)
+            nb[m] = -1
+            scored.append((cls._minimax_score(tuple(nb), 1, memo), m))
+        best_val = min(s for s, _m in scored)
+        best_moves = [m for s, m in scored if s == best_val]
+        return best_moves[seed % len(best_moves)]
+
+    @classmethod
     def expert_hint(cls, board: list[int]) -> int:
         legal = cls.legal_moves(board)
         for m in legal:
@@ -1080,6 +1449,7 @@ class TicTacToeWorld:
         seed: int,
         train: bool = True,
         guide_mode: str = "own",
+        opponent: str = "seeded",
     ) -> int:
         """Play one complete TTT game. Returns `+1` (X win), `0` (draw), `-1` (O win)."""
         board = [0] * 9
@@ -1114,7 +1484,10 @@ class TicTacToeWorld:
             if not cls.legal_moves(board):
                 eng.return_action(aid, move, 0)
                 return 0
-            opp = cls.opponent_move(board, seed + turn * 7)
+            if opponent == "minimax":
+                opp = cls.minimax_opponent_move(board, seed + turn * 7)
+            else:
+                opp = cls.opponent_move(board, seed + turn * 7)
             board[opp] = -1
             w2 = cls.winner(board)
             if w2 == -1:

@@ -41,6 +41,7 @@ try {
         "game/routed_smoke.dec",
         "lcx/stream_smoke.dec",
         "kernel/unified_smoke.dec",
+        "kernel/sadar_chain_trace.dec",
     ];
     const allDec = [
         "kernel/daemon.dec",
@@ -66,7 +67,7 @@ try {
         "plants/bus_multi_plant.dec",
     ];
 
-    // 1. Canonical format + 6-hook native Dec audit across all 31 .dec files in aod-net
+    // 1. Canonical format + 6-hook native Dec audit across all 32 .dec files in aod-net
     for (const rel of allDec) {
         runChecked(aodc, ["fmt", "--check", rel]);
         const audit = JSON.parse(runChecked(aodc, ["audit-dec", "--stdlib", stdlib, "--json", rel]));
@@ -74,7 +75,7 @@ try {
         assert.equal(audit.hooks_passed, 6, `expected 6/6 hooks on ${rel}`);
     }
 
-    // 2. 4-mode exact parity (VM, serialized IR compile+exec, ORC LLJIT -O2, standalone AOT -O2) on all 11 standalone programs
+    // 2. 4-mode exact parity (VM, serialized IR compile+exec, ORC LLJIT -O2, standalone AOT -O2) on all 12 standalone programs
     const parityResults = {};
     for (const rel of plants) {
         const stem = rel.split("/").pop().replace(".dec", "");
