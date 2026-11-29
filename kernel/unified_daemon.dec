@@ -8,7 +8,7 @@ use stdlib::aod::net:
     format_ok_ints, parse_i64_bytes, parse_i64_csv, split_ascii_words
 
 use unified:
-    EVICT_MODE_FIFO, EVICT_MODE_REFUSE, UnifiedNet, make_unified_net, unified_act, unified_alloc_page, unified_clear_window, unified_export_homeo_full, unified_export_ticket, unified_export_window, unified_expose_fold, unified_fold_get, unified_fold_offer, unified_frg_decompose, unified_import_fold, unified_import_homeo, unified_import_homeo_full, unified_import_last_shed, unified_import_route, unified_import_sadar_tick, unified_import_ticket, unified_import_window_event, unified_inspect, unified_last_shed, unified_metrics, unified_operative_ports, unified_peek, unified_port_ids, unified_port_page, unified_probe_fold, unified_probe_port, unified_rest, unified_rest_probe, unified_return, unified_sadar_coverage, unified_sadar_ring_page, unified_sadar_window, unified_sense, unified_set_fold_removed, unified_set_port_active, unified_set_port_available
+    DEFAULT_FOLD_CAP, EVICT_MODE_FIFO, EVICT_MODE_REFUSE, MAX_FOLD_CAP, UnifiedNet, make_unified_net, make_unified_net_sized, unified_act, unified_alloc_page, unified_clear_window, unified_export_homeo_full, unified_export_ticket, unified_export_window, unified_expose_fold, unified_fold_get, unified_fold_offer, unified_frg_decompose, unified_import_fold, unified_import_homeo, unified_import_homeo_full, unified_import_last_shed, unified_import_route, unified_import_sadar_tick, unified_import_ticket, unified_import_window_event, unified_inspect, unified_last_shed, unified_metrics, unified_operative_ports, unified_peek, unified_port_ids, unified_port_page, unified_probe_fold, unified_probe_port, unified_rest, unified_rest_probe, unified_return, unified_sadar_coverage, unified_sadar_ring_page, unified_sadar_window, unified_sense, unified_set_fold_cap, unified_set_fold_removed, unified_set_port_active, unified_set_port_available
 
 struct UnifiedSession:
     active: bool
@@ -53,6 +53,26 @@ dec handle_configure:
         let ok = (((((((ok1 and ok2) and ok3) and ok4) and ok5) and ok6) and ok7) and (((span >= 1) and (span <= 8)) and ((rcap >= 1) and (cc >= 1))))
         let fresh = select(ok, make_unified_net(span, rcap, bcap, em, (fe != 0), ft, cc), st.net)
         return reply_ints(st, ok, unified_inspect(fresh), fresh, b"ERR invalid_configure\n")
+
+dec handle_configure_sized:
+    (st: UnifiedSession, w_span: bytes, w_rcap: bytes, w_bcap: bytes, w_em: bytes, w_fe: bytes, w_ft: bytes, w_cc: bytes, w_fc: bytes) -> UnifiedSession:
+        let (ok1, span) = parse_i64_bytes(w_span)
+        let (ok2, rcap) = parse_i64_bytes(w_rcap)
+        let (ok3, bcap) = parse_i64_bytes(w_bcap)
+        let (ok4, em) = parse_evict_mode(w_em)
+        let (ok5, fe) = parse_i64_bytes(w_fe)
+        let (ok6, ft) = parse_i64_bytes(w_ft)
+        let (ok7, cc) = parse_i64_bytes(w_cc)
+        let (ok8, fc) = parse_i64_bytes(w_fc)
+        let ok = ((((((((ok1 and ok2) and ok3) and ok4) and ok5) and ok6) and ok7) and ok8) and ((((span >= 1) and (span <= 8)) and ((rcap >= 1) and (cc >= 1))) and ((fc >= 1) and (fc <= MAX_FOLD_CAP))))
+        let fresh = select(ok, make_unified_net_sized(span, rcap, bcap, em, (fe != 0), ft, cc, fc), st.net)
+        return reply_ints(st, ok, unified_inspect(fresh), fresh, b"ERR invalid_configure\n")
+
+dec handle_set_fold_cap:
+    (st: UnifiedSession, w_fc: bytes) -> UnifiedSession:
+        let (ok1, fc) = parse_i64_bytes(w_fc)
+        let (ok_s, next_net) = select(ok1, unified_set_fold_cap(st.net, fc), (false, st.net))
+        return reply_ints(st, ok_s, [next_net.fold_idx.fold_cap, len(next_net.folds)], next_net, b"ERR invalid_fold_cap\n")
 
 struct SenseBatchAcc:
     net: UnifiedNet
@@ -407,6 +427,10 @@ dec dispatch_command:
         return reply_ints(st, true, unified_inspect(next_net), next_net, b"ERR\n")
     (st: UnifiedSession, words: [bytes]) where ((len(words) == 8) and (words[0] == b"configure")) -> UnifiedSession:
         return handle_configure(st, words[1], words[2], words[3], words[4], words[5], words[6], words[7])
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 9) and (words[0] == b"configure")) -> UnifiedSession:
+        return handle_configure_sized(st, words[1], words[2], words[3], words[4], words[5], words[6], words[7], words[8])
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 2) and (words[0] == b"set_fold_cap")) -> UnifiedSession:
+        return handle_set_fold_cap(st, words[1])
     (st: UnifiedSession, words: [bytes]) where ((len(words) == 3) and (words[0] == b"sense")) -> UnifiedSession:
         return handle_sense(st, words[1], words[2])
     (st: UnifiedSession, words: [bytes]) where ((len(words) == 3) and (words[0] == b"sense_batch")) -> UnifiedSession:
@@ -498,5 +522,5 @@ dec main:
     () -> ():
         let args = cli_args()
         let keep_alive = contains(args, b"--keep-alive")
-        let init_net = make_unified_net(4, 262144, 32, EVICT_MODE_REFUSE, true, 2, 4)
+        let init_net = make_unified_net_sized(4, 262144, 32, EVICT_MODE_REFUSE, true, 2, 4, 65536)
         let _fin = settle(UnifiedServer(true, keep_alive, 0, init_net), 10000, step_server)
