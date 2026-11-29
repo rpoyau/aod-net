@@ -148,5 +148,21 @@ node tests/verify-sadar-backends.mjs "$AOD_DEC/target/release/aodc" "$AOD_DEC/st
 
 Evaluates all six backends (`vm`, `ir_exec`, `jit_o2`, `aot_o2`, `stage2`, `stage3`) **independently** (never short-circuiting on first mismatch) across the original 638-byte R01 witness (`tests/fixtures/SADAR_Chain_Witness.dec`, SHA-256 `d75f37c0...`), the 803-byte full single-lineage trace (`kernel/sadar_chain_trace.dec`, SHA-256 `de1a7f35...`), and the Stage 2 language probes (tuple return/destructuring, structured `emit`, structural `==`/`!=`, typed `(b"": bytes)` & untyped `(b"")` pattern arms, and `stdlib` multi-file compilation).
 
+### Gate 8: Interactive Hot Marie Identification Vertical Slice, Exact Oracle, Delayed Credit & Independent Scorer (`aodnet/inquiry.py`, `tests/test_inquiry.py`)
+
+```sh
+./net-host/build-unified.sh "$AOD_DEC" /tmp/aod-unified
+AOD_UNIFIED_BIN=/tmp/aod-unified PYTHONPATH=. python3 -B -W error::ResourceWarning -m unittest tests/test_inquiry.py -v
+AOD_UNIFIED_BIN=/tmp/aod-unified PYTHONPATH=. python3 -B -O -W error::ResourceWarning -m unittest tests/test_inquiry.py -v
+```
+
+Verifies the R01 interactive Hot Marie identification vertical slice over unmodified `kernel/unified_daemon.dec` (see `QUALIFICATION_R01.json` for the companion `aod-dec` multi-backend qualification table):
+
+1. **Exact decision-tree oracle & R04 lookahead counterexample:** Verifies `marie/fixtures/patterns.json` (`4ea8dd61...`), 3 full-board 1-touch separators `[(4,6), (5,10), (6,9)]`, twin equivalence-class termination, and the `12` exact optimal vs. `13` immediate-split / 1-step-lookahead counterexample with explicit `host_supplied_features` tagging.
+2. **2-candidate held-out generalization, single-port ablations & controls:** Trains strictly on `{marie-10x10, pilot-17, pilot-29}` and evaluates frozen on unseen `{heldout-43, shuffled-43}` (`18/18` `pilot-29 vs heldout-43` with `0` excess touches, including `(3,8)` right-distinguishing and `(4,4)` down-distinguishing both hidden outcomes with byte-identical blinded prefixes), single-port ablation collapse on `B1(81×82)` and `B1(85×86)`, `ambiguous_twins` → `UNRESOLVED` (`0` touches), `decisive_clue` → `NAME` (`0` touches / `0` tutor questions), `two_missing_ref` → voluntary `ASK_TUTOR` → `NAME`, and `two_misleading_tutor` physical-touch falsification.
+3. **5-candidate Jane/Liz/Marie/Ada/Jo lesson, 3-way `.t3b` invariance, causal fold attribution & cold restart:** Verifies `[5, 2, 1]` on both `five_liz` (`SAFE→SAFE`) and `five_jo` (`SAFE→COLD`) from byte-identical blinded prefixes through touch 2 pre-reveal, `five_outside` (`HOT→[]` `OUTSIDE_KNOWN`), `five_swapped_aliases`, `five_wrong_forecast`, 3-way `.t3b` byte-identity (`silent == spoken == spoken+profile`), reversible `probe_fold` / `remove_fold` → `restore_fold` attribution on the same session, and exact cold `.t3b` restart parity (including exact native cuts).
+4. **Delayed single-ticket credit contrast, all 6 scorer negative controls & CLI manifest:** Verifies `shaped > terminal > neutral (0)` under single-pending-ticket delayed credit (`peek` before `return_action`), confirms `score_episode` detects false accuracy claims, unsupported singletons, unasked clarifications, leaked targets, fallback-only answers, and unnecessary decisive-clue touches, and verifies `python3 -m aodnet.unified_cli ... inquiry --out-manifest`.
+
+
 
 

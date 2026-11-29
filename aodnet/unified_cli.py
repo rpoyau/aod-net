@@ -41,6 +41,13 @@ from aodnet.chess_curriculum import (
     train_phase_move_steering,
     watch_chess_games,
 )
+from aodnet.inquiry import (
+    LOOKAHEAD_COUNTEREXAMPLE_MATRIX,
+    PanelBank,
+    evaluate_menu_policies,
+    make_canonical_scenarios,
+    run_integrated_vertical_slice,
+)
 from aodnet.unified import (
     PORT_BOOK_TEXT,
     PORT_CHESS_DEVELOPMENT,
@@ -118,6 +125,35 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_rs.add_argument("port_id", type=int)
 
     sub.add_parser("metrics", help="Print inspect, Tesseract/Octave metrics, SADAR coverage, and .t3b stats")
+
+    p_inq = sub.add_parser(
+        "inquiry",
+        help="Run an opt-in interactive Hot Marie identification lesson with independent post-hoc scoring & native profile",
+    )
+    p_inq.add_argument(
+        "--scenario",
+        default="five_liz",
+        choices=(
+            "two_right_h0",
+            "two_right_h1",
+            "two_down_h0",
+            "two_down_h1",
+            "two_missing_ref",
+            "two_misleading_tutor",
+            "ambiguous_twins",
+            "decisive_clue",
+            "five_liz",
+            "five_jo",
+            "five_outside",
+            "five_swapped_aliases",
+            "five_wrong_forecast",
+            "lookahead_counterexample",
+        ),
+        help="Canonical inquiry lesson or finite-menu oracle comparison (default five_liz)",
+    )
+    p_inq.add_argument("--silent", action="store_true", help="Mute utterance renderer (native decisions remain byte-identical)")
+    p_inq.add_argument("--no-profile", action="store_true", help="Omit passive inspect/metrics/SADAR/fold profile capture")
+    p_inq.add_argument("--out-manifest", default=None, help="Optional JSON path to write full manifest, transcript, scorer & profile")
 
     args = parser.parse_args(argv)
 
@@ -297,6 +333,29 @@ def main(argv: Optional[list[str]] = None) -> int:
                     indent=2,
                 )
             )
+
+        elif args.cmd == "inquiry":
+            bank = PanelBank.load()
+            if args.scenario == "lookahead_counterexample":
+                payload = {
+                    "schema": "aod.net.inquiry.lookahead_counterexample.v1",
+                    "matrix": [list(row) for row in LOOKAHEAD_COUNTEREXAMPLE_MATRIX],
+                    "policies": evaluate_menu_policies(LOOKAHEAD_COUNTEREXAMPLE_MATRIX),
+                }
+            else:
+                payload = run_integrated_vertical_slice(
+                    eng,
+                    bank,
+                    scenario_key=args.scenario,
+                    silent=args.silent,
+                    include_profile=not args.no_profile,
+                )
+                sync = eng.sync_to_ssd()
+                payload["sync"] = sync
+                payload["ssd"] = eng.ssd.stats()
+            if args.out_manifest:
+                Path(args.out_manifest).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            print(json.dumps(payload, indent=2))
     return 0
 
 

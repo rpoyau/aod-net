@@ -1,0 +1,136 @@
+{
+  "schema": "aod.dec_net.qualification_r01.v1",
+  "date": "2026-11-29",
+  "target": "x86_64-unknown-linux-gnu",
+  "toolchain": {
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "cargo": "cargo 1.100.0 (3acc79c0c 2026-11-05)",
+    "aod_dec_pr13_static_llvm": true
+  },
+  "historical_study_binding": {
+    "aod_net_pr2_commit": "8a379f92028f2e9f612992d9e41c79c8b65fe1f4",
+    "aod_net_pr2_tree": "e172dfb8b35a6da6260434e9cf88088cf9127dd2",
+    "kernel_unified_sha256": "62eef94152505613fc5ca84ae21afebb777c1cd3702745a1868d0a8849fcd908",
+    "kernel_unified_daemon_sha256": "5be10868bec2bd1467ee4a5ffc673e0137ef730603b2b2eb1944120ac9476c6c",
+    "aod_dec_trial_commit": "5b77a72cf239ea9bbb4a7fa721008c8c1b98d062",
+    "aod_dec_trial_tree": "8bce4b6b5135e5c62f76495e314530c5658a17a5",
+    "study_jit_binary_sha256": "0508228cf8de9da9bdcddf45ba19914567ccb6a79e7448f6beab54de366adc6a",
+    "compatibility_manifest_binary_sha256": "e4ef2e12c26e30005efd9840c89c46a88d6cce2170d7155dac410233a8d668ff",
+    "binary_equivalence_on_recorded_tapes": "verified_byte_identical_across_15894_pairs"
+  },
+  "pins_qualified": {
+    "aod_dec_main_pr11": {
+      "commit": "a49c896d7c9defd9279858924971e35d2ff2a3c2",
+      "tree": "a303ba2d588a75a98d1faeedb1bea2bf0c2b3731",
+      "dirty": false,
+      "has_stdlib_net": false,
+      "aodc_release_sha256": "8691a45ddea4a37a6d4e2d62dc17530f3e5ad706fe8269ca2eaf25c0163f4e4f",
+      "integration_audit_blockers": "PASS (4/4)",
+      "v1_examples": "PASS (10/10)",
+      "bootstrap_verify": {
+        "status": "PASS",
+        "fixed_point_verified": true,
+        "stage2_bytes": 151049,
+        "stage2_sha256": "f5b7753129022439c2f161d812d14e68fbe8fc05793e6b06fbc2c7977ec702fb",
+        "stage3_sha256": "f5b7753129022439c2f161d812d14e68fbe8fc05793e6b06fbc2c7977ec702fb"
+      },
+      "unified_daemon_application": "NOT_APPLICABLE (lacks PR 12/13 stdlib/aod/net.dec and stream mounts)"
+    },
+    "aod_dec_pr13": {
+      "commit": "0f818cbef52fdcb13888f756931d8cab204f3b2e",
+      "tree": "ca6cd10491c61cfcea2bd314e6e7f0e1165992a9",
+      "parent_trial_commit": "5b77a72cf239ea9bbb4a7fa721008c8c1b98d062",
+      "delta_over_trial": [
+        "self_host/aodc_self.dec",
+        "crates/aodc/tests/self_host_bootstrap.rs"
+      ],
+      "dirty": false,
+      "aodc_release_sha256": "e4ef2e12c26e30005efd9840c89c46a88d6cce2170d7155dac410233a8d668ff",
+      "stdlib_net_sha256": "e7bd3ee852abf29260a69dd8b029830d7568b8ca36d350a982e863db09fda808",
+      "stdlib_sectors_sha256": "7d122e1127f0bfa632d10c85bfed0388e09e7e4a74ae5166d95ba0b057343c4b",
+      "self_host_source_sha256": "b5212bdfaa48ecba101a177a7b2108ff9d66aa1eef42bf3a96370c5821ecf93e",
+      "integration_audit_blockers": "PASS (4/4)",
+      "v1_examples": "PASS (10/10)",
+      "net_duonic_stream_and_motor": "PASS (7/7)",
+      "self_host_r01_witness_638b_6backends": "PASS (6/6)",
+      "bootstrap_verify": {
+        "status": "PASS",
+        "fixed_point_verified": true,
+        "stage2_bytes": 201223,
+        "stage2_sha256": "d7330487079169d06561754fd80c3ab0403752121a5b0794b8b95c1274f7347e",
+        "stage3_sha256": "d7330487079169d06561754fd80c3ab0403752121a5b0794b8b95c1274f7347e"
+      }
+    }
+  },
+  "limits": {
+    "fuel": 20000000000,
+    "max_depth": 2048,
+    "mount": "stdio:/net/bus",
+    "default_arena_cap": 16777216
+  },
+  "programme_backend_matrix": [
+    {
+      "programme": "tests/fixtures/SADAR_Chain_Witness.dec (638 B)",
+      "pin": "aod_dec_pr13",
+      "vm": "PASS (d75f37c0f4409dd3813714a01dc051ea99b9f3df5e12613062eb81d81b84a6f2)",
+      "ir_exec": "PASS (d75f37c0f4409dd3813714a01dc051ea99b9f3df5e12613062eb81d81b84a6f2)",
+      "jit_o2": "PASS (d75f37c0f4409dd3813714a01dc051ea99b9f3df5e12613062eb81d81b84a6f2)",
+      "aot_o2": "PASS (d75f37c0f4409dd3813714a01dc051ea99b9f3df5e12613062eb81d81b84a6f2)",
+      "stage2": "PASS (d75f37c0f4409dd3813714a01dc051ea99b9f3df5e12613062eb81d81b84a6f2)",
+      "stage3": "PASS (d75f37c0f4409dd3813714a01dc051ea99b9f3df5e12613062eb81d81b84a6f2)"
+    },
+    {
+      "programme": "kernel/sadar_chain_trace.dec (803 B)",
+      "pin": "aod_dec_pr13",
+      "vm": "PASS (de1a7f35468d6f65dd36df74d4f9a37ae1209074e084a932e245f41b1ea4887d)",
+      "ir_exec": "PASS (de1a7f35468d6f65dd36df74d4f9a37ae1209074e084a932e245f41b1ea4887d)",
+      "jit_o2": "PASS (de1a7f35468d6f65dd36df74d4f9a37ae1209074e084a932e245f41b1ea4887d)",
+      "aot_o2": "PASS (de1a7f35468d6f65dd36df74d4f9a37ae1209074e084a932e245f41b1ea4887d)",
+      "stage2": "PASS (de1a7f35468d6f65dd36df74d4f9a37ae1209074e084a932e245f41b1ea4887d)",
+      "stage3": "PASS (de1a7f35468d6f65dd36df74d4f9a37ae1209074e084a932e245f41b1ea4887d)"
+    },
+    {
+      "programme": "kernel/unified_daemon.dec + R06 smoke (198 cmds, 4119 B)",
+      "pin": "aod_dec_pr13",
+      "expected_sha256": "edf63065f17df263e234b7262be5408a65e6bcca5f9aa4daf7e93810e3d7847e",
+      "vm": "PASS (4119 B, edf63065f17df263e234b7262be5408a65e6bcca5f9aa4daf7e93810e3d7847e)",
+      "ir_exec": "UNSUPPORTED_STREAM_MOUNT (ir_compile=0; aodc exec rejects --mount as unknown flag and fails at runtime with: stream path \"/net/bus\" is not mounted)",
+      "jit_o2": "PASS (4119 B, edf63065f17df263e234b7262be5408a65e6bcca5f9aa4daf7e93810e3d7847e)",
+      "aot_o2": "PASS (4119 B, edf63065f17df263e234b7262be5408a65e6bcca5f9aa4daf7e93810e3d7847e)",
+      "stage2": "UNSUPPORTED_AT_STAGE2_COMPILE (rc=1, aodc: AssertionFailed on capability-gated aod::sys::accept_stream)",
+      "stage3": "UNSUPPORTED_AT_STAGE2_COMPILE (same as stage2; stage2==stage3 fixed point)"
+    },
+    {
+      "programme": "kernel/unified_daemon.dec + R04 hot_marie.bus (7459 pairs, 127445 B)",
+      "pin": "aod_dec_pr13",
+      "jit_o2": "PASS (7459/7459 pairs, 9f845a59d4ddfcf55e91473d5cfb379e5332918025cb69e7016f95dca94d959e)",
+      "aot_o2": "PASS (7459/7459 pairs, 9f845a59d4ddfcf55e91473d5cfb379e5332918025cb69e7016f95dca94d959e)"
+    },
+    {
+      "programme": "kernel/unified_daemon.dec + R07 replay.py (7 sessions, 8237 pairs incl. observer removal)",
+      "pin": "aod_dec_pr13",
+      "jit_o2": "PASS (8237/8237 pairs across joint=3113, 3 clamps=918 each, 3 observer-removed=790 each)",
+      "aot_o2": "PASS (8237/8237 pairs across joint=3113, 3 clamps=918 each, 3 observer-removed=790 each)"
+    },
+    {
+      "programme": "kernel/unified_daemon.dec + Extended lifecycle (refusal, >32 window, reclosure, 256-ring wrap, pending-ticket .t3b restart, 0x/1x/2x observer isolation)",
+      "pin": "aod_dec_pr13",
+      "vm": "PASS (24648 B, 6122c213989c0e701180bde88b3e2d147eeb5a4812a5cfd4736dc76fcd08b046)",
+      "jit_o2": "PASS (24648 B, 6122c213989c0e701180bde88b3e2d147eeb5a4812a5cfd4736dc76fcd08b046)",
+      "aot_o2": "PASS (24648 B, 6122c213989c0e701180bde88b3e2d147eeb5a4812a5cfd4736dc76fcd08b046)",
+      "observer_0x_eq_1x_eq_2x": true,
+      "full_ring_256_truncated": "OK 256 256 61 1081 0 1084 1 0 0 0",
+      "pending_ticket_restart_exact": true,
+      "corrupted_parent_rejected_equal_scalars": true,
+      "corrupted_commit_cut_rejected_equal_scalars": true
+    }
+  ],
+  "minimal_stream_capability_reproducer": {
+    "source": "use aod::sys:\n    accept_stream\n\ndec main() -> ():\n    let connected = accept_stream(b\"/net/bus\")\n    emit connected\n",
+    "stage1_check": "PASS (OK: Dec)",
+    "ir_compile": "PASS",
+    "ir_exec_diagnostic": "aodc: line 5: RuntimeError: sandbox namespace error: stream path \"/net/bus\" is not mounted (aodc exec does not accept --mount)",
+    "stage2_compile_diagnostic": "rc=1, aodc: AssertionFailed"
+  },
+  "verdict": "QUALIFIED_NO_DEC_PATCH_NEEDED (exact VM, JIT -O2, and AOT -O2 achieve 100% byte-for-byte parity across all 15,894 recorded study pairs and the extended lifecycle/observer-isolation session on PR 13; Stage 2/3 pass 6/6 on finite witnesses; ir_exec --mount and Stage 2 aod::sys stream support are documented bounded capability gaps, not silent data loss or backend disagreement)."
+}
