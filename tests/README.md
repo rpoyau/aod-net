@@ -163,6 +163,24 @@ Verifies the R01 interactive Hot Marie identification vertical slice over unmodi
 3. **5-candidate Jane/Liz/Marie/Ada/Jo lesson, 3-way `.t3b` invariance, causal fold attribution & cold restart:** Verifies `[5, 2, 1]` on both `five_liz` (`SAFE→SAFE`) and `five_jo` (`SAFE→COLD`) from byte-identical blinded prefixes through touch 2 pre-reveal, `five_outside` (`HOT→[]` `OUTSIDE_KNOWN`), `five_swapped_aliases`, `five_wrong_forecast`, 3-way `.t3b` byte-identity (`silent == spoken == spoken+profile`), reversible `probe_fold` / `remove_fold` → `restore_fold` attribution on the same session, and exact cold `.t3b` restart parity (including exact native cuts).
 4. **Delayed single-ticket credit contrast, all 6 scorer negative controls & CLI manifest:** Verifies `shaped > terminal > neutral (0)` under single-pending-ticket delayed credit (`peek` before `return_action`), confirms `score_episode` detects false accuracy claims, unsupported singletons, unasked clarifications, leaked targets, fallback-only answers, and unnecessary decisive-clue touches, and verifies `python3 -m aodnet.unified_cli ... inquiry --out-manifest`.
 
+### Gate 9: Controlled Studies A–E, Computational Scaling Profile & Determinism Audit (`aodnet/inquiry_studies.py`, `tests/test_inquiry_studies.py`)
+
+```sh
+./net-host/build-unified.sh "$AOD_DEC" /tmp/aod-unified
+AOD_UNIFIED_BIN=/tmp/aod-unified PYTHONPATH=. python3 -B -W error::ResourceWarning -m unittest tests/test_inquiry_studies.py -v
+AOD_UNIFIED_BIN=/tmp/aod-unified PYTHONPATH=. python3 -B -O -W error::ResourceWarning -m unittest tests/test_inquiry_studies.py -v
+```
+
+Verifies all five paired R01 Steps 3–4 controlled studies and the orthogonal 3-axis computational profile over unmodified `kernel/unified.dec` / `kernel/unified_daemon.dec`:
+
+1. **Study A (Unaided exploration & Author → fresh Pupil guide transfer):** Verifies `surprise_guided` vs. `first_visit_only` vs. `neutral` on `marie-10x10` including controlled dynamic tile-flip separation (`+18` vs. `-24` vs. `0`), and frozen Author 5-line guide transfer to an independent blank Pupil on `heldout-43` (`authentic 32 > no_guide 15 > reversed 13`, 100% native `peek`).
+2. **Study B (Two-daemon Tutor → fresh Pupil teach-back):** Runs independent Tutor and Pupil daemon processes (`full_explanations 18/18` vs. `facts_actions_only 0/18` and `shuffled_explanations 0/18` on complete reserve explanations & warranted IDs, while all three arms hold `18/18` informative probe selection).
+3. **Study C (Interactive FIDE Chess watcher, transfer & TTT baselines):** Pauses `heldout_slav_defense_rook_endgame` at ply 14, queries legal facts, forks `e1g1` (`middlegame`) vs. `a1a2` (`opening`) without mutating the record, and resumes identically; verifies shared-code zero-shot transfer (`hot_marie_prior 20/20` vs. `fresh 0/20` & `unrelated_prior 0/20`), disjoint-recoding counterexample (`0/20` across all arms), held-out FIDE phase curves (`0 → 50 → 66/69` at budgets `0, 8, 32`), and paired 12-game TTT baselines (`9W/0D/3L`).
+4. **Study D (Matched-occupancy age/reversal, reversible ablations, inheritance, growth-fork & capacity sweep):** Matches exact `b0_cells=10`, `active_folds=20` (`B0:10, B1:15, B2:5`), `rho_cell=15/512`, and `partial_baseline=15/20` across `young`, `old_reinforced`, and `neutral_elapsed`; verifies reversal inertia at lesson 12 (`young 2/2`, `neutral_elapsed 2/2`, `old_reinforced 0/2 → 2/2` at lesson 40 with `3/3` stable retention), reversible `without_chains`/`without_folds` ablations with exact restoration, immediate + continued learning across `fresh_full_restore`/`structure_only`/`motor_permuted`/`fresh_blank`, growth-fork (`fold_enabled=0` combined switch explicitly tagged), and `route_cap ∈ {8, 16, 64, 512}` saturation/refusal and plateau sweep.
+5. **Study E (Cadence coupling, clamps, phase-slip sampler, lag sensor & `missing_premise` gate):** Verifies exact `3/4` (`[0,12,24,36,48]`), shifted B (`[3,15,27,39,51]`), detuned `3/5` (`[0,15,30,45]`), shuffled-trained ordered playback, and causal `-18` fold mask delta; continuous multi-octave ordered vs. shuffled zero B3+ overlap; clamp drive removal (`5 / 0 / 60`, autonomous oscillator counterexample); phase-slip sampler (`mixed_phase 16/16` vs. `edge_only 0/16`); explicit lag sensor (`32/32` tie-free vs. `constant_sensor_control 0/32` tie-free / `32` ties); and explicit `missing_premise` gate for named `1:2`/`3:3`/`3:4` family admission.
+6. **Computational profile, CLI & AST determinism audit:** Sweeps observed history length (`M^C` bounded at `32`), active folds, and candidate menu size cleanly separated from host exact-oracle counts; verifies `inquiry-studies --study profile --out-json`, exact unmodified SHA-256 digests of `kernel/unified.dec` & `kernel/unified_daemon.dec`, and AST-verified zero floats, zero `random`, and zero wall-clock imports across all inquiry modules and tests.
+
+
 
 
 

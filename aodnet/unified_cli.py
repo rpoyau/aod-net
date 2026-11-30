@@ -48,6 +48,14 @@ from aodnet.inquiry import (
     make_canonical_scenarios,
     run_integrated_vertical_slice,
 )
+from aodnet.inquiry_studies import (
+    run_cadence_coupling_and_sampler_study,
+    run_chess_and_ttt_transfer_study,
+    run_computational_profile,
+    run_exploration_and_guide_transfer_study,
+    run_matched_occupancy_age_and_inheritance_study,
+    run_two_daemon_teachback_study,
+)
 from aodnet.unified import (
     PORT_BOOK_TEXT,
     PORT_CHESS_DEVELOPMENT,
@@ -80,7 +88,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         description="Run and ingest text corpora and watched FIDE Chess games into a persistent Unified AΩD-Net (.t3b v2)."
     )
     parser.add_argument("--bin", required=True, help="Path to compiled unified daemon wrapper (./net-host/build-unified.sh)")
-    parser.add_argument("--ssd", required=True, help="Path to persistent .t3b v2 store")
+    parser.add_argument("--ssd", default=None, help="Path to persistent .t3b v2 store (required for stateful commands)")
     parser.add_argument("--span", type=int, default=4, help="Max B0 context depth (default 4)")
     parser.add_argument("--route-cap", type=int, default=65_536, help="Hot CPU B0 route cap (default 65536)")
     parser.add_argument("--fold-cap", type=int, default=65_536, help="Max B1..B16 fold capacity (default 65536, max 262144)")
@@ -155,7 +163,45 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_inq.add_argument("--no-profile", action="store_true", help="Omit passive inspect/metrics/SADAR/fold profile capture")
     p_inq.add_argument("--out-manifest", default=None, help="Optional JSON path to write full manifest, transcript, scorer & profile")
 
+    p_st = sub.add_parser(
+        "inquiry-studies",
+        help="Run opt-in controlled Studies A-E (exploration, teach-back, Chess/TTT transfer, age/inheritance, cadence) & profile",
+    )
+    p_st.add_argument(
+        "--study",
+        default="all",
+        choices=("all", "exploration", "teachback", "chess_transfer", "age_inheritance", "cadence", "profile"),
+        help="Study suite to execute (default all)",
+    )
+    p_st.add_argument("--out-json", default=None, help="Optional JSON path to save deterministic study report")
+
     args = parser.parse_args(argv)
+
+    if args.cmd == "inquiry-studies":
+        bank = PanelBank.load()
+        runners = {
+            "exploration": lambda: run_exploration_and_guide_transfer_study(args.bin, bank),
+            "teachback": lambda: run_two_daemon_teachback_study(args.bin, bank),
+            "chess_transfer": lambda: run_chess_and_ttt_transfer_study(args.bin, bank),
+            "age_inheritance": lambda: run_matched_occupancy_age_and_inheritance_study(args.bin),
+            "cadence": lambda: run_cadence_coupling_and_sampler_study(args.bin),
+            "profile": lambda: run_computational_profile(args.bin, bank),
+        }
+        if args.study == "all":
+            out_payload: dict[str, object] = {
+                "schema": "aod.net.inquiry_studies.all.v1",
+                "studies": {k: fn() for k, fn in runners.items()},
+            }
+        else:
+            out_payload = runners[args.study]()
+        rendered = json.dumps(out_payload, indent=2, sort_keys=True)
+        if args.out_json:
+            Path(args.out_json).write_text(rendered + "\n", encoding="utf-8")
+        print(rendered)
+        return 0
+
+    if not args.ssd:
+        parser.error(f"--ssd is required for subcommand {args.cmd!r}")
 
     with UnifiedTieredEngine(
         args.bin,
