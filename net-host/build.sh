@@ -5,10 +5,12 @@ if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
     exit 2
 fi
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-case "${3:-tic-tac-toe}" in
+case "${3:-kernel}" in
+    kernel|stage2-kernel)
+        exec "$repo_root/stage2_num/build_stage2.sh" "$1" "$2"
+        ;;
     tic-tac-toe) entry_dec="$repo_root/game/daemon.dec" ;;
     marie) entry_dec="$repo_root/marie/daemon.dec" ;;
-    kernel) entry_dec="$repo_root/kernel/daemon.dec" ;;
     lcx) entry_dec="$repo_root/lcx/daemon.dec" ;;
     stream) entry_dec="$repo_root/lcx/stream_daemon.dec" ;;
     session) entry_dec="$repo_root/session.dec" ;;
