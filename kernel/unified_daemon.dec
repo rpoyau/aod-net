@@ -1,0 +1,526 @@
+use aod::core:
+    concat_bytes, contains, fold, len, push, select, settle
+
+use aod::sys:
+    accept_stream, cli_args, read_stream_line, write_stream_bytes
+
+use stdlib::aod::net:
+    format_ok_ints, parse_i64_bytes, parse_i64_csv, split_ascii_words
+
+use unified:
+    DEFAULT_FOLD_CAP, EVICT_MODE_FIFO, EVICT_MODE_REFUSE, MAX_FOLD_CAP, UnifiedNet, make_unified_net, make_unified_net_sized, unified_act, unified_alloc_page, unified_clear_window, unified_export_homeo_full, unified_export_ticket, unified_export_window, unified_expose_fold, unified_fold_get, unified_fold_offer, unified_frg_decompose, unified_import_fold, unified_import_homeo, unified_import_homeo_full, unified_import_last_shed, unified_import_route, unified_import_sadar_tick, unified_import_ticket, unified_import_window_event, unified_inspect, unified_last_shed, unified_metrics, unified_operative_ports, unified_peek, unified_port_ids, unified_port_page, unified_probe_fold, unified_probe_port, unified_rest, unified_rest_probe, unified_return, unified_sadar_coverage, unified_sadar_ring_page, unified_sadar_window, unified_sense, unified_set_fold_cap, unified_set_fold_removed, unified_set_port_active, unified_set_port_available
+
+struct UnifiedSession:
+    active: bool
+    quit_requested: bool
+    turns: int
+    net: UnifiedNet
+
+dec append_int_step:
+    (xs: [int], v: int) -> [int]:
+        return push(xs, v)
+
+dec reply_ints:
+    (st: UnifiedSession, ok: bool, vals: [int], next_net: UnifiedNet, err_msg: bytes) -> UnifiedSession:
+        let payload = select(ok, format_ok_ints(vals), err_msg)
+        let _w = write_stream_bytes(b"/net/bus", payload)
+        return UnifiedSession(true, false, (st.turns + 1), select(ok, next_net, st.net))
+
+dec parse_opt_csv:
+    (tok: bytes) where (tok == b"-") -> (bool, [int]):
+        let empty_xs: [int] = []
+        return (true, empty_xs)
+    (tok: bytes) -> (bool, [int]):
+        return parse_i64_csv(tok, 512)
+
+dec parse_evict_mode:
+    (tok: bytes) where (tok == b"refuse") -> (bool, int):
+        return (true, EVICT_MODE_REFUSE)
+    (tok: bytes) where (tok == b"fifo") -> (bool, int):
+        return (true, EVICT_MODE_FIFO)
+    (tok: bytes) -> (bool, int):
+        return parse_i64_bytes(tok)
+
+dec handle_configure:
+    (st: UnifiedSession, w_span: bytes, w_rcap: bytes, w_bcap: bytes, w_em: bytes, w_fe: bytes, w_ft: bytes, w_cc: bytes) -> UnifiedSession:
+        let (ok1, span) = parse_i64_bytes(w_span)
+        let (ok2, rcap) = parse_i64_bytes(w_rcap)
+        let (ok3, bcap) = parse_i64_bytes(w_bcap)
+        let (ok4, em) = parse_evict_mode(w_em)
+        let (ok5, fe) = parse_i64_bytes(w_fe)
+        let (ok6, ft) = parse_i64_bytes(w_ft)
+        let (ok7, cc) = parse_i64_bytes(w_cc)
+        let ok = (((((((ok1 and ok2) and ok3) and ok4) and ok5) and ok6) and ok7) and (((span >= 1) and (span <= 8)) and ((rcap >= 1) and (cc >= 1))))
+        let fresh = select(ok, make_unified_net(span, rcap, bcap, em, (fe != 0), ft, cc), st.net)
+        return reply_ints(st, ok, unified_inspect(fresh), fresh, b"ERR invalid_configure\n")
+
+dec handle_configure_sized:
+    (st: UnifiedSession, w_span: bytes, w_rcap: bytes, w_bcap: bytes, w_em: bytes, w_fe: bytes, w_ft: bytes, w_cc: bytes, w_fc: bytes) -> UnifiedSession:
+        let (ok1, span) = parse_i64_bytes(w_span)
+        let (ok2, rcap) = parse_i64_bytes(w_rcap)
+        let (ok3, bcap) = parse_i64_bytes(w_bcap)
+        let (ok4, em) = parse_evict_mode(w_em)
+        let (ok5, fe) = parse_i64_bytes(w_fe)
+        let (ok6, ft) = parse_i64_bytes(w_ft)
+        let (ok7, cc) = parse_i64_bytes(w_cc)
+        let (ok8, fc) = parse_i64_bytes(w_fc)
+        let ok = ((((((((ok1 and ok2) and ok3) and ok4) and ok5) and ok6) and ok7) and ok8) and ((((span >= 1) and (span <= 8)) and ((rcap >= 1) and (cc >= 1))) and ((fc >= 1) and (fc <= MAX_FOLD_CAP))))
+        let fresh = select(ok, make_unified_net_sized(span, rcap, bcap, em, (fe != 0), ft, cc, fc), st.net)
+        return reply_ints(st, ok, unified_inspect(fresh), fresh, b"ERR invalid_configure\n")
+
+dec handle_set_fold_cap:
+    (st: UnifiedSession, w_fc: bytes) -> UnifiedSession:
+        let (ok1, fc) = parse_i64_bytes(w_fc)
+        let (ok_s, next_net) = select(ok1, unified_set_fold_cap(st.net, fc), (false, st.net))
+        return reply_ints(st, ok_s, [next_net.fold_idx.fold_cap, len(next_net.folds)], next_net, b"ERR invalid_fold_cap\n")
+
+struct SenseBatchAcc:
+    net: UnifiedNet
+    port_id: int
+
+dec sense_batch_step:
+    (acc: SenseBatchAcc, cid: int) -> SenseBatchAcc:
+        return SenseBatchAcc(unified_sense(acc.net, acc.port_id, cid), acc.port_id)
+
+dec handle_sense:
+    (st: UnifiedSession, w_pid: bytes, w_cid: bytes) -> UnifiedSession:
+        let (ok1, pid) = parse_i64_bytes(w_pid)
+        let (ok2, cid) = parse_i64_bytes(w_cid)
+        let ok = (((ok1 and ok2) and (pid >= 0)) and (cid >= 0))
+        let next_net = select(ok, unified_sense(st.net, pid, cid), st.net)
+        return reply_ints(st, ok, [next_net.cut, len(next_net.window), len(next_net.ports)], next_net, b"ERR invalid_sense\n")
+
+dec handle_sense_batch:
+    (st: UnifiedSession, w_pid: bytes, w_cids: bytes) -> UnifiedSession:
+        let (ok1, pid) = parse_i64_bytes(w_pid)
+        let (ok2, cids) = parse_opt_csv(w_cids)
+        let ok = ((ok1 and ok2) and (pid >= 0))
+        let next_net = select(ok, fold(cids, SenseBatchAcc(st.net, pid), sense_batch_step).net, st.net)
+        return reply_ints(st, ok, [next_net.cut, len(next_net.window), len(next_net.ports)], next_net, b"ERR invalid_sense_batch\n")
+
+dec handle_peek:
+    (st: UnifiedSession, w_adm: bytes) -> UnifiedSession:
+        let (ok, adm) = parse_opt_csv(w_adm)
+        return finish_peek(ok, st, adm)
+
+dec finish_peek:
+    (false: bool, st: UnifiedSession, _: [int]) -> UnifiedSession:
+        return reply_ints(st, false, [], st.net, b"ERR invalid_peek\n")
+    (true: bool, st: UnifiedSession, adm: [int]) -> UnifiedSession:
+        let d = unified_peek(st.net, adm)
+        let base = [d.chosen, d.best_score, d.second_score, d.cand_count, d.b0_score, d.fold_score, len(d.voting_folds)]
+        let full = fold(d.voting_folds, base, append_int_step)
+        return reply_ints(st, true, full, st.net, b"ERR\n")
+
+dec handle_act:
+    (st: UnifiedSession, w_adm: bytes, w_fb: bytes) -> UnifiedSession:
+        let (ok1, adm) = parse_opt_csv(w_adm)
+        let (ok2, fb) = parse_i64_bytes(w_fb)
+        let ok = (ok1 and ok2)
+        return finish_act(ok, st, adm, (fb != 0))
+
+dec finish_act:
+    (false: bool, st: UnifiedSession, _: [int], _: bool) -> UnifiedSession:
+        return reply_ints(st, false, [], st.net, b"ERR invalid_act\n")
+    (true: bool, st: UnifiedSession, adm: [int], fb: bool) -> UnifiedSession:
+        let (ok_a, next_net, d, aid) = unified_act(st.net, adm, fb)
+        let base = [d.chosen, aid, d.best_score, d.second_score, d.cand_count, d.b0_score, d.fold_score, len(d.voting_folds)]
+        let full = fold(d.voting_folds, base, append_int_step)
+        return reply_ints(st, ok_a, full, next_net, b"ERR pending_ticket\n")
+
+dec handle_return:
+    (st: UnifiedSession, w_aid: bytes, w_ry: bytes, w_out: bytes) -> UnifiedSession:
+        let (ok1, aid) = parse_i64_bytes(w_aid)
+        let (ok2, ry) = parse_i64_bytes(w_ry)
+        let (ok3, out_i) = parse_i64_bytes(w_out)
+        let out_valid = (((out_i == -1) or (out_i == 0)) or (out_i == 1))
+        let ok = (((ok1 and ok2) and ok3) and out_valid)
+        return finish_return(ok, st, aid, ry, out_i)
+
+dec finish_return:
+    (false: bool, st: UnifiedSession, _: int, _: int, _: int) -> UnifiedSession:
+        return reply_ints(st, false, [], st.net, b"ERR invalid_return_args\n")
+    (true: bool, st: UnifiedSession, aid: int, ry: int, out_i: int) -> UnifiedSession:
+        let out_t = select((out_i > 0), 1t, select((out_i < 0), -1t, 0t))
+        let (ok_r, next_net, prop_res) = unified_return(st.net, aid, ry, out_t)
+        let h = next_net.homeo
+        return reply_ints(st, ok_r, [prop_res, next_net.cut, next_net.allocated_routes, len(next_net.folds), h.balance, h.burden, h.folds_created, h.folds_exposed, h.shedding_events], next_net, b"ERR invalid_ticket\n")
+
+dec handle_fold_offer:
+    (st: UnifiedSession, w_sc: bytes, w_act: bytes, w_dr: bytes, w_fa: bytes, w_ips: bytes, w_ics: bytes) -> UnifiedSession:
+        let (ok1, sc) = parse_i64_bytes(w_sc)
+        let (ok2, act) = parse_i64_bytes(w_act)
+        let (ok3, dr) = parse_i64_bytes(w_dr)
+        let (ok4, fa) = parse_i64_bytes(w_fa)
+        let (ok5, ips) = parse_opt_csv(w_ips)
+        let (ok6, ics) = parse_opt_csv(w_ics)
+        let ok = (((((ok1 and ok2) and ok3) and ok4) and ok5) and ok6)
+        return finish_fold_offer(ok, st, sc, act, dr, (fa != 0), ips, ics)
+
+dec finish_fold_offer:
+    (false: bool, st: UnifiedSession, _: int, _: int, _: int, _: bool, _: [int], _: [int]) -> UnifiedSession:
+        return reply_ints(st, false, [], st.net, b"ERR invalid_fold_offer_args\n")
+    (true: bool, st: UnifiedSession, sc: int, act: int, dr: int, fa: bool, ips: [int], ics: [int]) -> UnifiedSession:
+        let (ok_f, next_net, fid) = unified_fold_offer(st.net, sc, act, ips, ics, dr, fa)
+        return reply_ints(st, ok_f, [fid, len(next_net.folds)], next_net, b"ERR invalid_fold_offer\n")
+
+dec handle_expose_fold:
+    (st: UnifiedSession, w_fid: bytes, w_load: bytes) -> UnifiedSession:
+        let (ok1, fid) = parse_i64_bytes(w_fid)
+        let (ok2, load) = parse_i64_bytes(w_load)
+        let ok = (ok1 and ok2)
+        return finish_expose_fold(ok, st, fid, load)
+
+dec finish_expose_fold:
+    (false: bool, st: UnifiedSession, _: int, _: int) -> UnifiedSession:
+        return reply_ints(st, false, [], st.net, b"ERR invalid_expose_args\n")
+    (true: bool, st: UnifiedSession, fid: int, load: int) -> UnifiedSession:
+        let (ok_e, next_net, ev) = unified_expose_fold(st.net, fid, load)
+        return reply_ints(st, ok_e, [ev.cut, ev.fold_id, ev.closure_load, ev.closure_cost, ev.surplus, ev.inner_count], next_net, b"ERR invalid_expose\n")
+
+dec handle_toggle_fold:
+    (st: UnifiedSession, w_fid: bytes, rem: bool) -> UnifiedSession:
+        let (ok1, fid) = parse_i64_bytes(w_fid)
+        let (ok_t, next_net) = select(ok1, unified_set_fold_removed(st.net, fid, rem), (false, st.net))
+        return reply_ints(st, ok_t, [fid, select(ok_t, 1, 0)], next_net, b"ERR unknown_fold\n")
+
+dec handle_toggle_port:
+    (st: UnifiedSession, w_pid: bytes, active: bool) -> UnifiedSession:
+        let (ok1, pid) = parse_i64_bytes(w_pid)
+        let (ok_t, next_net) = select(ok1, unified_set_port_active(st.net, pid, active), (false, st.net))
+        return reply_ints(st, ok_t, [pid, select(ok_t, 1, 0)], next_net, b"ERR unknown_port\n")
+
+dec handle_port_avail:
+    (st: UnifiedSession, w_pid: bytes, w_av: bytes) -> UnifiedSession:
+        let (ok1, pid) = parse_i64_bytes(w_pid)
+        let (ok2, av) = parse_i64_bytes(w_av)
+        let (ok_t, next_net) = select((ok1 and ok2), unified_set_port_available(st.net, pid, (av != 0)), (false, st.net))
+        return reply_ints(st, ok_t, [pid, select(ok_t, 1, 0)], next_net, b"ERR unknown_port\n")
+
+dec handle_probe_port:
+    (st: UnifiedSession, w_pid: bytes, w_adm: bytes) -> UnifiedSession:
+        let (ok1, pid) = parse_i64_bytes(w_pid)
+        let (ok2, adm) = parse_opt_csv(w_adm)
+        return finish_probe_port((ok1 and ok2), st, pid, adm)
+
+dec finish_probe_port:
+    (false: bool, st: UnifiedSession, _: int, _: [int]) -> UnifiedSession:
+        return reply_ints(st, false, [], st.net, b"ERR invalid_probe_port\n")
+    (true: bool, st: UnifiedSession, pid: int, adm: [int]) -> UnifiedSession:
+        let p = unified_probe_port(st.net, pid, adm)
+        return reply_ints(st, true, [p.port_id, p.actual_action, p.actual_score, p.removed_action, p.removed_score, p.restored_action, p.score_changed, p.choice_changed], st.net, b"ERR\n")
+
+dec handle_probe_fold:
+    (st: UnifiedSession, w_fid: bytes, w_adm: bytes) -> UnifiedSession:
+        let (ok1, fid) = parse_i64_bytes(w_fid)
+        let (ok2, adm) = parse_opt_csv(w_adm)
+        return finish_probe_fold((ok1 and ok2), st, fid, adm)
+
+dec finish_probe_fold:
+    (false: bool, st: UnifiedSession, _: int, _: [int]) -> UnifiedSession:
+        return reply_ints(st, false, [], st.net, b"ERR invalid_probe_fold\n")
+    (true: bool, st: UnifiedSession, fid: int, adm: [int]) -> UnifiedSession:
+        let p = unified_probe_fold(st.net, fid, adm)
+        return reply_ints(st, true, [p.fold_id, p.scale, p.actual_action, p.actual_score, p.removed_action, p.removed_score, p.restored_action, p.score_changed, p.choice_changed], st.net, b"ERR\n")
+
+dec handle_operative_ports:
+    (st: UnifiedSession, w_adm: bytes) -> UnifiedSession:
+        let (ok, adm) = parse_opt_csv(w_adm)
+        let ops = select(ok, unified_operative_ports(st.net, adm), [])
+        return reply_ints(st, ok, ops, st.net, b"ERR invalid_operative_ports\n")
+
+dec handle_port_page:
+    (st: UnifiedSession, w_pid: bytes, w_off: bytes, w_lim: bytes) -> UnifiedSession:
+        let (ok1, pid) = parse_i64_bytes(w_pid)
+        let (ok2, off) = parse_i64_bytes(w_off)
+        let (ok3, lim) = parse_i64_bytes(w_lim)
+        let (ok_p, vals) = select(((ok1 and ok2) and ok3), unified_port_page(st.net, pid, off, lim), (false, []))
+        return reply_ints(st, ok_p, vals, st.net, b"ERR invalid_port_page\n")
+
+dec handle_fold_get:
+    (st: UnifiedSession, w_idx: bytes) -> UnifiedSession:
+        let (ok1, idx) = parse_i64_bytes(w_idx)
+        let (ok_f, vals) = select(ok1, unified_fold_get(st.net, idx), (false, []))
+        return reply_ints(st, ok_f, vals, st.net, b"ERR invalid_fold_get\n")
+
+dec handle_import_route:
+    (st: UnifiedSession, w_pid: bytes, w_act: bytes, w_w: bytes, w_ctx: bytes) -> UnifiedSession:
+        let (ok1, pid) = parse_i64_bytes(w_pid)
+        let (ok2, act) = parse_i64_bytes(w_act)
+        let (ok3, w) = parse_i64_bytes(w_w)
+        let (ok4, ctx) = parse_opt_csv(w_ctx)
+        let ok = ((((ok1 and ok2) and ok3) and ok4) and ((pid >= 0) and (act >= 0)))
+        let next_net = select(ok, unified_import_route(st.net, pid, ctx, act, w), st.net)
+        return reply_ints(st, ok, [next_net.allocated_routes, next_net.accepted_inserts, next_net.refused_inserts], next_net, b"ERR invalid_import_route\n")
+
+dec handle_import_fold:
+    (st: UnifiedSession, w_sc: bytes, w_act: bytes, w_ccut: bytes, w_lcut: bytes, w_cr: bytes, w_cl: bytes, w_af: bytes, w_rf: bytes, w_ec: bytes, w_ips: bytes, w_ics: bytes) -> UnifiedSession:
+        let (ok1, sc) = parse_i64_bytes(w_sc)
+        let (ok2, act) = parse_i64_bytes(w_act)
+        let (ok3, ccut) = parse_i64_bytes(w_ccut)
+        let (ok3b, lcut) = parse_i64_bytes(w_lcut)
+        let (ok4, cr) = parse_i64_bytes(w_cr)
+        let (ok5, cl) = parse_i64_bytes(w_cl)
+        let (ok6, af) = parse_i64_bytes(w_af)
+        let (ok7, rf) = parse_i64_bytes(w_rf)
+        let (ok8, ec) = parse_i64_bytes(w_ec)
+        let (ok9, ips) = parse_opt_csv(w_ips)
+        let (ok10, ics) = parse_opt_csv(w_ics)
+        let ok = ((((((((((ok1 and ok2) and ok3) and ok3b) and ok4) and ok5) and ok6) and ok7) and ok8) and ok9) and ok10)
+        return finish_import_fold(ok, st, sc, act, ccut, lcut, cr, cl, (af != 0), (rf != 0), ec, ips, ics)
+
+dec finish_import_fold:
+    (false: bool, st: UnifiedSession, _: int, _: int, _: int, _: int, _: int, _: int, _: bool, _: bool, _: int, _: [int], _: [int]) -> UnifiedSession:
+        return reply_ints(st, false, [], st.net, b"ERR invalid_import_fold_args\n")
+    (true: bool, st: UnifiedSession, sc: int, act: int, ccut: int, lcut: int, cr: int, cl: int, af: bool, rf: bool, ec: int, ips: [int], ics: [int]) -> UnifiedSession:
+        let (ok_f, next_net, fid) = unified_import_fold(st.net, sc, act, ccut, lcut, cr, cl, af, rf, ec, ips, ics)
+        return reply_ints(st, ok_f, [fid, len(next_net.folds)], next_net, b"ERR invalid_import_fold\n")
+
+dec handle_import_homeo:
+    (st: UnifiedSession, w_cut: bytes, w_bal: bytes, w_bur: bytes, w_ws: bytes, w_ls: bytes) -> UnifiedSession:
+        let (ok1, cut) = parse_i64_bytes(w_cut)
+        let (ok2, bal) = parse_i64_bytes(w_bal)
+        let (ok3, bur) = parse_i64_bytes(w_bur)
+        let (ok4, ws) = parse_i64_bytes(w_ws)
+        let (ok5, ls) = parse_i64_bytes(w_ls)
+        let ok = ((((ok1 and ok2) and ok3) and ok4) and ok5)
+        let next_net = select(ok, unified_import_homeo(st.net, cut, bal, bur, ws, ls), st.net)
+        return reply_ints(st, ok, [next_net.cut, next_net.homeo.balance, next_net.homeo.burden], next_net, b"ERR invalid_import_homeo\n")
+
+dec handle_alloc_page:
+    (st: UnifiedSession, w_off: bytes, w_lim: bytes) -> UnifiedSession:
+        let (ok1, off) = parse_i64_bytes(w_off)
+        let (ok2, lim) = parse_i64_bytes(w_lim)
+        let (ok_p, vals) = select((ok1 and ok2), unified_alloc_page(st.net, off, lim), (false, []))
+        return reply_ints(st, ok_p, vals, st.net, b"ERR invalid_alloc_page\n")
+
+dec handle_sadar_ring_page:
+    (st: UnifiedSession, w_off: bytes, w_lim: bytes) -> UnifiedSession:
+        let (ok1, off) = parse_i64_bytes(w_off)
+        let (ok2, lim) = parse_i64_bytes(w_lim)
+        let (ok_p, vals) = select((ok1 and ok2), unified_sadar_ring_page(st.net, off, lim), (false, []))
+        return reply_ints(st, ok_p, vals, st.net, b"ERR invalid_sadar_ring_page\n")
+
+dec handle_import_window_event:
+    (st: UnifiedSession, w_pid: bytes, w_cid: bytes, w_cut: bytes) -> UnifiedSession:
+        let (ok1, pid) = parse_i64_bytes(w_pid)
+        let (ok2, cid) = parse_i64_bytes(w_cid)
+        let (ok3, cut) = parse_i64_bytes(w_cut)
+        let ok = ((((ok1 and ok2) and ok3) and (pid >= 0)) and (cid >= 0))
+        let next_net = select(ok, unified_import_window_event(st.net, pid, cid, cut), st.net)
+        return reply_ints(st, ok, [len(next_net.window)], next_net, b"ERR invalid_import_window_event\n")
+
+dec handle_import_ticket:
+    (st: UnifiedSession, w_hp: bytes, w_aid: bytes, w_ic: bytes, w_ca: bytes, w_adm: bytes, w_ctx: bytes, w_cp: bytes, w_vf: bytes) -> UnifiedSession:
+        let (ok1, hp) = parse_i64_bytes(w_hp)
+        let (ok2, aid) = parse_i64_bytes(w_aid)
+        let (ok3, ic) = parse_i64_bytes(w_ic)
+        let (ok4, ca) = parse_i64_bytes(w_ca)
+        let (ok5, adm) = parse_opt_csv(w_adm)
+        let (ok6, ctx) = parse_opt_csv(w_ctx)
+        let (ok7, cp) = parse_opt_csv(w_cp)
+        let (ok8, vf) = parse_opt_csv(w_vf)
+        let ok = ((((((((ok1 and ok2) and ok3) and ok4) and ok5) and ok6) and ok7) and ok8) and (len(ctx) == len(cp)))
+        let next_net = select(ok, unified_import_ticket(st.net, (hp != 0), aid, ic, ca, adm, ctx, cp, vf), st.net)
+        return reply_ints(st, ok, [select(next_net.pending.has_pending, 1, 0), next_net.pending.action_id], next_net, b"ERR invalid_import_ticket\n")
+
+dec handle_import_sadar_tick:
+    (st: UnifiedSession, w_cut: bytes, w_sf: bytes, w_at: bytes, w_rec: bytes, w_sh: bytes, w_top: bytes) -> UnifiedSession:
+        let (ok1, cut) = parse_i64_bytes(w_cut)
+        let (ok2, sf) = parse_i64_bytes(w_sf)
+        let (ok3, at) = parse_i64_bytes(w_at)
+        let (ok4, rec) = parse_i64_bytes(w_rec)
+        let (ok5, sh) = parse_i64_bytes(w_sh)
+        let (ok6, top) = parse_i64_bytes(w_top)
+        let ok = (((((ok1 and ok2) and ok3) and ok4) and ok5) and ok6)
+        let next_net = select(ok, unified_import_sadar_tick(st.net, cut, sf, at, rec, sh, top), st.net)
+        return reply_ints(st, ok, [len(next_net.homeo.sadar_ring)], next_net, b"ERR invalid_import_sadar_tick\n")
+
+dec handle_import_homeo_full:
+    (st: UnifiedSession, w_vals: bytes) -> UnifiedSession:
+        let (ok_csv, xs) = parse_opt_csv(w_vals)
+        let ok = (ok_csv and (len(xs) == 17))
+        return finish_import_homeo_full(ok, st, xs)
+
+dec finish_import_homeo_full:
+    (false: bool, st: UnifiedSession, _: [int]) -> UnifiedSession:
+        return reply_ints(st, false, [], st.net, b"ERR invalid_import_homeo_full\n")
+    (true: bool, st: UnifiedSession, xs: [int]) -> UnifiedSession:
+        let next_net = unified_import_homeo_full(st.net, xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7], xs[8], xs[9], xs[10], xs[11], xs[12], xs[13], xs[14], xs[15], xs[16])
+        return reply_ints(st, true, [next_net.cut, next_net.next_action_id, next_net.homeo.balance, next_net.homeo.burden], next_net, b"ERR\n")
+
+dec handle_import_last_shed:
+    (st: UnifiedSession, w_cut: bytes, w_fid: bytes, w_load: bytes, w_cost: bytes, w_surp: bytes, w_ic: bytes) -> UnifiedSession:
+        let (ok1, cut) = parse_i64_bytes(w_cut)
+        let (ok2, fid) = parse_i64_bytes(w_fid)
+        let (ok3, load) = parse_i64_bytes(w_load)
+        let (ok4, cost) = parse_i64_bytes(w_cost)
+        let (ok5, surp) = parse_i64_bytes(w_surp)
+        let (ok6, ic) = parse_i64_bytes(w_ic)
+        let ok = (((((ok1 and ok2) and ok3) and ok4) and ok5) and ok6)
+        let next_net = select(ok, unified_import_last_shed(st.net, cut, fid, load, cost, surp, ic), st.net)
+        return reply_ints(st, ok, unified_last_shed(next_net), next_net, b"ERR invalid_import_last_shed\n")
+
+dec handle_sadar_window:
+    (st: UnifiedSession, w_width: bytes) -> UnifiedSession:
+        let (ok1, width) = parse_i64_bytes(w_width)
+        let ok = (ok1 and (width >= 0))
+        let vals = select(ok, unified_sadar_window(st.net, width), [])
+        return reply_ints(st, ok, vals, st.net, b"ERR invalid_sadar_window\n")
+
+dec handle_sadar_coverage:
+    (st: UnifiedSession, w_width: bytes) -> UnifiedSession:
+        let (ok1, width) = parse_i64_bytes(w_width)
+        let ok = (ok1 and (width >= 0))
+        let vals = select(ok, unified_sadar_coverage(st.net, width), [])
+        return reply_ints(st, ok, vals, st.net, b"ERR invalid_sadar_coverage\n")
+
+dec handle_frg_decompose:
+    (st: UnifiedSession, w_pa: bytes, w_pb: bytes, w_act: bytes) -> UnifiedSession:
+        let (ok1, pa) = parse_i64_bytes(w_pa)
+        let (ok2, pb) = parse_i64_bytes(w_pb)
+        let (ok3, act) = parse_i64_bytes(w_act)
+        let ok = ((((ok1 and ok2) and ok3) and ((pa >= 0) and (pb >= 0))) and (act >= 0))
+        let vals = select(ok, unified_frg_decompose(st.net, pa, pb, act), [])
+        return reply_ints(st, ok, vals, st.net, b"ERR invalid_frg_decompose\n")
+
+dec dispatch_command:
+    (st: UnifiedSession, words: [bytes]) where (len(words) == 0) -> UnifiedSession:
+        return st
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 1) and (words[0] == b"quit")) -> UnifiedSession:
+        let _w = write_stream_bytes(b"/net/bus", b"BYE\n")
+        return UnifiedSession(false, true, (st.turns + 1), st.net)
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 1) and (words[0] == b"inspect")) -> UnifiedSession:
+        return reply_ints(st, true, unified_inspect(st.net), st.net, b"ERR\n")
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 1) and (words[0] == b"metrics")) -> UnifiedSession:
+        return reply_ints(st, true, unified_metrics(st.net), st.net, b"ERR\n")
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 2) and (words[0] == b"sadar_window")) -> UnifiedSession:
+        return handle_sadar_window(st, words[1])
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 2) and (words[0] == b"sadar_coverage")) -> UnifiedSession:
+        return handle_sadar_coverage(st, words[1])
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 4) and (words[0] == b"frg_decompose")) -> UnifiedSession:
+        return handle_frg_decompose(st, words[1], words[2], words[3])
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 1) and (words[0] == b"clear_window")) -> UnifiedSession:
+        let next_net = unified_clear_window(st.net)
+        return reply_ints(st, true, [next_net.cut, 0], next_net, b"ERR\n")
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 1) and (words[0] == b"port_ids")) -> UnifiedSession:
+        return reply_ints(st, true, unified_port_ids(st.net), st.net, b"ERR\n")
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 1) and (words[0] == b"last_shed")) -> UnifiedSession:
+        return reply_ints(st, true, unified_last_shed(st.net), st.net, b"ERR\n")
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 1) and (words[0] == b"export_window")) -> UnifiedSession:
+        return reply_ints(st, true, unified_export_window(st.net), st.net, b"ERR\n")
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 1) and (words[0] == b"export_ticket")) -> UnifiedSession:
+        return reply_ints(st, true, unified_export_ticket(st.net), st.net, b"ERR\n")
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 1) and (words[0] == b"export_homeo_full")) -> UnifiedSession:
+        return reply_ints(st, true, unified_export_homeo_full(st.net), st.net, b"ERR\n")
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 3) and (words[0] == b"alloc_page")) -> UnifiedSession:
+        return handle_alloc_page(st, words[1], words[2])
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 3) and (words[0] == b"sadar_ring_page")) -> UnifiedSession:
+        return handle_sadar_ring_page(st, words[1], words[2])
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 1) and (words[0] == b"rest_probe")) -> UnifiedSession:
+        return reply_ints(st, true, unified_rest_probe(st.net), st.net, b"ERR\n")
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 1) and (words[0] == b"rest")) -> UnifiedSession:
+        let next_net = unified_rest(st.net, false)
+        return reply_ints(st, true, unified_inspect(next_net), next_net, b"ERR\n")
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 1) and (words[0] == b"rest_consolidate")) -> UnifiedSession:
+        let next_net = unified_rest(st.net, true)
+        return reply_ints(st, true, unified_inspect(next_net), next_net, b"ERR\n")
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 8) and (words[0] == b"configure")) -> UnifiedSession:
+        return handle_configure(st, words[1], words[2], words[3], words[4], words[5], words[6], words[7])
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 9) and (words[0] == b"configure")) -> UnifiedSession:
+        return handle_configure_sized(st, words[1], words[2], words[3], words[4], words[5], words[6], words[7], words[8])
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 2) and (words[0] == b"set_fold_cap")) -> UnifiedSession:
+        return handle_set_fold_cap(st, words[1])
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 3) and (words[0] == b"sense")) -> UnifiedSession:
+        return handle_sense(st, words[1], words[2])
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 3) and (words[0] == b"sense_batch")) -> UnifiedSession:
+        return handle_sense_batch(st, words[1], words[2])
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 2) and (words[0] == b"peek")) -> UnifiedSession:
+        return handle_peek(st, words[1])
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 3) and (words[0] == b"act")) -> UnifiedSession:
+        return handle_act(st, words[1], words[2])
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 4) and (words[0] == b"return")) -> UnifiedSession:
+        return handle_return(st, words[1], words[2], words[3])
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 7) and (words[0] == b"fold_offer")) -> UnifiedSession:
+        return handle_fold_offer(st, words[1], words[2], words[3], words[4], words[5], words[6])
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 3) and (words[0] == b"expose_fold")) -> UnifiedSession:
+        return handle_expose_fold(st, words[1], words[2])
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 2) and (words[0] == b"remove_fold")) -> UnifiedSession:
+        return handle_toggle_fold(st, words[1], true)
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 2) and (words[0] == b"restore_fold")) -> UnifiedSession:
+        return handle_toggle_fold(st, words[1], false)
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 2) and (words[0] == b"remove_port")) -> UnifiedSession:
+        return handle_toggle_port(st, words[1], false)
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 2) and (words[0] == b"restore_port")) -> UnifiedSession:
+        return handle_toggle_port(st, words[1], true)
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 3) and (words[0] == b"set_port_available")) -> UnifiedSession:
+        return handle_port_avail(st, words[1], words[2])
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 3) and (words[0] == b"probe_port")) -> UnifiedSession:
+        return handle_probe_port(st, words[1], words[2])
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 3) and (words[0] == b"probe_fold")) -> UnifiedSession:
+        return handle_probe_fold(st, words[1], words[2])
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 2) and (words[0] == b"operative_ports")) -> UnifiedSession:
+        return handle_operative_ports(st, words[1])
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 4) and (words[0] == b"port_page")) -> UnifiedSession:
+        return handle_port_page(st, words[1], words[2], words[3])
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 2) and (words[0] == b"fold_get")) -> UnifiedSession:
+        return handle_fold_get(st, words[1])
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 5) and (words[0] == b"import_route")) -> UnifiedSession:
+        return handle_import_route(st, words[1], words[2], words[3], words[4])
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 11) and (words[0] == b"import_fold")) -> UnifiedSession:
+        return handle_import_fold(st, words[1], words[2], words[3], words[3], words[4], words[5], words[6], words[7], words[8], words[9], words[10])
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 12) and (words[0] == b"import_fold")) -> UnifiedSession:
+        return handle_import_fold(st, words[1], words[2], words[3], words[4], words[5], words[6], words[7], words[8], words[9], words[10], words[11])
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 6) and (words[0] == b"import_homeo")) -> UnifiedSession:
+        return handle_import_homeo(st, words[1], words[2], words[3], words[4], words[5])
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 4) and (words[0] == b"import_window_event")) -> UnifiedSession:
+        return handle_import_window_event(st, words[1], words[2], words[3])
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 9) and (words[0] == b"import_ticket")) -> UnifiedSession:
+        return handle_import_ticket(st, words[1], words[2], words[3], words[4], words[5], words[6], words[7], words[8])
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 7) and (words[0] == b"import_sadar_tick")) -> UnifiedSession:
+        return handle_import_sadar_tick(st, words[1], words[2], words[3], words[4], words[5], words[6])
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 2) and (words[0] == b"import_homeo_full")) -> UnifiedSession:
+        return handle_import_homeo_full(st, words[1])
+    (st: UnifiedSession, words: [bytes]) where ((len(words) == 7) and (words[0] == b"import_last_shed")) -> UnifiedSession:
+        return handle_import_last_shed(st, words[1], words[2], words[3], words[4], words[5], words[6])
+    (st: UnifiedSession, _: [bytes]) -> UnifiedSession:
+        let _w = write_stream_bytes(b"/net/bus", b"ERR unknown_unified_command\n")
+        return UnifiedSession(true, false, (st.turns + 1), st.net)
+
+dec handle_overflow:
+    (st: UnifiedSession, reason: bytes) -> UnifiedSession:
+        let _w = write_stream_bytes(b"/net/bus", concat_bytes(b"ERR ", concat_bytes(reason, b"\n")))
+        return UnifiedSession(true, false, (st.turns + 1), st.net)
+
+dec step_client:
+    (st: UnifiedSession) where not st.active -> UnifiedSession:
+        return st
+    (st: UnifiedSession) -> UnifiedSession:
+        let (status, line) = read_stream_line(b"/net/bus", 32768)
+        return select((status == 0t), UnifiedSession(false, st.quit_requested, st.turns, st.net), select((status == -1t), handle_overflow(st, line), dispatch_command(st, split_ascii_words(line))))
+
+struct UnifiedServer:
+    listening: bool
+    keep_alive: bool
+    clients_served: int
+    net: UnifiedNet
+
+dec step_server:
+    (srv: UnifiedServer) where not srv.listening -> UnifiedServer:
+        return srv
+    (srv: UnifiedServer) -> UnifiedServer:
+        let connected = accept_stream(b"/net/bus")
+        return select(not connected, UnifiedServer(false, srv.keep_alive, srv.clients_served, srv.net), serve_client(srv))
+
+dec serve_client:
+    (srv: UnifiedServer) -> UnifiedServer:
+        let fin = settle(UnifiedSession(true, false, 0, srv.net), 4000000, step_client)
+        let keep = (srv.keep_alive and not fin.quit_requested)
+        return UnifiedServer(keep, srv.keep_alive, (srv.clients_served + 1), fin.net)
+
+dec main:
+    () -> ():
+        let args = cli_args()
+        let keep_alive = contains(args, b"--keep-alive")
+        let init_net = make_unified_net_sized(4, 262144, 32, EVICT_MODE_REFUSE, true, 2, 4, 65536)
+        let _fin = settle(UnifiedServer(true, keep_alive, 0, init_net), 10000, step_server)

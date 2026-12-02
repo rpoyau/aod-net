@@ -1,0 +1,81 @@
+use aod::core::int
+
+use frame:
+    BoardFrame, empty_frame, try_load_board, try_set_word
+
+use motor:
+    MoveMemory, move_memory_init, move_stats, try_choose_move, try_watch_move
+
+dec pack_mv:
+    (game: int, src: int, dst: int, piece: int, cap: int, promo: int) -> int:
+        return (src + (64 * (dst + (64 * (piece + (8 * (cap + (16 * (promo + (8 * game))))))))))
+
+dec sample_board:
+    () -> BoardFrame:
+        let r0 = 1110856484
+        let r1 = 286331153
+        let r2 = 0
+        let r3 = 0
+        let r4 = 0
+        let r5 = 0
+        let r6 = 2576980377
+        let r7 = 3401505708
+        let (ok, f) = try_load_board(empty_frame(), [r0, r1, r2, r3, r4, r5, r6, r7])
+        assert ok
+        return f
+
+dec train_interference_arm:
+    (scope_kin: bool) -> (int, [int]):
+        let f = sample_board()
+        let m0 = move_memory_init(scope_kin, 8)
+        let q_mate = pack_mv(0, 3, 39, 5, 0, 0)
+        let p_quiet = pack_mv(0, 8, 16, 1, 0, 0)
+        let k_step = pack_mv(0, 4, 12, 6, 0, 0)
+        let (_, m1) = try_watch_move(m0, f, k_step, 1)
+        let (_, m2) = try_watch_move(m1, f, p_quiet, -1)
+        let (_, m3) = try_watch_move(m2, f, q_mate, 1)
+        let chk_k_neg = pack_mv(1, 4, 12, 6, 0, 0)
+        let chk_m_pos = pack_mv(1, 8, 16, 1, 0, 0)
+        let (_, m4) = try_watch_move(m3, f, chk_k_neg, -1)
+        let (_, m5) = try_watch_move(m4, f, chk_k_neg, -1)
+        let (_, m6) = try_watch_move(m5, f, chk_k_neg, -1)
+        let (_, m7) = try_watch_move(m6, f, chk_m_pos, 1)
+        let (_, m8) = try_watch_move(m7, f, chk_m_pos, 1)
+        let (_, m9) = try_watch_move(m8, f, chk_m_pos, 1)
+        let (ok_c, res) = try_choose_move(m9, f, [p_quiet, k_step])
+        assert ok_c
+        return (res[0], move_stats(m9))
+
+dec test_guided_cue:
+    () -> [int]:
+        let f0 = sample_board()
+        let m0 = move_memory_init(true, 8)
+        let b_move = pack_mv(0, 2, 20, 3, 0, 0)
+        let n_move = pack_mv(0, 1, 18, 2, 0, 0)
+        let (_, f_b) = try_set_word(f0, 3)
+        let (_, m1) = try_watch_move(m0, f_b, b_move, 1)
+        let (_, m2) = try_watch_move(m1, f_b, b_move, 1)
+        let (_, f_n) = try_set_word(f0, 2)
+        let (_, m3) = try_watch_move(m2, f_n, n_move, 1)
+        let (_, m4) = try_watch_move(m3, f_n, b_move, -1)
+        let (_, c_actual) = try_choose_move(m4, f_n, [b_move, n_move])
+        let (_, f_sil) = try_set_word(f_n, 0)
+        let (_, c_removed) = try_choose_move(m4, f_sil, [b_move, n_move])
+        let (_, f_rest) = try_set_word(f_sil, 2)
+        let (_, c_restored) = try_choose_move(m4, f_rest, [b_move, n_move])
+        assert (c_actual[0] == 1)
+        assert (c_removed[0] == 0)
+        assert (c_restored == c_actual)
+        return [c_actual[0], c_removed[0], c_restored[0]]
+
+dec main:
+    () -> int:
+        let (unscoped_idx, unscoped_st) = train_interference_arm(false)
+        let (scoped_idx, scoped_st) = train_interference_arm(true)
+        assert (unscoped_idx == 0)
+        assert (scoped_idx == 1)
+        let guided = test_guided_cue()
+        emit [unscoped_idx, scoped_idx, guided[0], guided[1], guided[2]]
+        emit unscoped_st
+        emit scoped_st
+        return 0

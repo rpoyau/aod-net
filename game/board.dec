@@ -1,0 +1,40 @@
+use aod::core:
+    fold, int, push, range_seq, select, set_at, t1
+
+dec blank_board:
+    () -> [t1]:
+        return [0t, 0t, 0t, 0t, 0t, 0t, 0t, 0t, 0t]
+
+dec aligned:
+    (board: [t1], i: int, j: int, k: int) -> bool:
+        return (((board[i] != 0t) and (board[i] == board[j])) and (board[i] == board[k]))
+
+dec board_won:
+    (board: [t1]) -> bool:
+        let rows = ((aligned(board, 0, 1, 2) or aligned(board, 3, 4, 5)) or aligned(board, 6, 7, 8))
+        let cols = ((aligned(board, 0, 3, 6) or aligned(board, 1, 4, 7)) or aligned(board, 2, 5, 8))
+        return (((rows or cols) or aligned(board, 0, 4, 8)) or aligned(board, 2, 4, 6))
+
+struct AdmBuildAcc:
+    outcome: int
+    board: [t1]
+    mask: [bool]
+
+dec append_cell_adm:
+    (acc: AdmBuildAcc, i: int) -> AdmBuildAcc:
+        let adm = ((acc.outcome == 2) and (acc.board[i] == 0t))
+        return AdmBuildAcc(acc.outcome, acc.board, push(acc.mask, adm))
+
+dec board_admissible_mask:
+    (outcome: int, board: [t1]) -> [bool]:
+        let empty_mask: [bool] = []
+        let built = fold(range_seq(0, 9), AdmBuildAcc(outcome, board, empty_mask), append_cell_adm)
+        return built.mask
+
+dec board_step_cell:
+    (outcome: int, ply: int, side: t1, board: [t1], cell: int) -> (bool, [t1], int):
+        let in_bounds = (((outcome == 2) and (cell >= 0)) and (cell < 9))
+        let empty_cell = select(in_bounds, (board[cell] == 0t), false)
+        let next_board = select(empty_cell, set_at(board, cell, side), board)
+        let next_outcome = select(not empty_cell, outcome, select(board_won(next_board), int(side), select((ply == 8), 0, 2)))
+        return (empty_cell, next_board, next_outcome)

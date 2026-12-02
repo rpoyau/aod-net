@@ -1,0 +1,63 @@
+use aod::core:
+    fold, max, range_seq, select
+
+use stdlib::aod::net:
+    DuonicBoundaryFrame, DuonicPulse, OperativeNet, operative_net_init, step_operative_net
+
+struct HandState:
+    active: bool
+    net: OperativeNet
+    total: int
+    busted: bool
+    closed_band: bool
+    changed: int
+
+dec draw_card:
+    (round_idx: int, step_idx: int) -> int:
+        return (4 + ((round_idx + step_idx) % 2))
+
+dec step_hand:
+    (st: HandState, _: int) where not st.active -> HandState:
+        return st
+    (st: HandState, step_idx: int) -> HandState:
+        let high_zone = (st.total >= 16)
+        let chan = select(high_zone, 1, 0)
+        let pulse = DuonicPulse(chan, select(high_zone, 1t, -1t), 3, st.total, 21, 1/2r)
+        let (net_act, mf) = step_operative_net(st.net, DuonicBoundaryFrame([pulse], [true, true], 0, 0, 0t))
+        let chose_draw = (mf.selected_motor == 0)
+        let next_total = select(chose_draw, (st.total + draw_card(st.net.x.cut, step_idx)), st.total)
+        let over_cap = (next_total > 21)
+        let under_band = (not chose_draw and (next_total < 16))
+        let good_step = (not over_cap and not under_band)
+        let y_trav = select(good_step, 2, 0)
+        let overhang_rd = select(over_cap, next_total, 0)
+        let ret_pulse = DuonicPulse(chan, select(good_step, 1t, -1t), 3, overhang_rd, select(over_cap, 21, 25), 1/2r)
+        let (net_after, _) = step_operative_net(net_act, DuonicBoundaryFrame([ret_pulse], [false, false], mf.action_id, y_trav, 0t))
+        let still_open = (chose_draw and not over_cap)
+        let in_band = ((not still_open and not over_cap) and (next_total >= 16))
+        return HandState(still_open, net_after, next_total, over_cap, in_band, (st.changed + select(mf.changed_by_carriage, 1, 0)))
+
+struct RoundAcc:
+    net: OperativeNet
+    busts: int
+    safe_closures: int
+    changed_cuts: int
+
+dec run_round:
+    (acc: RoundAcc, r_idx: int) -> RoundAcc:
+        let init_total = (12 + (r_idx % 3))
+        let fin = fold(range_seq(0, 6), HandState(true, acc.net, init_total, false, false, 0), step_hand)
+        return RoundAcc(fin.net, (acc.busts + select(fin.busted, 1, 0)), (acc.safe_closures + select(fin.closed_band, 1, 0)), (acc.changed_cuts + fin.changed))
+
+dec main:
+    () -> int:
+        let init_net = operative_net_init(0, 2, 3, 21, 32, true)
+        let fin = fold(range_seq(0, 14), RoundAcc(init_net, 0, 0, 0), run_round)
+        assert (fin.busts <= 2)
+        assert (fin.safe_closures >= 12)
+        assert (fin.changed_cuts > 0)
+        emit max(0, fin.busts)
+        emit fin.safe_closures
+        emit fin.changed_cuts
+        emit fin.net.x.cut
+        return 0

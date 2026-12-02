@@ -1,0 +1,52 @@
+use aod::core:
+    int, len
+
+use phrase:
+    BIND_ADDITIVE_BAG, BIND_PROMPT_SCOPED, PhraseCortex, PhraseScene, phrase_cortex_init, phrase_stats, phrase_try_speak, phrase_try_teach
+
+dec train_curriculum:
+    (mode: int) -> PhraseCortex:
+        let empty_px: [int] = []
+        let lamp_arch = [1, -1, 1, 1, -1, 1, 1, 1, 1]
+        let lamp_cross = [-1, 1, -1, 1, 1, 1, -1, 1, -1]
+        let c0 = phrase_cortex_init(mode, 512, 0)
+        let (_, c1) = phrase_try_teach(c0, PhraseScene(true, 0, empty_px), [16, 17], [1])
+        let (_, c2) = phrase_try_teach(c1, PhraseScene(true, 2, empty_px), [16, 17], [1])
+        let (_, c3) = phrase_try_teach(c2, PhraseScene(false, 0, empty_px), [16, 17], [4])
+        let (_, c4) = phrase_try_teach(c3, PhraseScene(false, 2, empty_px), [16, 17], [4])
+        let (_, c5) = phrase_try_teach(c4, PhraseScene(true, 0, empty_px), [18], [2])
+        let (_, c6) = phrase_try_teach(c5, PhraseScene(false, 0, empty_px), [18], [2])
+        let (_, c7) = phrase_try_teach(c6, PhraseScene(true, 2, empty_px), [18], [3])
+        let (_, c8) = phrase_try_teach(c7, PhraseScene(false, 2, empty_px), [18], [3])
+        let (_, c9) = phrase_try_teach(c8, PhraseScene(true, 0, empty_px), [19, 20], [1, 2])
+        let (_, c10) = phrase_try_teach(c9, PhraseScene(true, 2, empty_px), [19, 20], [1, 3])
+        let (_, c11) = phrase_try_teach(c10, PhraseScene(false, 2, empty_px), [19, 20], [4, 3])
+        let (_, c12) = phrase_try_teach(c11, PhraseScene(true, 0, lamp_arch), [21, 22], [5])
+        let (_, c13) = phrase_try_teach(c12, PhraseScene(false, 2, lamp_arch), [21, 22], [5])
+        let (_, c14) = phrase_try_teach(c13, PhraseScene(true, 0, lamp_cross), [21, 22], [6])
+        let (_, c15) = phrase_try_teach(c14, PhraseScene(false, 2, lamp_cross), [21, 22], [6])
+        return c15
+
+dec main:
+    () -> int:
+        let empty_px: [int] = []
+        let lamp_arch = [1, -1, 1, 1, -1, 1, 1, 1, 1]
+        let lamp_cross_noisy = [-1, -1, -1, 1, 1, 1, -1, 1, -1]
+        let bag = train_curriculum(BIND_ADDITIVE_BAG)
+        let scoped = train_curriculum(BIND_PROMPT_SCOPED)
+        let (_, bag_withheld) = phrase_try_speak(bag, 7, PhraseScene(false, 0, empty_px), [19, 20])
+        assert (bag_withheld.end_kind == 0)
+        let (_, bag_sealed) = phrase_try_speak(bag, 7, PhraseScene(true, 0, lamp_arch), [30, 31, 32, 33, 34, 35])
+        assert ((bag_sealed.end_kind == 1) and (bag_sealed.tokens == [5]))
+        let (_, sc_withheld) = phrase_try_speak(scoped, 7, PhraseScene(false, 0, empty_px), [19, 20])
+        assert ((sc_withheld.end_kind == 1) and (sc_withheld.tokens == [4, 2]))
+        let (_, sc_noisy) = phrase_try_speak(scoped, 7, PhraseScene(true, 2, lamp_cross_noisy), [21, 22, 31, 36])
+        assert ((sc_noisy.end_kind == 1) and (sc_noisy.tokens == [6]))
+        let (_, sc_sealed_before) = phrase_try_speak(scoped, 7, PhraseScene(true, 0, lamp_arch), [30, 31, 32, 33, 34, 35])
+        assert ((sc_sealed_before.end_kind == 0) and (len(sc_sealed_before.tokens) == 0))
+        let (_, scoped2) = phrase_try_teach(scoped, PhraseScene(true, 0, lamp_arch), [30, 31, 32, 33, 34, 35], [7])
+        let (_, sc_envelope) = phrase_try_speak(scoped2, 8, PhraseScene(false, 2, lamp_cross_noisy), [30, 31, 37, 33, 34, 38])
+        assert ((sc_envelope.end_kind == 1) and (sc_envelope.tokens == [7]))
+        emit [bag_withheld.end_kind, sc_withheld.end_kind, sc_withheld.tokens[0], sc_withheld.tokens[1], sc_sealed_before.end_kind, sc_envelope.tokens[0]]
+        emit phrase_stats(scoped2)
+        return 0

@@ -1,0 +1,204 @@
+use aod::core:
+    fold, len, push, range_seq, select, settle, t1
+
+use aod::sys:
+    accept_stream, read_stream_line, write_stream_bytes
+
+use cortex:
+    BoundaryTransition, LcxAgent, SpeechReply, admissible_mask_100, lcx_agent_init, lcx_extract_speech_source, lcx_interrogate_frozen, lcx_interrogate_trainable, lcx_observe_transition, lcx_propose_move, lcx_remove_speech_source, lcx_speech_relation_count, lcx_teach_speech, lcx_try_restore_speech_source
+
+use stdlib::aod::net:
+    DuonicPulse, RetainedRelation, format_ok_ints, parse_i64_bytes, parse_i64_csv, split_ascii_words
+
+struct DaemonState:
+    active: bool
+    turns: int
+    agent: LcxAgent
+    has_checkpoint: bool
+    checkpoint: LcxAgent
+    saved_rels: [RetainedRelation]
+
+dec bool_flag:
+    (flag: bool) -> int:
+        return select(flag, 1, 0)
+
+dec int_to_trit_checked:
+    (-1: int) -> (bool, t1):
+        return (true, -1t)
+    (0: int) -> (bool, t1):
+        return (true, 0t)
+    (1: int) -> (bool, t1):
+        return (true, 1t)
+    (_: int) -> (bool, t1):
+        return (false, 0t)
+
+dec int_to_bool_checked:
+    (0: int) -> (bool, bool):
+        return (true, false)
+    (1: int) -> (bool, bool):
+        return (true, true)
+    (_: int) -> (bool, bool):
+        return (false, false)
+
+dec reply_err:
+    (st: DaemonState) -> DaemonState:
+        let _w = write_stream_bytes(b"/net/bus", b"ERR\n")
+        return DaemonState(true, (st.turns + 1), st.agent, st.has_checkpoint, st.checkpoint, st.saved_rels)
+
+dec reply_ok:
+    (st: DaemonState, next_agent: LcxAgent, next_has_cp: bool, next_cp: LcxAgent, next_rels: [RetainedRelation], fields: [int]) -> DaemonState:
+        let _w = write_stream_bytes(b"/net/bus", format_ok_ints(fields))
+        return DaemonState(true, (st.turns + 1), next_agent, next_has_cp, next_cp, next_rels)
+
+dec agent_stats_fields:
+    (a: LcxAgent) -> [int]:
+        return [a.self_id, a.task_net.x.cut, a.speech_net.x.cut, len(a.task_net.r), lcx_speech_relation_count(a), a.task_net.x.shedding_count, a.speech_net.x.shedding_count, bool_flag(a.first_utterance_recorded), a.first_utterance_token, a.first_utterance_cut]
+
+dec speech_reply_fields:
+    (r: SpeechReply) -> [int]:
+        return [r.prompt_id, r.source_lineage, r.token_id, r.removed_token_id, r.restored_token_id, bool_flag(r.changed_by_carriage), r.speech_action_id, r.intended_locus, r.realized_locus]
+
+dec cmd_reset:
+    (st: DaemonState, words: [bytes]) -> DaemonState:
+        let (ok1, sid) = parse_i64_bytes(words[1])
+        let (ok2, tcap) = parse_i64_bytes(words[2])
+        let (ok3, scap) = parse_i64_bytes(words[3])
+        let valid = (((((ok1 and ok2) and ok3) and (sid >= 0)) and (tcap > 0)) and (scap > 0))
+        let fresh = select(valid, lcx_agent_init(sid, tcap, scap), st.agent)
+        let empty_r: [RetainedRelation] = []
+        return select(valid, reply_ok(st, fresh, false, fresh, empty_r, agent_stats_fields(fresh)), reply_err(st))
+
+dec cmd_propose:
+    (st: DaemonState, words: [bytes]) -> DaemonState:
+        let (ok_c, chan) = parse_i64_bytes(words[1])
+        let (ok_l, loci) = parse_i64_csv(words[2], 100)
+        let valid = (((ok_c and ok_l) and (chan >= 0)) and (len(loci) > 0))
+        return select(valid, exec_propose(st, chan, loci), reply_err(st))
+
+dec exec_propose:
+    (st: DaemonState, chan: int, loci: [int]) -> DaemonState:
+        let (ok, next_a, ann) = lcx_propose_move(st.agent, [DuonicPulse(chan, 1t, 3, 2, 5, 1/2r)], admissible_mask_100(loci))
+        let row = [ann.action_id, ann.who_token, ann.intended_locus, bool_flag(ann.task_changed_by_carriage), bool_flag(ann.speech_changed_by_carriage)]
+        return select(ok, reply_ok(st, next_a, st.has_checkpoint, st.checkpoint, st.saved_rels, row), reply_err(st))
+
+struct ParseIntsAcc:
+    words: [bytes]
+    ok: bool
+    vals: [int]
+
+dec parse_word_step:
+    (acc: ParseIntsAcc, _: int) where not acc.ok -> ParseIntsAcc:
+        return acc
+    (acc: ParseIntsAcc, idx: int) -> ParseIntsAcc:
+        let (ok_i, v) = parse_i64_bytes(acc.words[idx])
+        return ParseIntsAcc(acc.words, ok_i, select(ok_i, push(acc.vals, v), acc.vals))
+
+dec cmd_observe:
+    (st: DaemonState, words: [bytes]) -> DaemonState:
+        let init_v: [int] = []
+        let parsed = fold(range_seq(1, 15), ParseIntsAcc(words, true, init_v), parse_word_step)
+        return select(parsed.ok, exec_observe_vals(st, parsed.vals), reply_err(st))
+
+dec exec_observe_vals:
+    (st: DaemonState, v: [int]) -> DaemonState:
+        let (ok_ps, psig) = int_to_trit_checked(v[4])
+        let (ok_oc, oc_t) = int_to_trit_checked(v[8])
+        let (ok_b0, ag_obs) = int_to_bool_checked(v[9])
+        let (ok_b1, som_obs) = int_to_bool_checked(v[10])
+        let (ok_b2, som_pres) = int_to_bool_checked(v[11])
+        let (ok_b3, peer_pres) = int_to_bool_checked(v[12])
+        let (ok_b4, loc_obs) = int_to_bool_checked(v[13])
+        let dom_ok = (((((((((((ok_ps and ok_oc) and ok_b0) and ok_b1) and ok_b2) and ok_b3) and ok_b4) and (v[1] >= 0)) and (v[3] >= 0)) and (v[5] >= 0)) and (v[6] >= 0)) and (v[7] >= 0))
+        let safe_p = DuonicPulse(select((v[3] >= 0), v[3], 0), psig, 3, select((v[5] >= 0), v[5], 0), select((v[6] >= 0), v[6], 0), 1/2r)
+        let tr = BoundaryTransition(v[0], v[1], v[2], safe_p, v[7], oc_t, ag_obs, som_obs, som_pres, peer_pres, loc_obs)
+        return select(dom_ok, apply_daemon_observe(st, tr), reply_err(st))
+
+dec apply_daemon_observe:
+    (st: DaemonState, tr: BoundaryTransition) -> DaemonState:
+        let (ok, next_a) = lcx_observe_transition(st.agent, tr)
+        let row = [bool_flag(next_a.last_event.efference_matched), next_a.last_event.intended_locus, next_a.last_event.realized_locus, next_a.task_net.x.cut]
+        return select(ok, reply_ok(st, next_a, st.has_checkpoint, st.checkpoint, st.saved_rels, row), reply_err(st))
+
+dec cmd_ask:
+    (st: DaemonState, word: bytes, frozen: bool) -> DaemonState:
+        let (ok_p, pid) = parse_i64_bytes(word)
+        let (ok, next_a, rep) = select(not ok_p, (false, st.agent, SpeechReply(0, 0, 0, 0, 0, false, 0, -1, -1)), select(frozen, lcx_interrogate_frozen(st.agent, pid), lcx_interrogate_trainable(st.agent, pid)))
+        return select(ok, reply_ok(st, next_a, st.has_checkpoint, st.checkpoint, st.saved_rels, speech_reply_fields(rep)), reply_err(st))
+
+dec cmd_teach:
+    (st: DaemonState, w_act: bytes, w_trav: bytes) -> DaemonState:
+        let (ok1, aid) = parse_i64_bytes(w_act)
+        let (ok2, trav) = parse_i64_bytes(w_trav)
+        let valid = (((ok1 and ok2) and (aid > 0)) and (trav >= 0))
+        let (ok, next_a) = select(valid, lcx_teach_speech(st.agent, aid, trav), (false, st.agent))
+        return select(ok, reply_ok(st, next_a, st.has_checkpoint, st.checkpoint, st.saved_rels, agent_stats_fields(next_a)), reply_err(st))
+
+dec cmd_remove_source:
+    (st: DaemonState, w_src: bytes) -> DaemonState:
+        let (ok_s, src_id) = parse_i64_bytes(w_src)
+        let valid = (ok_s and (src_id >= 0))
+        let extracted = select(valid, lcx_extract_speech_source(st.agent, src_id), st.saved_rels)
+        let next_a = select(valid, lcx_remove_speech_source(st.agent, src_id), st.agent)
+        return select(valid, reply_ok(st, next_a, st.has_checkpoint, st.checkpoint, extracted, [len(extracted), lcx_speech_relation_count(next_a)]), reply_err(st))
+
+dec cmd_restore_source:
+    (st: DaemonState) -> DaemonState:
+        let (ok, next_a) = lcx_try_restore_speech_source(st.agent, st.saved_rels)
+        return select(ok, reply_ok(st, next_a, st.has_checkpoint, st.checkpoint, st.saved_rels, [len(st.saved_rels), lcx_speech_relation_count(next_a)]), reply_err(st))
+
+dec cmd_forged_restore:
+    (st: DaemonState, w_src: bytes, w_wrong_self: bytes) -> DaemonState:
+        let (ok1, src_id) = parse_i64_bytes(w_src)
+        let (ok2, wrong_sid) = parse_i64_bytes(w_wrong_self)
+        let bad = [RetainedRelation(1, src_id, wrong_sid, 1, 1, 1, 1/1r, 1)]
+        let (ok_r, next_a) = select((ok1 and ok2), lcx_try_restore_speech_source(st.agent, bad), (false, st.agent))
+        return select(ok_r, reply_ok(st, next_a, st.has_checkpoint, st.checkpoint, st.saved_rels, [1]), reply_err(st))
+
+dec dispatch_words:
+    (st: DaemonState, words: [bytes]) where (len(words) == 0) -> DaemonState:
+        return reply_err(st)
+    (st: DaemonState, words: [bytes]) where ((len(words) == 1) and (words[0] == b"quit")) -> DaemonState:
+        let _w = write_stream_bytes(b"/net/bus", b"BYE\n")
+        return DaemonState(false, (st.turns + 1), st.agent, st.has_checkpoint, st.checkpoint, st.saved_rels)
+    (st: DaemonState, words: [bytes]) where ((len(words) == 1) and (words[0] == b"stats")) -> DaemonState:
+        return reply_ok(st, st.agent, st.has_checkpoint, st.checkpoint, st.saved_rels, agent_stats_fields(st.agent))
+    (st: DaemonState, words: [bytes]) where ((len(words) == 1) and (words[0] == b"checkpoint_save")) -> DaemonState:
+        return reply_ok(st, st.agent, true, st.agent, st.saved_rels, agent_stats_fields(st.agent))
+    (st: DaemonState, words: [bytes]) where ((len(words) == 1) and (words[0] == b"checkpoint_load")) -> DaemonState:
+        return select(st.has_checkpoint, reply_ok(st, st.checkpoint, true, st.checkpoint, st.saved_rels, agent_stats_fields(st.checkpoint)), reply_err(st))
+    (st: DaemonState, words: [bytes]) where ((len(words) == 1) and (words[0] == b"restore_source")) -> DaemonState:
+        return cmd_restore_source(st)
+    (st: DaemonState, words: [bytes]) where ((len(words) == 4) and (words[0] == b"reset")) -> DaemonState:
+        return cmd_reset(st, words)
+    (st: DaemonState, words: [bytes]) where ((len(words) == 3) and (words[0] == b"propose")) -> DaemonState:
+        return cmd_propose(st, words)
+    (st: DaemonState, words: [bytes]) where ((len(words) == 15) and (words[0] == b"observe")) -> DaemonState:
+        return cmd_observe(st, words)
+    (st: DaemonState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"ask")) -> DaemonState:
+        return cmd_ask(st, words[1], true)
+    (st: DaemonState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"ask_train")) -> DaemonState:
+        return cmd_ask(st, words[1], false)
+    (st: DaemonState, words: [bytes]) where ((len(words) == 3) and (words[0] == b"teach")) -> DaemonState:
+        return cmd_teach(st, words[1], words[2])
+    (st: DaemonState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"remove_source")) -> DaemonState:
+        return cmd_remove_source(st, words[1])
+    (st: DaemonState, words: [bytes]) where ((len(words) == 3) and (words[0] == b"forged_restore")) -> DaemonState:
+        return cmd_forged_restore(st, words[1], words[2])
+    (st: DaemonState, _: [bytes]) -> DaemonState:
+        return reply_err(st)
+
+dec step_session:
+    (st: DaemonState) where not st.active -> DaemonState:
+        return st
+    (st: DaemonState) -> DaemonState:
+        let (status, raw) = read_stream_line(b"/net/bus", 4096)
+        return select((status == 0t), DaemonState(false, st.turns, st.agent, st.has_checkpoint, st.checkpoint, st.saved_rels), select((status == -1t), reply_err(st), dispatch_words(st, split_ascii_words(raw))))
+
+dec main:
+    () -> int:
+        let accepted = accept_stream(b"/net/bus")
+        let init_a = lcx_agent_init(42, 64, 32)
+        let empty_r: [RetainedRelation] = []
+        let init_st = DaemonState(accepted, 0, init_a, false, init_a, empty_r)
+        let _fin = settle(init_st, 2000000, step_session)
+        return 0

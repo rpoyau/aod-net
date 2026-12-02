@@ -1,0 +1,112 @@
+{
+  "schema": "aod.net_dec.compatibility.v1",
+  "date": "2026-11-27",
+  "target": "x86_64-unknown-linux-gnu",
+  "aod_dec": {
+    "repository": "https://github.com/rpoyau/aod-dec",
+    "branch": "v4/net-duonic-io",
+    "commit": "5b77a72cf239ea9bbb4a7fa721008c8c1b98d062",
+    "tree": "8bce4b6b5135e5c62f76495e314530c5658a17a5",
+    "prior_commit": "7dc010da8a327ab29cdad0231991dba9f10c7521",
+    "prior_tree": "8516f3bce344127be2e8dd9638f9778cde660ba2",
+    "pr12_base_commit": "8121403c5424cbd98eeba4ee843ee20518dd3fce",
+    "pr11_main_commit": "a49c896d7c9defd9279858924971e35d2ff2a3c2",
+    "stdlib_net_sha256": "e7bd3ee852abf29260a69dd8b029830d7568b8ca36d350a982e863db09fda808",
+    "stdlib_sectors_sha256": "7d122e1127f0bfa632d10c85bfed0388e09e7e4a74ae5166d95ba0b057343c4b",
+    "self_host_source_sha256": "84ddbe42a97a014a2fa8dc1590a558304d7848b2f9f36cfd597c6521873b4f41",
+    "aodc_release_binary_sha256": "e4ef2e12c26e30005efd9840c89c46a88d6cce2170d7155dac410233a8d668ff",
+    "bootstrap": {
+      "fixed_point_verified": true,
+      "stage2_sha256": "9c274ec71c765cc3eea0be359120107e0d5e388999272b705211460ad9a4ce0b",
+      "stage3_sha256": "9c274ec71c765cc3eea0be359120107e0d5e388999272b705211460ad9a4ce0b",
+      "stage2_bytes": 166221,
+      "stage2_application_milestone": {
+        "imported_struct_field_minimal_and_nontrivial_vm_parity": true,
+        "arity_6_and_7_vm_parity": true,
+        "pr12_nominal_package_identity_enforced": true,
+        "typed_request_struct_entry_vm_parity": true
+      }
+    },
+    "capabilities": {
+      "key_index_max_entries": 1073741823,
+      "shard_int_table_tested_entries": [65535, 65536, 65537, 109062],
+      "wire_protocols": ["DN02 (byte-compatible 1..=65535)", "DN03 (64-bit max_relations)"],
+      "default_arena_cap": 16777216,
+      "deterministic_loop_region_reclamation": true
+    }
+  },
+  "aod_net": {
+    "repository": "https://github.com/rpoyau/aod-net",
+    "branch": "v4/dec-duonic-net",
+    "base_commit": "ecd97f4c954264af1fdd2e25a0c6a0343e790b68",
+    "base_tree": "22c84b71e73360656465d728065dfc3b9bf10d58",
+    "main_commit": "e0909e44cf8b1d1775cca404c843e59d5af02b2b",
+    "files_sha256": {
+      "game/routed.dec": "c76b2ecb48b3f68e2aefbe729b56d7b281ecfb975ceee50cba612f22e40b6885",
+      "game/daemon.dec": "05a68eae990d1351097d18646e2db91ae1d79e3b3f52d299a37082470605ed12",
+      "game/net.dec": "9cfba2f0a9fc332c357576fb1f7b3daecb0e91e30b6a66dba0fe5f2f2e1e217e",
+      "session.dec": "067ad536191a4da5e96d8adb7640d776a6ac41c4bacdfa8ca37e2142f8996241"
+    }
+  },
+  "backends_verified": [
+    "exact-vm (aodc run)",
+    "serialized-ir (aodc compile -> aodc exec)",
+    "orc-lljit (aodc jit -O2)",
+    "standalone-aot (aodc build -O2)",
+    "self-hosted-stage2 (aodc_self.dec -> stage2 ELF64)"
+  ],
+  "qualification_evidence": {
+    "flat_128_trace_sha256": "5627c4988e6682a63d3c4a3cd505746bf8eb3a66a358baeb4d7f763e2d0a01d1",
+    "rotating_128_final_graph_sha256": "2d3d04182e558d23e241d3740e8b0a23188689f3e25d660d722305e1fde620ac",
+    "native_131072_qualification": {
+      "status": "PASS",
+      "arena_cap": 16777216,
+      "pair_cap_262144": {
+        "allocated": 72,
+        "nonzero": 72,
+        "heldout_correct": 104,
+        "graph_sha256": "1a7f1f1387413a373d73f8c32633d8ceff0ee5a7127d19aee56d5317994988c1",
+        "choices_sha256": "d7e166b8e0f43791335000f229556d329099027304160bbf185160ef4c873023"
+      },
+      "recursive_cap_4096_order1": {
+        "allocated": 4096,
+        "nonzero": 4028,
+        "heldout_correct": 111,
+        "flat_correct": 88,
+        "graph_sha256": "ecaf21ee0f269fe70afce30637c62283cd22a359e86be0ab3d2479514894cdc5",
+        "choices_sha256": "d585d1d19a947e266499e7bba2e7fa9cf1a8ba936f91fdad10d378cdab02fbd0"
+      },
+      "recursive_cap_4096_order2": {
+        "allocated": 4096,
+        "nonzero": 4005,
+        "heldout_correct": 111,
+        "graph_sha256": "af1466df826290c3b0dcaf8ed48ec8bec4bdeaabe1f5da1b274c820e643de9d8",
+        "choices_sha256": "ef66e1fe12258f58392791b6a5e28ff82dfcedfdd1be8a490562adaa4a144324"
+      },
+      "recursive_cap_4096_order3": {
+        "allocated": 4096,
+        "nonzero": 4014,
+        "heldout_correct": 111,
+        "graph_sha256": "8c01b832c9525438578d9689cf9e106c37c6fc569d73b30d49e67c49143d4236",
+        "choices_sha256": "25aa3065427b62e2b2b722bac3a2610c3577001f3fee70b1983872e2823606cf"
+      },
+      "recursive_cap_262144_109062_routes": {
+        "allocated": 109062,
+        "nonzero": 96069,
+        "heldout_correct": 111,
+        "flat_correct": 88,
+        "graph_sha256": "90826f9bc652e14718f3c135417cfa7b796d116ab9b707c01bc9825970b4fe7c",
+        "choices_sha256": "61a2081f46c7a0563920abd00e1ecc26cfe7071cad1ab0fbd98c338c5e629758"
+      }
+    },
+    "homeostatic_win_loss_motivation_and_voluntary_rest": {
+      "status": "PASS",
+      "paired_perm_64_homeostatic_recursive": {"win": 34, "draw": 9, "loss": 21, "voluntary_rests": 36},
+      "paired_perm_64_compat_recursive": {"win": 19, "draw": 2, "loss": 43, "voluntary_rests": 0},
+      "tactical_48_voluntary_rest_vs_forced_no_rest": {
+        "with_voluntary_rest": {"win": 10, "draw": 2, "loss": 36, "voluntary_rests": 28, "routes_retained_100pct": true},
+        "forced_no_rest_control": {"win": 8, "draw": 1, "loss": 39, "voluntary_rests": 0}
+      }
+    }
+  }
+}

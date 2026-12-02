@@ -1,0 +1,30 @@
+use stream:
+    STREAM_POLICY_HOMEOSTATIC, make_stream_net, stream_generate, stream_predict, stream_probe_route, stream_probe_source, stream_remove_source, stream_rest, stream_restore_source, stream_teach_contrast
+
+dec main:
+    () -> ():
+        let n0 = make_stream_net(4, 1024, 16, STREAM_POLICY_HOMEOSTATIC)
+        let p_blank = stream_predict(n0, [10421, 38912])
+        assert (p_blank.chosen == -1)
+        let s1 = stream_teach_contrast(n0, 1, [10421, 38912], 40470, [1200, 9999])
+        let s2 = stream_teach_contrast(s1.net, 1, [38912, 40470], 20001, [1200])
+        let s3 = stream_teach_contrast(s2.net, 2, [30001, 30002], 30003, [30004])
+        let p_gpt = stream_predict(s3.net, [10421, 38912])
+        let p_usr = stream_predict(s3.net, [30001, 30002])
+        let p_unk = stream_predict(s3.net, [19999, 29999])
+        assert ((p_gpt.chosen == 40470) and ((p_usr.chosen == 30003) and (p_unk.chosen == -1)))
+        let pr_gpt = stream_probe_source(s3.net, 1, [10421, 38912])
+        let pr_usr = stream_probe_source(s3.net, 1, [30001, 30002])
+        assert ((pr_gpt.actual_tok == 40470) and ((pr_gpt.removed_tok == -1) and (pr_gpt.restored_tok == 40470)))
+        assert ((pr_usr.actual_tok == 30003) and (pr_usr.removed_tok == 30003))
+        let (ok_rm, n_no_gpt) = stream_remove_source(s3.net, 1)
+        assert (ok_rm and ((stream_predict(n_no_gpt, [10421, 38912]).chosen == -1) and (stream_predict(n_no_gpt, [30001, 30002]).chosen == 30003)))
+        let (ok_rs, n_restored) = stream_restore_source(n_no_gpt, 1)
+        assert (ok_rs and (stream_predict(n_restored, [10421, 38912]).chosen == 40470))
+        let rprobe = stream_probe_route(n_restored, 2, 40470, [10421, 38912])
+        assert ((rprobe.score_changed == 1) and (rprobe.restored_tok == 40470))
+        let gen = stream_generate(n_restored, [10421, 38912], 8, -1)
+        assert (len(gen) == 2)
+        let n_rested = stream_rest(n_restored, true)
+        assert (stream_predict(n_rested, [10421, 38912]).chosen == 40470)
+        emit [p_gpt.chosen, p_usr.chosen, p_unk.chosen, pr_gpt.removed_tok, gen[0], gen[1]]

@@ -1,0 +1,122 @@
+use aod::core:
+    fold, int, len, range_seq, select, set_at
+
+struct BoardFrame:
+    rows: [int]
+    loaded: int
+    word: int
+
+dec empty_frame:
+    () -> BoardFrame:
+        return BoardFrame([0, 0, 0, 0, 0, 0, 0, 0], 0, 0)
+
+dec file_place:
+    (0: int) -> int:
+        return 1
+    (1: int) -> int:
+        return 16
+    (2: int) -> int:
+        return 256
+    (3: int) -> int:
+        return 4096
+    (4: int) -> int:
+        return 65536
+    (5: int) -> int:
+        return 1048576
+    (6: int) -> int:
+        return 16777216
+    (_: int) -> int:
+        return 268435456
+
+dec nibble:
+    (row: int, file: int) -> int:
+        return ((row // file_place(file)) % 16)
+
+dec valid_square_code:
+    (code: int) -> bool:
+        return ((code >= 0) and ((code <= 6) or ((code >= 9) and (code <= 14))))
+
+struct RankCheckAcc:
+    packed: int
+    ok: bool
+
+dec check_rank_file_step:
+    (acc: RankCheckAcc, file: int) -> RankCheckAcc:
+        let code = nibble(acc.packed, file)
+        return RankCheckAcc(acc.packed, (acc.ok and valid_square_code(code)))
+
+dec valid_packed_rank:
+    (packed: int) -> bool:
+        let in_range = ((packed >= 0) and (packed < 4294967296))
+        let safe_p = select(in_range, packed, 0)
+        return fold(range_seq(0, 8), RankCheckAcc(safe_p, in_range), check_rank_file_step).ok
+
+dec try_load_rank:
+    (frame: BoardFrame, rank: int, packed: int) -> (bool, BoardFrame):
+        let rank_ok = (((rank >= 0) and (rank < 8)) and ((rank == 0) or (rank == frame.loaded)))
+        let p_ok = valid_packed_rank(packed)
+        let ok = (rank_ok and p_ok)
+        let safe_r = select(rank_ok, rank, 0)
+        let next_f = BoardFrame(set_at(frame.rows, safe_r, packed), (safe_r + 1), frame.word)
+        return (ok, select(ok, next_f, frame))
+
+dec load_rank:
+    (frame: BoardFrame, rank: int, packed: int) -> BoardFrame:
+        let (ok, next_f) = try_load_rank(frame, rank, packed)
+        assert ok
+        return next_f
+
+struct LoadAllRanksAcc:
+    ranks: [int]
+    ok: bool
+    frame: BoardFrame
+
+dec load_rank_step:
+    (acc: LoadAllRanksAcc, _: int) where not acc.ok -> LoadAllRanksAcc:
+        return acc
+    (acc: LoadAllRanksAcc, r: int) -> LoadAllRanksAcc:
+        let (ok_r, next_f) = try_load_rank(acc.frame, r, acc.ranks[r])
+        return LoadAllRanksAcc(acc.ranks, ok_r, next_f)
+
+dec try_load_board:
+    (frame: BoardFrame, ranks: [int]) -> (bool, BoardFrame):
+        let len_ok = (len(ranks) == 8)
+        let start_f = BoardFrame([0, 0, 0, 0, 0, 0, 0, 0], 0, frame.word)
+        let fin = load_board_if_eight(len_ok, ranks, start_f)
+        return (fin.ok, select(fin.ok, fin.frame, frame))
+
+dec load_board_if_eight:
+    (false: bool, ranks: [int], start_f: BoardFrame) -> LoadAllRanksAcc:
+        return LoadAllRanksAcc(ranks, false, start_f)
+    (true: bool, ranks: [int], start_f: BoardFrame) -> LoadAllRanksAcc:
+        return fold(range_seq(0, 8), LoadAllRanksAcc(ranks, true, start_f), load_rank_step)
+
+dec try_set_word:
+    (frame: BoardFrame, word_token: int) -> (bool, BoardFrame):
+        let ok = ((word_token >= 0) and (word_token <= 32))
+        return (ok, select(ok, BoardFrame(frame.rows, frame.loaded, word_token), frame))
+
+dec square:
+    (_: BoardFrame, file: int, rank: int) where ((((file < 0) or (file >= 8)) or (rank < 0)) or (rank >= 8)) -> int:
+        return 0
+    (frame: BoardFrame, file: int, rank: int) -> int:
+        return nibble(frame.rows[rank], file)
+
+dec occupancy:
+    (frame: BoardFrame, file: int, rank: int) -> int:
+        let code = square(frame, file, rank)
+        return select((code == 0), 0, select((code <= 6), 1, 2))
+
+dec near_occupancy:
+    (frame: BoardFrame, file: int, rank: int) -> int:
+        let w = occupancy(frame, (file - 1), rank)
+        let e = (3 * occupancy(frame, (file + 1), rank))
+        let s = (9 * occupancy(frame, file, (rank - 1)))
+        let n = (27 * occupancy(frame, file, (rank + 1)))
+        return (((w + e) + s) + n)
+
+dec main:
+    () -> int:
+        let f = empty_frame()
+        emit [f.loaded, f.word]
+        return 0

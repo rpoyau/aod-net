@@ -1,0 +1,236 @@
+use aod::core:
+    concat_bytes, contains, len, select, settle
+
+use aod::sys:
+    accept_stream, cli_args, read_stream_line, write_stream_bytes
+
+use routed:
+    MODE_FLAT, MODE_PAIR, MODE_RECURSIVE, POLICY_COMPAT, POLICY_HOMEOSTATIC, RoutedNet, routed_eval_path, routed_get_key, routed_graph_page, routed_init_flat, routed_inspect, routed_play_sequence, routed_probe_bank, routed_probe_contact, routed_probe_contact_horizon, routed_probe_eligibility, routed_probe_route, routed_rest_probe, routed_status, routed_try_configure, routed_try_input, routed_try_move, routed_try_next, routed_try_rest
+
+use stdlib::aod::net:
+    format_ok_ints, parse_i64_bytes, parse_i64_csv, split_ascii_words
+
+struct SessionState:
+    active: bool
+    quit_requested: bool
+    turns: int
+    net: RoutedNet
+
+dec reply_ints:
+    (st: SessionState, ok: bool, vals: [int], next_net: RoutedNet, err_msg: bytes) -> SessionState:
+        let payload = select(ok, format_ok_ints(vals), err_msg)
+        let _w = write_stream_bytes(b"/net/bus", payload)
+        return SessionState(true, false, (st.turns + 1), select(ok, next_net, st.net))
+
+dec reply_transition:
+    (st: SessionState, ok: bool, candidate: RoutedNet, commit: bool, err_msg: bytes) -> SessionState:
+        let payload = select(ok, format_ok_ints(routed_status(candidate)), err_msg)
+        let _w = write_stream_bytes(b"/net/bus", payload)
+        let next_net = select((ok and commit), candidate, st.net)
+        return SessionState(true, false, (st.turns + 1), next_net)
+
+dec handle_play_or_peek:
+    (st: SessionState, cell_tok: bytes, commit: bool) -> SessionState:
+        let (ok_num, cell) = parse_i64_bytes(cell_tok)
+        let (ok_tr, cand) = select(ok_num, routed_try_input(st.net, cell), (false, st.net))
+        let err_msg = select(ok_num, b"ERR illegal_move\n", b"ERR play_expects_integer\n")
+        return reply_transition(st, ok_tr, cand, commit, err_msg)
+
+dec handle_peek_inspect:
+    (st: SessionState, cell_tok: bytes) -> SessionState:
+        let (ok_num, cell) = parse_i64_bytes(cell_tok)
+        let (ok_tr, cand) = select(ok_num, routed_try_input(st.net, cell), (false, st.net))
+        let err_msg = select(ok_num, b"ERR illegal_move\n", b"ERR peek_expects_integer\n")
+        return reply_ints(st, ok_tr, routed_inspect(cand), st.net, err_msg)
+
+dec parse_mode_tok:
+    (tok: bytes) where (tok == b"flat") -> (bool, int):
+        return (true, MODE_FLAT)
+    (tok: bytes) where (tok == b"pair") -> (bool, int):
+        return (true, MODE_PAIR)
+    (tok: bytes) where (tok == b"recursive") -> (bool, int):
+        return (true, MODE_RECURSIVE)
+    (tok: bytes) -> (bool, int):
+        return parse_i64_bytes(tok)
+
+dec parse_policy_tok:
+    (tok: bytes) where (tok == b"compat") -> (bool, int):
+        return (true, POLICY_COMPAT)
+    (tok: bytes) where (tok == b"homeostatic") -> (bool, int):
+        return (true, POLICY_HOMEOSTATIC)
+    (tok: bytes) -> (bool, int):
+        return parse_i64_bytes(tok)
+
+dec handle_configure:
+    (st: SessionState, w_mode: bytes, w_span: bytes, w_cap: bytes, w_pol: bytes) -> SessionState:
+        let (ok1, mode) = parse_mode_tok(w_mode)
+        let (ok2, span) = parse_i64_bytes(w_span)
+        let (ok3, cap) = parse_i64_bytes(w_cap)
+        let (ok4, pol) = parse_policy_tok(w_pol)
+        let parsed = (((ok1 and ok2) and ok3) and ok4)
+        let (ok_cfg, fresh) = select(parsed, routed_try_configure(mode, span, cap, pol), (false, st.net))
+        return reply_ints(st, ok_cfg, routed_inspect(fresh), fresh, b"ERR invalid_configure\n")
+
+dec handle_route_get:
+    (st: SessionState, w_key: bytes) -> SessionState:
+        let (ok_k, key) = parse_i64_bytes(w_key)
+        let vals = select(ok_k, routed_get_key(st.net, key), [])
+        return reply_ints(st, ok_k, vals, st.net, b"ERR route_get_expects_integer\n")
+
+dec handle_route_graph_page:
+    (st: SessionState, w_off: bytes, w_lim: bytes) -> SessionState:
+        let (ok1, off) = parse_i64_bytes(w_off)
+        let (ok2, lim) = parse_i64_bytes(w_lim)
+        let (ok_p, vals) = select((ok1 and ok2), routed_graph_page(st.net, off, lim), (false, []))
+        return reply_ints(st, ok_p, vals, st.net, b"ERR invalid_graph_page\n")
+
+dec handle_probe_route:
+    (st: SessionState, w_d: bytes, w_dst: bytes) -> SessionState:
+        let (ok1, d) = parse_i64_bytes(w_d)
+        let (ok2, dst) = parse_i64_bytes(w_dst)
+        let (ok_p, vals) = select((ok1 and ok2), routed_probe_route(st.net, d, dst), (false, []))
+        return reply_ints(st, ok_p, vals, st.net, b"ERR invalid_probe_route\n")
+
+dec handle_probe_contact:
+    (st: SessionState, w_cell: bytes) -> SessionState:
+        let (ok1, cell) = parse_i64_bytes(w_cell)
+        let (ok_p, vals) = select(ok1, routed_probe_contact(st.net, cell), (false, []))
+        return reply_ints(st, ok_p, vals, st.net, b"ERR invalid_probe_contact\n")
+
+dec handle_probe_contact_horizon:
+    (st: SessionState, w_cell: bytes, w_steps: bytes) -> SessionState:
+        let (ok1, cell) = parse_i64_bytes(w_cell)
+        let (ok2, steps) = parse_i64_bytes(w_steps)
+        let (ok_p, vals) = select((ok1 and ok2), routed_probe_contact_horizon(st.net, cell, steps), (false, []))
+        return reply_ints(st, ok_p, vals, st.net, b"ERR invalid_probe_contact_horizon\n")
+
+dec handle_probe_eligibility:
+    (st: SessionState, w_key: bytes) -> SessionState:
+        let (ok1, key) = parse_i64_bytes(w_key)
+        let (ok_p, vals) = select(ok1, routed_probe_eligibility(st.net, key), (false, []))
+        return reply_ints(st, ok_p, vals, st.net, b"ERR invalid_probe_eligibility\n")
+
+dec handle_rest_probe:
+    (st: SessionState, w_seat: bytes) -> SessionState:
+        let (ok1, seat) = parse_i64_bytes(w_seat)
+        let (ok_p, vals) = select(ok1, routed_rest_probe(st.net, seat), (false, []))
+        return reply_ints(st, ok_p, vals, st.net, b"ERR invalid_rest_probe\n")
+
+dec handle_rest:
+    (st: SessionState, w_seat: bytes) -> SessionState:
+        let (ok1, seat) = parse_i64_bytes(w_seat)
+        let (ok_r, nxt) = select(ok1, routed_try_rest(st.net, seat), (false, st.net))
+        return reply_ints(st, ok_r, routed_inspect(nxt), nxt, b"ERR rest_not_admissible\n")
+
+dec handle_eval_path:
+    (st: SessionState, w_csv: bytes) -> SessionState:
+        let (ok_c, moves) = parse_i64_csv(w_csv, 9)
+        let (ok_e, vals) = select(ok_c, routed_eval_path(st.net, moves), (false, []))
+        return reply_ints(st, ok_e, vals, st.net, b"ERR invalid_eval_path\n")
+
+dec handle_play_game:
+    (st: SessionState, w_csv: bytes, auto_next: bool) -> SessionState:
+        let (ok_c, moves) = parse_i64_csv(w_csv, 9)
+        let (ok_s, after_game) = select((ok_c and (len(moves) > 0)), routed_play_sequence(st.net, moves), (false, st.net))
+        return finish_play_game(ok_s, auto_next, st, after_game)
+
+dec finish_play_game:
+    (false: bool, _: bool, st: SessionState, _: RoutedNet) -> SessionState:
+        return reply_ints(st, false, [], st.net, b"ERR illegal_game_sequence\n")
+    (true: bool, false: bool, st: SessionState, after_game: RoutedNet) -> SessionState:
+        return reply_ints(st, true, routed_inspect(after_game), after_game, b"ERR illegal_game_sequence\n")
+    (true: bool, true: bool, st: SessionState, after_game: RoutedNet) -> SessionState:
+        let (ok_n, nxt) = routed_try_next(after_game)
+        return reply_ints(st, ok_n, routed_inspect(nxt), nxt, b"ERR game_not_terminal\n")
+
+dec dispatch_command:
+    (st: SessionState, words: [bytes]) where (words == [b"quit"]) -> SessionState:
+        let _w = write_stream_bytes(b"/net/bus", b"BYE\n")
+        return SessionState(false, true, (st.turns + 1), st.net)
+    (st: SessionState, words: [bytes]) where (words == [b"status"]) -> SessionState:
+        let _w = write_stream_bytes(b"/net/bus", format_ok_ints(routed_status(st.net)))
+        return SessionState(true, false, (st.turns + 1), st.net)
+    (st: SessionState, words: [bytes]) where (words == [b"move"]) -> SessionState:
+        let (ok, cand) = routed_try_move(st.net)
+        return reply_transition(st, ok, cand, true, b"ERR game_not_active\n")
+    (st: SessionState, words: [bytes]) where (words == [b"next"]) -> SessionState:
+        let (ok, cand) = routed_try_next(st.net)
+        return reply_transition(st, ok, cand, true, b"ERR game_still_active\n")
+    (st: SessionState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"play")) -> SessionState:
+        return handle_play_or_peek(st, words[1], true)
+    (st: SessionState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"peek")) -> SessionState:
+        return handle_play_or_peek(st, words[1], false)
+    (st: SessionState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"peek_inspect")) -> SessionState:
+        return handle_peek_inspect(st, words[1])
+    (st: SessionState, words: [bytes]) where ((len(words) == 5) and (words[0] == b"configure")) -> SessionState:
+        return handle_configure(st, words[1], words[2], words[3], words[4])
+    (st: SessionState, words: [bytes]) where (words == [b"route_inspect"]) -> SessionState:
+        return reply_ints(st, true, routed_inspect(st.net), st.net, b"ERR\n")
+    (st: SessionState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"route_get")) -> SessionState:
+        return handle_route_get(st, words[1])
+    (st: SessionState, words: [bytes]) where (words == [b"route_graph"]) -> SessionState:
+        let (ok_g, vals) = routed_graph_page(st.net, 0, 0)
+        return reply_ints(st, ok_g, vals, st.net, b"ERR graph_failed\n")
+    (st: SessionState, words: [bytes]) where ((len(words) == 3) and (words[0] == b"route_graph_page")) -> SessionState:
+        return handle_route_graph_page(st, words[1], words[2])
+    (st: SessionState, words: [bytes]) where ((len(words) == 3) and (words[0] == b"probe_route")) -> SessionState:
+        return handle_probe_route(st, words[1], words[2])
+    (st: SessionState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"probe_contact")) -> SessionState:
+        return handle_probe_contact(st, words[1])
+    (st: SessionState, words: [bytes]) where ((len(words) == 3) and (words[0] == b"probe_contact_horizon")) -> SessionState:
+        return handle_probe_contact_horizon(st, words[1], words[2])
+    (st: SessionState, words: [bytes]) where (words == [b"probe_bank"]) -> SessionState:
+        let (ok_b, vals) = routed_probe_bank(st.net)
+        return reply_ints(st, ok_b, vals, st.net, b"ERR invalid_probe_bank\n")
+    (st: SessionState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"probe_eligibility")) -> SessionState:
+        return handle_probe_eligibility(st, words[1])
+    (st: SessionState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"rest_probe")) -> SessionState:
+        return handle_rest_probe(st, words[1])
+    (st: SessionState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"rest")) -> SessionState:
+        return handle_rest(st, words[1])
+    (st: SessionState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"eval_path")) -> SessionState:
+        return handle_eval_path(st, words[1])
+    (st: SessionState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"play_game")) -> SessionState:
+        return handle_play_game(st, words[1], false)
+    (st: SessionState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"play_game_next")) -> SessionState:
+        return handle_play_game(st, words[1], true)
+    (st: SessionState, _: [bytes]) -> SessionState:
+        let _w = write_stream_bytes(b"/net/bus", b"ERR expected_status_move_next_play_peek_or_quit\n")
+        return SessionState(true, false, (st.turns + 1), st.net)
+
+dec handle_overflow:
+    (st: SessionState, reason: bytes) -> SessionState:
+        let _w = write_stream_bytes(b"/net/bus", concat_bytes(b"ERR ", concat_bytes(reason, b"\n")))
+        return SessionState(true, false, (st.turns + 1), st.net)
+
+dec step_client:
+    (st: SessionState) where not st.active -> SessionState:
+        return st
+    (st: SessionState) -> SessionState:
+        let (status, line) = read_stream_line(b"/net/bus", 16384)
+        return select((status == 0t), SessionState(false, st.quit_requested, st.turns, st.net), select((status == -1t), handle_overflow(st, line), dispatch_command(st, split_ascii_words(line))))
+
+struct ServerState:
+    listening: bool
+    keep_alive: bool
+    clients_served: int
+    net: RoutedNet
+
+dec step_server:
+    (srv: ServerState) where not srv.listening -> ServerState:
+        return srv
+    (srv: ServerState) -> ServerState:
+        let connected = accept_stream(b"/net/bus")
+        return select(not connected, ServerState(false, srv.keep_alive, srv.clients_served, srv.net), serve_accepted_client(srv))
+
+dec serve_accepted_client:
+    (srv: ServerState) -> ServerState:
+        let fin = settle(SessionState(true, false, 0, srv.net), 2000000, step_client)
+        let keep = (srv.keep_alive and not fin.quit_requested)
+        return ServerState(keep, srv.keep_alive, (srv.clients_served + 1), fin.net)
+
+dec main:
+    () -> ():
+        let args = cli_args()
+        let keep_alive = contains(args, b"--keep-alive")
+        let _fin = settle(ServerState(true, keep_alive, 0, routed_init_flat()), 10000, step_server)

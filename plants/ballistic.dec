@@ -1,0 +1,47 @@
+use aod::core:
+    abs, fold, range_seq, select
+
+use stdlib::aod::net:
+    DuonicBoundaryFrame, DuonicPulse, OperativeNet, operative_net_init, step_operative_net
+
+struct RangeAcc:
+    net: OperativeNet
+    total_hits: int
+    late_hits: int
+    changed_shots: int
+
+dec target_for_shot:
+    (shot: int) -> int:
+        let m = (shot % 3)
+        return select((m == 0), 4, select((m == 1), 8, 12))
+
+dec landing_for_motor:
+    (motor: int) -> int:
+        return ((motor + 1) * 4)
+
+dec step_shot:
+    (acc: RangeAcc, shot: int) -> RangeAcc:
+        let target_x = target_for_shot(shot)
+        let aim_pulse = DuonicPulse(target_x, 1t, 3, target_x, 12, 1/3r)
+        let (net_aimed, mf) = step_operative_net(acc.net, DuonicBoundaryFrame([aim_pulse], [true, true, true, true], 0, 0, 0t))
+        let land_x = landing_for_motor(mf.selected_motor)
+        let err = abs((land_x - target_x))
+        let hit = (err == 0)
+        let y_trav = select(hit, 2, 0)
+        let ret_pulse = DuonicPulse(target_x, select(hit, 1t, -1t), 3, err, 0, 1/3r)
+        let (net_after, _) = step_operative_net(net_aimed, DuonicBoundaryFrame([ret_pulse], [false, false, false, false], mf.action_id, y_trav, 0t))
+        let hit_inc = select(hit, 1, 0)
+        let late_inc = select(((shot >= 9) and hit), 1, 0)
+        return RangeAcc(net_after, (acc.total_hits + hit_inc), (acc.late_hits + late_inc), (acc.changed_shots + select(mf.changed_by_carriage, 1, 0)))
+
+dec main:
+    () -> int:
+        let init_net = operative_net_init(0, 4, 3, 1, 32, true)
+        let fin = fold(range_seq(0, 18), RangeAcc(init_net, 0, 0, 0), step_shot)
+        assert (fin.late_hits == 9)
+        assert (fin.changed_shots > 0)
+        emit fin.total_hits
+        emit fin.late_hits
+        emit fin.changed_shots
+        emit fin.net.x.cut
+        return 0

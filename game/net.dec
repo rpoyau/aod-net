@@ -1,0 +1,151 @@
+use aod::core:
+    fold, int, push, range_seq, ratio, select, set_at, t1
+
+use board:
+    blank_board, board_admissible_mask, board_step_cell
+
+use stdlib::aod::net:
+    CrossReturnReceipt, MotorDecision, MotorSlot, measure_cross_return, select_motor_contact
+
+struct Receipt:
+    cut: int
+    board: [t1]
+    pulse: t1
+    contacts: [CrossReturnReceipt]
+
+struct ContactLearner:
+    receipt: Receipt
+    totals: [int]
+
+struct Net:
+    completed: int
+    ply: int
+    side: t1
+    outcome: int
+    last: int
+    board: [t1]
+    cut: int
+    self_net: ContactLearner
+
+struct ContactScan:
+    marks: [t1]
+    pulse: t1
+    contacts: [CrossReturnReceipt]
+
+dec measure_cell:
+    (scan: ContactScan, i: int) -> ContactScan:
+        let c = measure_cross_return(scan.marks[i], scan.pulse)
+        return ContactScan(scan.marks, scan.pulse, set_at(scan.contacts, i, c))
+
+dec make_receipt:
+    (cut: int, marks: [t1], pulse: t1) -> Receipt:
+        let z = CrossReturnReceipt(0, 0, 0, 0, 0)
+        let initial = [z, z, z, z, z, z, z, z, z]
+        let scan = fold(range_seq(0, 9), ContactScan(marks, pulse, initial), measure_cell)
+        return Receipt(cut, marks, pulse, scan.contacts)
+
+struct CarryScan:
+    receipt: Receipt
+    totals: [int]
+
+dec add_terminal_contact:
+    (s: CarryScan, i: int) -> CarryScan:
+        let total = (s.totals[i] + s.receipt.contacts[i].residual)
+        return CarryScan(s.receipt, set_at(s.totals, i, total))
+
+dec learner_init:
+    () -> ContactLearner:
+        return ContactLearner(make_receipt(-1, blank_board(), 0t), [0, 0, 0, 0, 0, 0, 0, 0, 0])
+
+dec learner_commit_cut:
+    (ln: ContactLearner, cut: int, marks: [t1], pulse: t1) -> ContactLearner:
+        let receipt = make_receipt(cut, marks, pulse)
+        let carry = fold(range_seq(0, 9), CarryScan(receipt, ln.totals), add_terminal_contact)
+        return ContactLearner(receipt, carry.totals)
+
+struct LearnerSlotAcc:
+    admissible: [bool]
+    totals: [int]
+    slots: [MotorSlot]
+
+dec append_learner_slot:
+    (acc: LearnerSlotAcc, i: int) -> LearnerSlotAcc:
+        let slot = MotorSlot(i, acc.admissible[i], 1, ratio(acc.totals[i], 1))
+        return LearnerSlotAcc(acc.admissible, acc.totals, push(acc.slots, slot))
+
+dec learner_decide:
+    (ln: ContactLearner, admissible: [bool]) -> MotorDecision:
+        let empty_slots: [MotorSlot] = []
+        let built = fold(range_seq(0, 9), LearnerSlotAcc(admissible, ln.totals, empty_slots), append_learner_slot)
+        return select_motor_contact(built.slots, 1/1r, 1/1r)
+
+dec net_init:
+    () -> Net:
+        return Net(0, 0, 1t, 2, -1, blank_board(), 0, learner_init())
+
+dec motor_decision:
+    (n: Net) -> MotorDecision:
+        assert select((n.outcome == 2), (n.self_net.receipt.cut < n.cut), (n.self_net.receipt.cut <= n.cut))
+        return learner_decide(n.self_net, board_admissible_mask(n.outcome, n.board))
+
+dec motor:
+    (n: Net, _: int) where (n.outcome != 2) -> int:
+        return -1
+    (n: Net, 0: int) -> int:
+        return motor_decision(n).removed_slot
+    (n: Net, _: int) -> int:
+        return motor_decision(n).selected_slot
+
+dec commit_board:
+    (n: Net, 2: int, board: [t1], cell: int) -> Net:
+        return Net(n.completed, (n.ply + 1), -n.side, 2, cell, board, (n.cut + 1), n.self_net)
+    (n: Net, outcome: int, board: [t1], cell: int) -> Net:
+        let next_ln = learner_commit_cut(n.self_net, (n.cut + 1), board, t1(outcome))
+        return Net((n.completed + 1), (n.ply + 1), -n.side, outcome, cell, board, (n.cut + 1), next_ln)
+
+dec net_try_input:
+    (n: Net, cell: int) -> (bool, Net):
+        let (ok, next_board, next_outcome) = board_step_cell(n.outcome, n.ply, n.side, n.board, cell)
+        return select(ok, (true, commit_board(n, next_outcome, next_board, cell)), (false, n))
+
+dec net_input:
+    (n: Net, cell: int) -> Net:
+        let (ok, after) = net_try_input(n, cell)
+        assert ok
+        return after
+
+dec net_try_move:
+    (n: Net) -> (bool, Net):
+        return select((n.outcome == 2), net_try_input(n, motor(n, 1)), (false, n))
+
+dec net_move:
+    (n: Net) -> Net:
+        let (ok, after) = net_try_move(n)
+        assert ok
+        return after
+
+dec net_try_next:
+    (n: Net) -> (bool, Net):
+        return select((n.outcome != 2), (true, Net(n.completed, 0, 1t, 2, -1, blank_board(), (n.cut + 1), n.self_net)), (false, n))
+
+dec net_next:
+    (n: Net) -> Net:
+        let (ok, after) = net_try_next(n)
+        assert ok
+        return after
+
+dec net_status:
+    (n: Net) -> [int]:
+        let t = n.self_net.totals
+        let r = n.self_net.receipt
+        let c = r.contacts
+        let b = n.board
+        let a = r.board
+        let dec_m = motor_decision(n)
+        assert (dec_m.selected_slot == dec_m.restored_slot)
+        return [n.completed, n.ply, int(n.side), n.outcome, n.last, dec_m.selected_slot, dec_m.removed_slot, dec_m.restored_slot, int(b[0]), int(b[1]), int(b[2]), int(b[3]), int(b[4]), int(b[5]), int(b[6]), int(b[7]), int(b[8]), c[0].residual, c[1].residual, c[2].residual, c[3].residual, c[4].residual, c[5].residual, c[6].residual, c[7].residual, c[8].residual, r.cut, n.cut, int(a[0]), int(a[1]), int(a[2]), int(a[3]), int(a[4]), int(a[5]), int(a[6]), int(a[7]), int(a[8]), int(r.pulse), c[0].isolated_mark, c[1].isolated_mark, c[2].isolated_mark, c[3].isolated_mark, c[4].isolated_mark, c[5].isolated_mark, c[6].isolated_mark, c[7].isolated_mark, c[8].isolated_mark, c[0].isolated_pulse, c[1].isolated_pulse, c[2].isolated_pulse, c[3].isolated_pulse, c[4].isolated_pulse, c[5].isolated_pulse, c[6].isolated_pulse, c[7].isolated_pulse, c[8].isolated_pulse, c[0].joint_return, c[1].joint_return, c[2].joint_return, c[3].joint_return, c[4].joint_return, c[5].joint_return, c[6].joint_return, c[7].joint_return, c[8].joint_return, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8]]
+
+dec main:
+    () -> int:
+        emit net_status(net_init())
+        return 0

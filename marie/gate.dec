@@ -1,0 +1,41 @@
+use aod::core::select
+
+use net:
+    Net, net_init, net_name, net_observe, net_query, net_stats, net_trace, net_try_name, net_try_observe, net_try_query
+
+dec door_priority:
+    (9: int) -> int:
+        return 1
+    (2: int) -> int:
+        return 0
+    (label: int) -> int:
+        assert ((label >= -2) and (label < 2))
+        return 2
+
+dec net_try_door:
+    (n: Net, cue: int, left: int, right: int, mode: int) -> (bool, [int]):
+        let distinct = (left != right)
+        let (ok_l, left_reading) = select(distinct, net_try_query(n, cue, left, mode), (false, [0]))
+        let (ok_r, right_reading) = select(ok_l, net_try_query(n, cue, right, mode), (false, [0]))
+        let fallback: [int] = []
+        return select(ok_r, eval_door_pair(left, right, left_reading, right_reading), (false, fallback))
+
+dec eval_door_pair:
+    (left: int, right: int, left_reading: [int], right_reading: [int]) -> (bool, [int]):
+        let a = left_reading[0]
+        let b = right_reading[0]
+        let contact = select((door_priority(a) >= door_priority(b)), left, right)
+        return (true, [contact, a, b])
+
+dec net_door:
+    (n: Net, cue: int, left: int, right: int, mode: int) -> [int]:
+        let (ok, res) = net_try_door(n, cue, left, right, mode)
+        assert ok
+        return res
+
+dec main:
+    () -> int:
+        assert (door_priority(-2) == door_priority(1))
+        assert (door_priority(1) > door_priority(9))
+        assert (door_priority(9) > door_priority(2))
+        return 0

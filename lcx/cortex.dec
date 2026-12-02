@@ -1,0 +1,276 @@
+use aod::core:
+    contains, fold, len, push, range_seq, select
+
+use stdlib::aod::net:
+    DuonicBoundaryFrame, DuonicPulse, OperativeNet, RetainedRelation, extract_source_relations, operative_net_init, remove_source_relations, restore_source_relations, retained_relation_count, step_operative_net, try_restore_source_relations, try_step_operative_net
+
+const TASK_MOTOR_CAP: int = 100
+
+const SPEECH_MOTOR_CAP: int = 6
+
+const TOK_SILENCE: int = 0
+
+const TOK_ME: int = 1
+
+const TOK_PARTNER: int = 2
+
+const TOK_UNKNOWN: int = 3
+
+const TOK_MATCHED: int = 4
+
+const TOK_SLIPPED: int = 5
+
+const PROMPT_WHO_CHOSE: int = 1
+
+const PROMPT_WHO_FELT: int = 2
+
+const PROMPT_DID_SLIP: int = 3
+
+const PROMPT_WHO_INTENDED: int = 4
+
+struct StagedIntention:
+    action_id: int
+    issue_cut: int
+    intended_locus: int
+
+struct ObservedTurnEvent:
+    external_actor_tag: int
+    efference_matched: bool
+    intended_locus: int
+    realized_locus: int
+    agency_observable: bool
+    somatic_observable: bool
+    somatic_present: bool
+    peer_present: bool
+    locus_observable: bool
+
+struct LcxAgent:
+    self_id: int
+    task_net: OperativeNet
+    speech_net: OperativeNet
+    has_staged: bool
+    staged: StagedIntention
+    has_last_event: bool
+    last_event: ObservedTurnEvent
+    first_utterance_recorded: bool
+    first_utterance_token: int
+    first_utterance_cut: int
+
+struct PreActAnnouncement:
+    action_id: int
+    who_token: int
+    intended_locus: int
+    task_changed_by_carriage: bool
+    speech_changed_by_carriage: bool
+
+struct BoundaryTransition:
+    external_actor_tag: int
+    ancestor_action_id: int
+    realized_locus: int
+    task_pulse: DuonicPulse
+    task_traversals: int
+    task_outer_close: t1
+    agency_observable: bool
+    somatic_observable: bool
+    somatic_present: bool
+    peer_present: bool
+    locus_observable: bool
+
+struct SpeechReply:
+    prompt_id: int
+    source_lineage: int
+    token_id: int
+    removed_token_id: int
+    restored_token_id: int
+    changed_by_carriage: bool
+    speech_action_id: int
+    intended_locus: int
+    realized_locus: int
+
+dec empty_staged_intention:
+    () -> StagedIntention:
+        return StagedIntention(0, -1, -1)
+
+dec empty_observed_event:
+    () -> ObservedTurnEvent:
+        return ObservedTurnEvent(0, false, -1, -1, false, false, false, false, false)
+
+dec empty_speech_reply:
+    () -> SpeechReply:
+        return SpeechReply(0, 0, 0, 0, 0, false, 0, -1, -1)
+
+dec speech_all_open:
+    () -> [bool]:
+        return [true, true, true, true, true, true]
+
+dec speech_all_closed:
+    () -> [bool]:
+        return [false, false, false, false, false, false]
+
+dec append_false_100:
+    (acc: [bool], _: int) -> [bool]:
+        return push(acc, false)
+
+dec task_all_closed_100:
+    () -> [bool]:
+        let init_b: [bool] = []
+        return fold(range_seq(0, TASK_MOTOR_CAP), init_b, append_false_100)
+
+struct MaskFromIndicesAcc:
+    allowed: [int]
+    out: [bool]
+
+dec mask_index_step:
+    (acc: MaskFromIndicesAcc, idx: int) -> MaskFromIndicesAcc:
+        return MaskFromIndicesAcc(acc.allowed, push(acc.out, contains(acc.allowed, idx)))
+
+dec admissible_mask_100:
+    (allowed_loci: [int]) -> [bool]:
+        let init_b: [bool] = []
+        let fin = fold(range_seq(0, TASK_MOTOR_CAP), MaskFromIndicesAcc(allowed_loci, init_b), mask_index_step)
+        return fin.out
+
+dec lcx_agent_init:
+    (self_id: int, task_max_relations: int, speech_max_relations: int) -> LcxAgent:
+        let t_net = operative_net_init(self_id, TASK_MOTOR_CAP, 3, 5, task_max_relations, true)
+        let s_net = operative_net_init(self_id, SPEECH_MOTOR_CAP, 3, 5, speech_max_relations, true)
+        return LcxAgent(self_id, t_net, s_net, false, empty_staged_intention(), false, empty_observed_event(), false, 0, -1)
+
+dec record_first_utterance:
+    (agent: LcxAgent, token_id: int, cut_at: int) -> (bool, int, int):
+        let should_record = (not agent.first_utterance_recorded and (token_id != TOK_SILENCE))
+        let rec_flag = (agent.first_utterance_recorded or should_record)
+        let rec_tok = select(should_record, token_id, agent.first_utterance_token)
+        let rec_cut = select(should_record, cut_at, agent.first_utterance_cut)
+        return (rec_flag, rec_tok, rec_cut)
+
+dec resolve_prompt_lineage:
+    (agent: LcxAgent, 1: int) -> int:
+        let ev = agent.last_event
+        return select(not ev.agency_observable, 103, select(ev.efference_matched, 101, 102))
+    (agent: LcxAgent, 2: int) -> int:
+        let ev = agent.last_event
+        let unambig = (ev.somatic_observable and (ev.somatic_present != ev.peer_present))
+        return select(not unambig, 203, select(ev.somatic_present, 201, 202))
+    (agent: LcxAgent, 3: int) -> int:
+        let ev = agent.last_event
+        let can_compare = ((ev.efference_matched and ev.locus_observable) and (ev.intended_locus >= 0))
+        return select(not can_compare, 303, select((ev.realized_locus == ev.intended_locus), 301, 302))
+    (agent: LcxAgent, _: int) -> int:
+        return select(agent.has_staged, 401, 402)
+
+dec flush_neutral_speech_echo:
+    (s_net: OperativeNet, echo_id: int, src_id: int) where (echo_id == 0) -> OperativeNet:
+        return s_net
+    (s_net: OperativeNet, echo_id: int, src_id: int) -> OperativeNet:
+        let (after, _) = step_operative_net(s_net, DuonicBoundaryFrame([DuonicPulse(src_id, 0t, 3, 0, 5, 0/1r)], speech_all_closed(), echo_id, 1, 0t))
+        return after
+
+dec lcx_propose_move:
+    (agent: LcxAgent, task_pulses: [DuonicPulse], admissible_100: [bool]) -> (bool, LcxAgent, PreActAnnouncement):
+        let valid = ((not agent.has_staged and not agent.speech_net.mc.has_pending) and (len(admissible_100) == TASK_MOTOR_CAP))
+        return select(valid, apply_propose_move(agent, task_pulses, admissible_100), (false, agent, PreActAnnouncement(0, 0, -1, false, false)))
+
+dec apply_propose_move:
+    (agent: LcxAgent, task_pulses: [DuonicPulse], admissible_100: [bool]) -> (bool, LcxAgent, PreActAnnouncement):
+        let (ok_t, next_task, mf_t) = try_step_operative_net(agent.task_net, DuonicBoundaryFrame(task_pulses, admissible_100, 0, 0, 0t))
+        let can_act = (ok_t and (mf_t.selected_motor >= 0))
+        return select(can_act, finish_propose_move(agent, next_task, mf_t.action_id, mf_t.cut, mf_t.selected_motor, mf_t.changed_by_carriage), (false, agent, PreActAnnouncement(0, 0, -1, false, false)))
+
+dec finish_propose_move:
+    (agent: LcxAgent, next_task: OperativeNet, act_id: int, issue_cut: int, locus: int, task_changed: bool) -> (bool, LcxAgent, PreActAnnouncement):
+        let staged = StagedIntention(act_id, issue_cut, locus)
+        let (s_step, mf_s) = step_operative_net(agent.speech_net, DuonicBoundaryFrame([DuonicPulse(401, 1t, 3, 2, 5, 1/2r)], speech_all_open(), 0, 0, 0t))
+        let s_flushed = flush_neutral_speech_echo(s_step, mf_s.action_id, 401)
+        let (rec_f, rec_t, rec_c) = record_first_utterance(agent, mf_s.selected_motor, mf_s.cut)
+        let next_agent = LcxAgent(agent.self_id, next_task, s_flushed, true, staged, agent.has_last_event, agent.last_event, rec_f, rec_t, rec_c)
+        return (true, next_agent, PreActAnnouncement(act_id, mf_s.selected_motor, locus, task_changed, mf_s.changed_by_carriage))
+
+dec flush_abandoned_task_action:
+    (false: bool, t_net: OperativeNet, _: int) -> OperativeNet:
+        return t_net
+    (true: bool, t_net: OperativeNet, act_id: int) -> OperativeNet:
+        let (after, _) = step_operative_net(t_net, DuonicBoundaryFrame([DuonicPulse(0, 0t, 3, 0, 5, 0/1r)], task_all_closed_100(), act_id, 1, 0t))
+        return after
+
+dec lcx_observe_transition:
+    (agent: LcxAgent, tr: BoundaryTransition) -> (bool, LcxAgent):
+        let locus_ok = ((tr.realized_locus >= 0) and (tr.realized_locus < TASK_MOTOR_CAP))
+        let speech_clean = not agent.speech_net.mc.has_pending
+        let ancestry_ok = select((tr.ancestor_action_id == 0), true, (agent.has_staged and (tr.ancestor_action_id == agent.staged.action_id)))
+        let ok = ((locus_ok and speech_clean) and ancestry_ok)
+        return select(ok, apply_observe_transition(agent, tr), (false, agent))
+
+dec apply_observe_transition:
+    (agent: LcxAgent, tr: BoundaryTransition) -> (bool, LcxAgent):
+        let eff_match = (tr.ancestor_action_id > 0)
+        let t_net_ready = flush_abandoned_task_action((not eff_match and agent.has_staged), agent.task_net, agent.staged.action_id)
+        let (ok_t, t_net_after) = apply_task_return_if_self(eff_match, t_net_ready, tr)
+        let intended = select(eff_match, agent.staged.intended_locus, -1)
+        let realized = select(tr.locus_observable, tr.realized_locus, -1)
+        let obs = ObservedTurnEvent(tr.external_actor_tag, eff_match, intended, realized, tr.agency_observable, tr.somatic_observable, tr.somatic_present, tr.peer_present, tr.locus_observable)
+        let next_agent = LcxAgent(agent.self_id, t_net_after, agent.speech_net, false, empty_staged_intention(), true, obs, agent.first_utterance_recorded, agent.first_utterance_token, agent.first_utterance_cut)
+        return (ok_t, select(ok_t, next_agent, agent))
+
+dec apply_task_return_if_self:
+    (false: bool, t_net: OperativeNet, _: BoundaryTransition) -> (bool, OperativeNet):
+        return (true, t_net)
+    (true: bool, t_net: OperativeNet, tr: BoundaryTransition) -> (bool, OperativeNet):
+        let (ok, after, _) = try_step_operative_net(t_net, DuonicBoundaryFrame([tr.task_pulse], task_all_closed_100(), tr.ancestor_action_id, tr.task_traversals, tr.task_outer_close))
+        return (ok, after)
+
+dec lcx_interrogate_trainable:
+    (agent: LcxAgent, prompt_id: int) -> (bool, LcxAgent, SpeechReply):
+        let prompt_ok = ((prompt_id >= 1) and (prompt_id <= 4))
+        let event_ok = select((prompt_id == PROMPT_WHO_INTENDED), true, agent.has_last_event)
+        let ready = ((prompt_ok and event_ok) and not agent.speech_net.mc.has_pending)
+        return select(ready, run_interrogate_step(agent, prompt_id, false), (false, agent, empty_speech_reply()))
+
+dec lcx_interrogate_frozen:
+    (agent: LcxAgent, prompt_id: int) -> (bool, LcxAgent, SpeechReply):
+        let prompt_ok = ((prompt_id >= 1) and (prompt_id <= 4))
+        let event_ok = select((prompt_id == PROMPT_WHO_INTENDED), true, agent.has_last_event)
+        let ready = ((prompt_ok and event_ok) and not agent.speech_net.mc.has_pending)
+        return select(ready, run_interrogate_step(agent, prompt_id, true), (false, agent, empty_speech_reply()))
+
+dec run_interrogate_step:
+    (agent: LcxAgent, prompt_id: int, freeze_after: bool) -> (bool, LcxAgent, SpeechReply):
+        let src_id = resolve_prompt_lineage(agent, prompt_id)
+        let (s_step, mf) = step_operative_net(agent.speech_net, DuonicBoundaryFrame([DuonicPulse(src_id, 1t, 3, 2, 5, 1/2r)], speech_all_open(), 0, 0, 0t))
+        let s_next = select(freeze_after, flush_neutral_speech_echo(s_step, mf.action_id, src_id), s_step)
+        let (rec_f, rec_t, rec_c) = record_first_utterance(agent, mf.selected_motor, mf.cut)
+        let int_loc = select((prompt_id == PROMPT_WHO_INTENDED), select(agent.has_staged, agent.staged.intended_locus, -1), agent.last_event.intended_locus)
+        let real_loc = select((prompt_id == PROMPT_WHO_INTENDED), -1, agent.last_event.realized_locus)
+        let out_act_id = select(freeze_after, 0, mf.action_id)
+        let reply = SpeechReply(prompt_id, src_id, mf.selected_motor, mf.removed_motor, mf.restored_motor, mf.changed_by_carriage, out_act_id, int_loc, real_loc)
+        let next_agent = LcxAgent(agent.self_id, agent.task_net, s_next, agent.has_staged, agent.staged, agent.has_last_event, agent.last_event, rec_f, rec_t, rec_c)
+        return (true, next_agent, reply)
+
+dec lcx_teach_speech:
+    (agent: LcxAgent, speech_action_id: int, certified_traversals: int) -> (bool, LcxAgent):
+        let (ok, s_after, _) = try_step_operative_net(agent.speech_net, DuonicBoundaryFrame([DuonicPulse(0, 0t, 3, 0, 5, 0/1r)], speech_all_closed(), speech_action_id, certified_traversals, 0t))
+        let next_agent = LcxAgent(agent.self_id, agent.task_net, s_after, agent.has_staged, agent.staged, agent.has_last_event, agent.last_event, agent.first_utterance_recorded, agent.first_utterance_token, agent.first_utterance_cut)
+        return (ok, select(ok, next_agent, agent))
+
+dec lcx_speech_relation_count:
+    (agent: LcxAgent) -> int:
+        return retained_relation_count(agent.speech_net)
+
+dec lcx_extract_speech_source:
+    (agent: LcxAgent, source_i: int) -> [RetainedRelation]:
+        return extract_source_relations(agent.speech_net, source_i)
+
+dec lcx_remove_speech_source:
+    (agent: LcxAgent, source_i: int) -> LcxAgent:
+        return LcxAgent(agent.self_id, agent.task_net, remove_source_relations(agent.speech_net, source_i), agent.has_staged, agent.staged, agent.has_last_event, agent.last_event, agent.first_utterance_recorded, agent.first_utterance_token, agent.first_utterance_cut)
+
+dec lcx_try_restore_speech_source:
+    (agent: LcxAgent, saved: [RetainedRelation]) -> (bool, LcxAgent):
+        let (ok, s_rest) = try_restore_source_relations(agent.speech_net, saved)
+        return (ok, select(ok, LcxAgent(agent.self_id, agent.task_net, s_rest, agent.has_staged, agent.staged, agent.has_last_event, agent.last_event, agent.first_utterance_recorded, agent.first_utterance_token, agent.first_utterance_cut), agent))
+
+dec lcx_restore_speech_source:
+    (agent: LcxAgent, saved: [RetainedRelation]) -> LcxAgent:
+        let (ok, after) = lcx_try_restore_speech_source(agent, saved)
+        assert ok
+        return after

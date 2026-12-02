@@ -1,0 +1,91 @@
+use aod::core:
+    fold, len, range_seq
+
+use net::net_status
+
+use routed:
+    MODE_FLAT, MODE_PAIR, MODE_RECURSIVE, POLICY_COMPAT, POLICY_HOMEOSTATIC, RoutedNet, routed_get_key, routed_init, routed_init_flat, routed_inspect, routed_play_sequence, routed_probe_bank, routed_probe_contact, routed_probe_contact_horizon, routed_probe_eligibility, routed_probe_route, routed_rest_probe, routed_status, routed_try_input, routed_try_move, routed_try_next, routed_try_rest
+
+use stdlib::aod::net::shard_int_len
+
+dec self_move_step:
+    (s: RoutedNet, _: int) -> RoutedNet:
+        let (ok, nxt) = routed_try_move(s)
+        assert ok
+        return nxt
+
+dec play_loss_and_next:
+    (s: RoutedNet, _: int) -> RoutedNet:
+        let (ok_g, after_g) = routed_play_sequence(s, [0, 3, 1, 4, 8, 5])
+        assert ok_g
+        let (ok_n, nxt) = routed_try_next(after_g)
+        assert ok_n
+        return nxt
+
+dec main:
+    () -> int:
+        let s0 = routed_init(MODE_RECURSIVE, 9, 1, POLICY_COMPAT)
+        let (ok_pre, before) = routed_play_sequence(s0, [0, 3, 1, 4])
+        assert ok_pre
+        assert (((before.board.ply == 4) and (before.board.cut == 4)) and (shard_int_len(before.edges) == 0))
+        let (ok_p1, prev1) = routed_try_input(before, 2)
+        let (ok_p2, prev2) = routed_try_input(before, 2)
+        assert (ok_p1 and ok_p2)
+        assert ((prev1.board.outcome == 1) and (prev1.board.cut == 5))
+        assert (routed_status(prev1) == routed_status(prev2))
+        assert (routed_inspect(prev1) == routed_inspect(prev2))
+        assert (routed_get_key(prev1, 42) == [1, -1])
+        assert (routed_get_key(prev1, 53) == [0, 0])
+        let insp_p1 = routed_inspect(prev1)
+        assert (((insp_p1[12] == 1) and (insp_p1[13] == 1)) and (insp_p1[15] >= 1))
+        let (ok_bad, same_b) = routed_try_input(before, 0)
+        assert (not ok_bad and (routed_inspect(same_b) == routed_inspect(before)))
+        let (ok_c, committed) = routed_try_input(before, 2)
+        assert (ok_c and (routed_inspect(committed) == insp_p1))
+        let (ok_nx, after_next) = routed_try_next(committed)
+        assert ok_nx
+        assert (((after_next.board.completed == 1) and (after_next.board.ply == 0)) and (after_next.board.cut == 6))
+        assert (routed_get_key(after_next, 42) == [1, -1])
+        let f0 = routed_init_flat()
+        let f7 = fold(range_seq(0, 7), f0, self_move_step)
+        assert ((f7.board.outcome == 1) and (f7.board.cut == 7))
+        let (ok_f8, f8) = routed_try_next(f7)
+        assert (ok_f8 and (f8.board.cut == 8))
+        assert (routed_status(f8) == net_status(f8.board))
+        let (ok_h, h_res) = routed_probe_contact_horizon(f8, 6, 4)
+        assert ok_h
+        assert (h_res == [6, -1, 4, 1, 3, 5, 7, 1, 3, 5, 6, 1, 3, 5, 7])
+        let (ok_c6, c6_res) = routed_probe_contact(f8, 6)
+        assert (ok_c6 and (c6_res[2] == c6_res[4]))
+        let p0 = routed_init(MODE_PAIR, 2, 16, POLICY_COMPAT)
+        let (ok_pg, pg1) = routed_play_sequence(p0, [0, 1, 2, 3, 4, 5, 6])
+        assert ok_pg
+        let p_insp = routed_inspect(pg1)
+        assert (((p_insp[12] == 3) and (p_insp[17] == 3)) and (p_insp[18] == 0))
+        let h0 = routed_init(MODE_RECURSIVE, 9, 128, POLICY_HOMEOSTATIC)
+        let (ok_h1, hg1) = routed_play_sequence(h0, [0, 3, 1, 4, 8, 5])
+        assert ok_h1
+        assert (((hg1.x_homeo.balance == -3) and (hg1.x_homeo.burden == 3)) and (hg1.x_homeo.last_drive == -2))
+        assert (((hg1.o_homeo.balance == 2) and (hg1.o_homeo.wins == 1)) and (hg1.o_homeo.last_drive == 3))
+        let (ok_hn1, hn1) = routed_try_next(hg1)
+        assert ok_hn1
+        let h_tired = fold(range_seq(0, 3), hn1, play_loss_and_next)
+        assert ((h_tired.x_homeo.balance == -12) and (h_tired.x_homeo.burden == 12))
+        let (ok_rp, rp) = routed_rest_probe(h_tired, 1)
+        assert (ok_rp and (rp[0] == 1))
+        let routes_before_rest = shard_int_len(h_tired.edges)
+        let (ok_rest, h_rested) = routed_try_rest(h_tired, 1)
+        assert ok_rest
+        assert (((h_rested.x_homeo.burden == 6) and (h_rested.x_homeo.balance == -8)) and (h_rested.x_homeo.rest_count == 1))
+        assert (shard_int_len(h_rested.edges) == routes_before_rest)
+        let (ok_rescue, h_rescue) = routed_play_sequence(h_rested, [0, 3, 1, 4, 2])
+        assert ok_rescue
+        assert ((h_rescue.x_homeo.wins == 1) and (h_rescue.x_homeo.last_drive == 5))
+        let (ok_el, el) = routed_probe_eligibility(committed, 42)
+        assert ((ok_el and (el[1] == -1)) and (el[2] == -1))
+        let (ok_bk, bk) = routed_probe_bank(after_next)
+        assert (ok_bk and (bk[0] == bk[2]))
+        let (ok_pr, pr) = routed_probe_route(h_rested, 0, 4)
+        assert (ok_pr and (pr[3] == pr[5]))
+        emit [insp_p1[12], h_res[10], p_insp[12], h_rested.x_homeo.burden, h_rescue.x_homeo.last_drive, routes_before_rest]
+        return 0

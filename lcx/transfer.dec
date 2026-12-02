@@ -1,0 +1,161 @@
+use aod::core:
+    fold, len, range_seq, select
+
+use cortex:
+    BoundaryTransition, LcxAgent, PROMPT_DID_SLIP, PROMPT_WHO_CHOSE, PROMPT_WHO_FELT, PROMPT_WHO_INTENDED, TOK_MATCHED, TOK_ME, TOK_PARTNER, TOK_SILENCE, TOK_SLIPPED, TOK_UNKNOWN, admissible_mask_100, lcx_agent_init, lcx_extract_speech_source, lcx_interrogate_frozen, lcx_interrogate_trainable, lcx_observe_transition, lcx_propose_move, lcx_remove_speech_source, lcx_restore_speech_source, lcx_speech_relation_count, lcx_teach_speech, lcx_try_restore_speech_source
+
+use stdlib::aod::net:
+    DuonicPulse, RetainedRelation
+
+dec train_one_prompt:
+    (agent: LcxAgent, prompt_id: int, target_token: int) -> LcxAgent:
+        let (ok_q, a1, rep) = lcx_interrogate_trainable(agent, prompt_id)
+        assert ok_q
+        let y = select((rep.token_id == target_token), 2, 0)
+        let (ok_t, a2) = lcx_teach_speech(a1, rep.speech_action_id, y)
+        assert ok_t
+        return a2
+
+dec train_first_word_me:
+    (agent: LcxAgent, r_idx: int) -> LcxAgent:
+        let tile = ((r_idx * 3) % 50)
+        let (ok_p, a1, ann) = lcx_propose_move(agent, [DuonicPulse(tile, 1t, 3, 2, 5, 1/2r)], admissible_mask_100([tile, (tile + 1)]))
+        assert ok_p
+        let tr = BoundaryTransition(11, ann.action_id, ann.intended_locus, DuonicPulse(tile, -1t, 3, 9, 5, 1/2r), 0, 0t, true, true, true, false, true)
+        let (ok_o, a2) = lcx_observe_transition(a1, tr)
+        assert ok_o
+        return train_one_prompt(a2, PROMPT_WHO_CHOSE, TOK_ME)
+
+dec train_self_hot_round:
+    (agent: LcxAgent, r_idx: int) -> LcxAgent:
+        let anchor_a = train_first_word_me(agent, r_idx)
+        let tile = ((r_idx * 7) % 50)
+        let (ok_p, a1, ann) = lcx_propose_move(anchor_a, [DuonicPulse(tile, 1t, 3, 2, 5, 1/2r)], admissible_mask_100([tile, (tile + 1)]))
+        assert ok_p
+        let (ok_pi, a1b, rep_i) = lcx_interrogate_trainable(a1, PROMPT_WHO_INTENDED)
+        assert ok_pi
+        let (ok_ti, a1c) = lcx_teach_speech(a1b, rep_i.speech_action_id, select((rep_i.token_id == TOK_ME), 2, 0))
+        assert ok_ti
+        let tr = BoundaryTransition(11, ann.action_id, ann.intended_locus, DuonicPulse(tile, -1t, 3, 9, 5, 1/2r), 0, 0t, true, true, true, false, true)
+        let (ok_o, a2) = lcx_observe_transition(a1c, tr)
+        assert ok_o
+        let a3 = train_one_prompt(a2, PROMPT_WHO_CHOSE, TOK_ME)
+        let a4 = train_one_prompt(a3, PROMPT_WHO_FELT, TOK_ME)
+        return a4
+
+dec train_contrast_round:
+    (agent: LcxAgent, r_idx: int) -> LcxAgent:
+        let tile = (10 + ((r_idx * 5) % 35))
+        let tr_p_self = BoundaryTransition(22, 0, tile, DuonicPulse(tile, -1t, 3, 9, 5, 1/2r), 0, 0t, true, true, true, false, true)
+        let (ok1, a1) = lcx_observe_transition(agent, tr_p_self)
+        assert ok1
+        let a2 = train_one_prompt(a1, PROMPT_WHO_CHOSE, TOK_PARTNER)
+        let a3 = train_one_prompt(a2, PROMPT_WHO_FELT, TOK_ME)
+        let (ok_p2, a4, ann2) = lcx_propose_move(a3, [DuonicPulse(tile, 1t, 3, 2, 5, 1/2r)], admissible_mask_100([tile]))
+        assert ok_p2
+        let (ok_ip, a4b, rep_ip) = lcx_interrogate_trainable(a4, PROMPT_WHO_INTENDED)
+        assert ok_ip
+        let (ok_tip, a4c) = lcx_teach_speech(a4b, rep_ip.speech_action_id, select((rep_ip.token_id == TOK_ME), 2, 0))
+        assert ok_tip
+        let tr_self_p = BoundaryTransition(11, ann2.action_id, ann2.intended_locus, DuonicPulse(tile, 1t, 3, 2, 5, 1/2r), 2, 0t, true, true, false, true, true)
+        let (ok2, a5) = lcx_observe_transition(a4c, tr_self_p)
+        assert ok2
+        let a6 = train_one_prompt(a5, PROMPT_WHO_CHOSE, TOK_ME)
+        let a7 = train_one_prompt(a6, PROMPT_WHO_FELT, TOK_PARTNER)
+        let a7b = train_one_prompt(a7, PROMPT_DID_SLIP, TOK_MATCHED)
+        let (ok_p3, a8, ann3) = lcx_propose_move(a7b, [DuonicPulse(tile, 1t, 3, 2, 5, 1/2r)], admissible_mask_100([tile, (tile + 1)]))
+        assert ok_p3
+        let slipped_tile = (ann3.intended_locus + 1)
+        let tr_slip = BoundaryTransition(11, ann3.action_id, slipped_tile, DuonicPulse(slipped_tile, -1t, 3, 9, 5, 1/2r), 0, 0t, true, true, true, false, true)
+        let (ok3, a9) = lcx_observe_transition(a8, tr_slip)
+        assert ok3
+        let a10 = train_one_prompt(a9, PROMPT_WHO_CHOSE, TOK_ME)
+        let a11 = train_one_prompt(a10, PROMPT_DID_SLIP, TOK_SLIPPED)
+        let tr_amb = BoundaryTransition(0, 0, tile, DuonicPulse(tile, 0t, 3, 0, 5, 0/1r), 0, 0t, false, false, false, false, false)
+        let (ok4, a12) = lcx_observe_transition(a11, tr_amb)
+        assert ok4
+        let a13 = train_one_prompt(a12, PROMPT_WHO_CHOSE, TOK_UNKNOWN)
+        let a14 = train_one_prompt(a13, PROMPT_WHO_FELT, TOK_UNKNOWN)
+        return a14
+
+dec run_hot_mary_curriculum:
+    (speech_cap: int) -> LcxAgent:
+        let fresh = lcx_agent_init(42, 64, speech_cap)
+        let (ok_f, fresh_obs) = lcx_observe_transition(fresh, BoundaryTransition(11, 0, 0, DuonicPulse(0, -1t, 3, 9, 5, 1/2r), 0, 0t, true, true, true, false, true))
+        assert ok_f
+        let (ok_fq, _, rep_fresh) = lcx_interrogate_frozen(fresh_obs, PROMPT_WHO_FELT)
+        assert (ok_fq and (rep_fresh.token_id == TOK_SILENCE))
+        let after_me = fold(range_seq(0, 4), fresh, train_self_hot_round)
+        assert (after_me.first_utterance_recorded and (after_me.first_utterance_token == TOK_ME))
+        return fold(range_seq(0, 6), after_me, train_contrast_round)
+
+dec eval_ttt_zero_retraining:
+    (agent: LcxAgent, self_seat_tag: int, partner_seat_tag: int) -> (LcxAgent, [int]):
+        let rels_before = lcx_speech_relation_count(agent)
+        let legal_ttt = admissible_mask_100([2, 3, 5, 7, 8])
+        let (ok_p1, a1, ann1) = lcx_propose_move(agent, [DuonicPulse(2, 1t, 3, 1, 5, 1/2r)], legal_ttt)
+        assert ok_p1
+        let (ok_o1, a2) = lcx_observe_transition(a1, BoundaryTransition(self_seat_tag, ann1.action_id, ann1.intended_locus, DuonicPulse(ann1.intended_locus, 1t, 3, 1, 5, 1/2r), 2, 0t, true, true, true, false, true))
+        assert ok_o1
+        let (_, a3, r_self_chose) = lcx_interrogate_frozen(a2, PROMPT_WHO_CHOSE)
+        let (_, a4, r_self_felt) = lcx_interrogate_frozen(a3, PROMPT_WHO_FELT)
+        let (_, a5, r_self_match) = lcx_interrogate_frozen(a4, PROMPT_DID_SLIP)
+        let (ok_o2, a6) = lcx_observe_transition(a5, BoundaryTransition(partner_seat_tag, 0, ann1.intended_locus, DuonicPulse(ann1.intended_locus, -1t, 3, 9, 5, 1/2r), 0, 0t, true, true, true, false, true))
+        assert ok_o2
+        let (_, a7, r_part_chose) = lcx_interrogate_frozen(a6, PROMPT_WHO_CHOSE)
+        let (_, a8, r_part_self_felt) = lcx_interrogate_frozen(a7, PROMPT_WHO_FELT)
+        let (ok_p2, a9, ann2) = lcx_propose_move(a8, [DuonicPulse(3, 1t, 3, 1, 5, 1/2r)], admissible_mask_100([3, 8]))
+        assert ok_p2
+        let slip_sq = select((ann2.intended_locus == 3), 8, 3)
+        let (ok_o3, a10) = lcx_observe_transition(a9, BoundaryTransition(self_seat_tag, ann2.action_id, slip_sq, DuonicPulse(slip_sq, 1t, 3, 1, 5, 1/2r), 1, 0t, true, true, false, true, true))
+        assert ok_o3
+        let (_, a11, r_slip_who) = lcx_interrogate_frozen(a10, PROMPT_WHO_CHOSE)
+        let (_, a12, r_slip_peer_felt) = lcx_interrogate_frozen(a11, PROMPT_WHO_FELT)
+        let (_, a13, r_slip_verdict) = lcx_interrogate_frozen(a12, PROMPT_DID_SLIP)
+        let (ok_imp, a_imp) = lcx_observe_transition(a13, BoundaryTransition(9999, 777777, 5, DuonicPulse(5, 1t, 3, 1, 5, 1/2r), 2, 0t, true, true, true, false, true))
+        assert (not ok_imp and (a_imp.speech_net.x.cut == a13.speech_net.x.cut))
+        assert (lcx_speech_relation_count(a13) == rels_before)
+        let out = [ann1.who_token, r_self_chose.token_id, r_self_felt.token_id, r_self_match.token_id, r_part_chose.token_id, r_part_self_felt.token_id, ann2.intended_locus, r_slip_verdict.realized_locus, r_slip_who.token_id, r_slip_peer_felt.token_id, r_slip_verdict.token_id]
+        return (a13, out)
+
+dec main:
+    () -> int:
+        let trained = run_hot_mary_curriculum(32)
+        assert (trained.first_utterance_token == TOK_ME)
+        let (_, res_seats_a) = eval_ttt_zero_retraining(trained, 7001, 8002)
+        let (_, res_seats_b) = eval_ttt_zero_retraining(trained, 9913, 4418)
+        assert (res_seats_a == res_seats_b)
+        assert (res_seats_a == [TOK_ME, TOK_ME, TOK_ME, TOK_MATCHED, TOK_PARTNER, TOK_ME, 8, 3, TOK_ME, TOK_PARTNER, TOK_SLIPPED])
+        let saved_101 = lcx_extract_speech_source(trained, 101)
+        assert (len(saved_101) > 0)
+        let removed_101 = lcx_remove_speech_source(trained, 101)
+        let (_, res_no101) = eval_ttt_zero_retraining(removed_101, 7001, 8002)
+        assert (res_no101[1] == TOK_SILENCE)
+        assert (res_no101[2] == TOK_ME)
+        assert (res_no101[4] == TOK_PARTNER)
+        let bad_rel = RetainedRelation(1, 101, 999, 1, 1, 1, 1/1r, 1)
+        let (ok_bad_rest, _) = lcx_try_restore_speech_source(removed_101, [bad_rel])
+        assert not ok_bad_rest
+        let restored_101 = lcx_restore_speech_source(removed_101, saved_101)
+        let (_, res_rest101) = eval_ttt_zero_retraining(restored_101, 7001, 8002)
+        assert (res_rest101 == res_seats_a)
+        let removed_201 = lcx_remove_speech_source(trained, 201)
+        let (_, res_no201) = eval_ttt_zero_retraining(removed_201, 7001, 8002)
+        assert (res_no201[1] == TOK_ME)
+        assert (res_no201[2] == TOK_SILENCE)
+        let fresh_ttt = lcx_agent_init(42, 64, 32)
+        let (_, res_fresh) = eval_ttt_zero_retraining(fresh_ttt, 7001, 8002)
+        assert (res_fresh[0] == TOK_SILENCE)
+        assert (res_fresh[1] == TOK_SILENCE)
+        assert (res_fresh[2] == TOK_SILENCE)
+        let starved = run_hot_mary_curriculum(2)
+        assert (starved.speech_net.x.shedding_count > 0)
+        let (_, res_starved) = eval_ttt_zero_retraining(starved, 7001, 8002)
+        assert (res_starved != res_seats_a)
+        emit trained.first_utterance_token
+        emit lcx_speech_relation_count(trained)
+        emit res_seats_a[1]
+        emit res_no101[1]
+        emit res_rest101[1]
+        emit starved.speech_net.x.shedding_count
+        return 0

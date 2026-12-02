@@ -1,0 +1,236 @@
+use aod::core:
+    fold, int, len, max, push, range_seq, ratio, select, set_at, t1
+
+use stdlib::aod::net:
+    KeyIndex, empty_key_index, key_insert_new, key_lookup_slot, measure_cross_return
+
+use stdlib::aod::sectors::awareness_current_update
+
+struct Row:
+    key: int
+    currents: [int]
+
+struct Bank:
+    slots: int
+    index: KeyIndex
+    rows: [Row]
+    channels: int
+    evictions: int
+
+struct Net:
+    observations: int
+    shared: Bank
+    local: Bank
+
+dec empty_row:
+    () -> Row:
+        return Row(-1, [0, 0, 0, 0, 0])
+
+dec bank:
+    (slots: int) -> Bank:
+        assert (slots >= 0)
+        let r0: [Row] = []
+        return Bank(slots, empty_key_index(), r0, 0, 0)
+
+dec net_init:
+    (shared: int, local: int) -> Net:
+        return Net(0, bank(shared), bank(local))
+
+dec contact_return:
+    (pulse: t1) -> [int]:
+        let r = measure_cross_return(1t, pulse)
+        return [r.isolated_mark, r.isolated_pulse, r.joint_return, r.residual, r.deficit]
+
+dec net_trace:
+    (label: int, channel: int) -> [int]:
+        assert ((((label >= -2) and (label <= 2)) and (channel >= -2)) and (channel <= 2))
+        return contact_return(select((label == channel), 1t, 0t))
+
+dec nonzero:
+    (r: Row) -> int:
+        let c = r.currents
+        return ((((select((c[0] != 0), 1, 0) + select((c[1] != 0), 1, 0)) + select((c[2] != 0), 1, 0)) + select((c[3] != 0), 1, 0)) + select((c[4] != 0), 1, 0))
+
+dec row_at_slot_or_empty:
+    (false: bool, _: [Row], _: int) -> Row:
+        return empty_row()
+    (true: bool, rows: [Row], slot: int) -> Row:
+        return rows[slot]
+
+dec put_bank_row:
+    (true: bool, idx: KeyIndex, rows: [Row], _: int, slot: int, row: Row) -> (KeyIndex, [Row]):
+        return (idx, set_at(rows, slot, row))
+    (false: bool, idx: KeyIndex, rows: [Row], addr: int, _: int, row: Row) -> (KeyIndex, [Row]):
+        let new_slot = len(rows)
+        return (key_insert_new(idx, addr, new_slot), push(rows, row))
+
+dec add_contact:
+    (b: Bank, _: int, _: int, _: int) where (b.slots == 0) -> Bank:
+        return b
+    (b: Bank, key: int, label: int, amount: int) -> Bank:
+        let addr = (key % b.slots)
+        let slot = key_lookup_slot(b.index, addr)
+        let has_slot = (slot >= 0)
+        let old = row_at_slot_or_empty(has_slot, b.rows, slot)
+        let same = (old.key == key)
+        let base = select(same, old, empty_row())
+        let i = (label + 2)
+        let c = set_at(base.currents, i, (base.currents[i] + amount))
+        let occupied = ((b.channels - select(same, 0, nonzero(old))) + select(((base.currents[i] == 0) and (amount != 0)), 1, 0))
+        let evicted = select(((old.key >= 0) and not same), 1, 0)
+        let (next_idx, next_rows) = put_bank_row(has_slot, b.index, b.rows, addr, slot, Row(key, c))
+        return Bank(b.slots, next_idx, next_rows, occupied, (b.evictions + evicted))
+
+dec net_try_observe:
+    (n: Net, cue: int, cell: int, label: int) -> (bool, Net):
+        let valid = (((((cue >= 0) and (cell >= 0)) and (cell < 100)) and (label >= -2)) and (label <= 2))
+        return select(valid, apply_observe(n, cue, cell, label), (false, n))
+
+dec apply_observe:
+    (n: Net, cue: int, cell: int, label: int) -> (bool, Net):
+        let receipt = net_trace(label, label)
+        assert (contact_return(0t)[4] == 0)
+        let s = add_contact(n.shared, cell, label, receipt[4])
+        let l = add_contact(n.local, ((cue * 100) + cell), label, receipt[4])
+        return (true, Net((n.observations + 1), s, l))
+
+dec net_observe:
+    (n: Net, cue: int, cell: int, label: int) -> Net:
+        let (ok, after) = net_try_observe(n, cue, cell, label)
+        assert ok
+        return after
+
+dec tagged:
+    (b: Bank, _: int) where (b.slots == 0) -> Row:
+        return empty_row()
+    (b: Bank, key: int) -> Row:
+        let slot = key_lookup_slot(b.index, (key % b.slots))
+        let r = row_at_slot_or_empty((slot >= 0), b.rows, slot)
+        return select((r.key == key), r, empty_row())
+
+dec stronger:
+    (left: int, right: int) -> bool:
+        let held = [ratio(left, 1), ratio(-right, 1)]
+        let reading = awareness_current_update(0/1r, 1/1r, 0/1r, 0/1r, 1/1r, held, 0/1r)
+        return (reading.selected_slot == 0)
+
+struct Rank:
+    id: int
+    best: int
+    second: int
+
+dec offer:
+    (r: Rank, (id, score): (int, int)) -> Rank:
+        let leads = stronger(score, r.best)
+        let second = select(leads, r.best, max(r.second, score))
+        return Rank(select(leads, id, r.id), select(leads, score, r.best), second)
+
+dec read_row:
+    (r: Row, _: int, _: int) where (r.key < 0) -> [int]:
+        return [9, 0, 0, 0]
+    (r: Row, source: int, held: int) -> [int]:
+        let v = (r.currents * held)
+        let entries = [(-2, v[0]), (-1, v[1]), (0, v[2]), (1, v[3]), (2, v[4])]
+        let ranked = fold(entries, Rank(9, 0, 0), offer)
+        let winner = select(stronger(ranked.best, ranked.second), ranked.id, 9)
+        return [winner, select((held == 0), 0, source), ranked.best, ranked.second]
+
+dec prefer_local:
+    (r: Row, _: Bank, _: int, held: int) where (r.key >= 0) -> [int]:
+        return read_row(r, 2, held)
+    (_: Row, shared: Bank, cell: int, held: int) -> [int]:
+        return read_row(tagged(shared, cell), 1, held)
+
+dec route_read:
+    (n: Net, cue: int, cell: int, 0: int) -> [int]:
+        return prefer_local(tagged(n.local, ((cue * 100) + cell)), n.shared, cell, 1)
+    (n: Net, _: int, cell: int, 1: int) -> [int]:
+        return read_row(tagged(n.shared, cell), 1, 1)
+    (n: Net, cue: int, cell: int, 2: int) -> [int]:
+        return read_row(tagged(n.local, ((cue * 100) + cell)), 2, 1)
+    (n: Net, cue: int, cell: int, _: int) -> [int]:
+        return prefer_local(tagged(n.local, ((cue * 100) + cell)), n.shared, cell, 0)
+
+dec net_try_query:
+    (n: Net, cue: int, cell: int, mode: int) -> (bool, [int]):
+        let valid = (((((cue >= 0) and (cell >= 0)) and (cell < 100)) and (mode >= 0)) and (mode <= 3))
+        let fallback: [int] = []
+        return select(valid, (true, route_read(n, cue, cell, mode)), (false, fallback))
+
+dec net_query:
+    (n: Net, cue: int, cell: int, mode: int) -> [int]:
+        let (ok, res) = net_try_query(n, cue, cell, mode)
+        assert ok
+        return res
+
+struct Panel:
+    cells: [int]
+    labels: [int]
+
+struct PanelMatch:
+    local: Bank
+    cue: int
+    panel: Panel
+    score: int
+
+dec score_panel_cell:
+    (s: PanelMatch, i: int) -> PanelMatch:
+        let cell = s.panel.cells[i]
+        let label = s.panel.labels[i]
+        let read = read_row(tagged(s.local, ((s.cue * 100) + cell)), 2, 1)
+        let delta = select((read[0] == 9), 0, select((read[0] == label), 1, -1))
+        return PanelMatch(s.local, s.cue, s.panel, (s.score + delta))
+
+struct Naming:
+    local: Bank
+    panel: Panel
+    rank: Rank
+
+dec score_candidate_cue:
+    (s: Naming, id: int) -> Naming:
+        let result = fold(range_seq(0, len(s.panel.cells)), PanelMatch(s.local, id, s.panel, 0), score_panel_cell)
+        return Naming(s.local, s.panel, offer(s.rank, (id, result.score)))
+
+struct PanelCheck:
+    panel: Panel
+    ok: bool
+
+dec check_panel_point:
+    (st: PanelCheck, i: int) -> PanelCheck:
+        let ok_i = ((((st.panel.cells[i] >= 0) and (st.panel.cells[i] < 100)) and (st.panel.labels[i] >= -2)) and (st.panel.labels[i] <= 2))
+        return PanelCheck(st.panel, (st.ok and ok_i))
+
+dec check_cue_nonneg:
+    (ok_acc: bool, id: int) -> bool:
+        return (ok_acc and (id >= 0))
+
+dec net_try_name:
+    (n: Net, cues: [int], cells: [int], labels: [int]) -> (bool, [int]):
+        let len_ok = (len(cells) == len(labels))
+        let p_chk = select(len_ok, fold(range_seq(0, len(cells)), PanelCheck(Panel(cells, labels), true), check_panel_point), PanelCheck(Panel(cells, labels), false))
+        let cues_ok = fold(cues, true, check_cue_nonneg)
+        let valid = ((len_ok and p_chk.ok) and cues_ok)
+        let fallback: [int] = []
+        return select(valid, eval_valid_name(n, cues, p_chk.panel), (false, fallback))
+
+dec eval_valid_name:
+    (n: Net, cues: [int], p: Panel) -> (bool, [int]):
+        let s = fold(cues, Naming(n.local, p, Rank(-1, 0, 0)), score_candidate_cue)
+        let winner = select(stronger(s.rank.best, s.rank.second), s.rank.id, -1)
+        return (true, [winner, s.rank.best, s.rank.second])
+
+dec net_name:
+    (n: Net, cues: [int], cells: [int], labels: [int]) -> [int]:
+        let (ok, res) = net_try_name(n, cues, cells, labels)
+        assert ok
+        return res
+
+dec net_stats:
+    (n: Net) -> [int]:
+        let s = n.shared
+        let l = n.local
+        return [n.observations, s.slots, l.slots, len(s.rows), len(l.rows), s.channels, l.channels, s.evictions, l.evictions]
+
+dec main:
+    () -> int:
+        return 0

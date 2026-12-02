@@ -1,0 +1,250 @@
+use aod::core:
+    fold, int, len, max, range_seq, ratio, select
+
+use frame:
+    BoardFrame, near_occupancy, square
+
+use stdlib::aod::net:
+    IntTable, empty_int_table, int_table_get_or, int_table_put, key_lookup_raw, measure_cross_return
+
+use stdlib::aod::sectors::awareness_current_update
+
+const MOVE_ADDRESS_CAP: int = 16384
+
+struct MoveMemory:
+    scope_kinematics: bool
+    cue_gain: int
+    positive: int
+    negative: int
+    weights: IntTable
+
+dec move_memory_init:
+    (scope_kinematics: bool, cue_gain: int) -> MoveMemory:
+        assert (cue_gain >= 0)
+        return MoveMemory(scope_kinematics, cue_gain, 0, 0, empty_int_table())
+
+dec stronger_score:
+    (left: int, right: int) -> bool:
+        let held = [ratio(left, 1), ratio(-right, 1)]
+        let upd = awareness_current_update(0/1r, 1/1r, 0/1r, 0/1r, 1/1r, held, 0/1r)
+        return (upd.selected_slot == 0)
+
+dec build_shared_contacts:
+    (game: int, src: int, dst: int, piece: int, captures: int, promotion: int, dx: int, dy: int, near: int, dst_code: int, word: int) -> [int]:
+        let a0 = (((4096 * game) + (64 * src)) + dst)
+        let a1 = (((8192 + (225 * piece)) + (15 * dy)) + dx)
+        let a2 = (((11000 + (1000 * game)) + (64 * piece)) + dst)
+        let a3 = (((13000 + (200 * game)) + (16 * piece)) + captures)
+        let a4 = (((14000 + (96 * game)) + (8 * piece)) + promotion)
+        let a5 = ((14500 + (81 * piece)) + near)
+        let a6 = ((15300 + (16 * piece)) + dst_code)
+        let a7 = select((word == 0), -1, ((15420 + (7 * (word - 1))) + piece))
+        let a8 = select((word == 0), -1, ((15700 + (13 * (word - 1))) + captures))
+        return [a0, a1, a2, a3, a4, a5, a6, a7, a8]
+
+dec build_scoped_contacts:
+    (game: int, src: int, dst: int, piece: int, captures: int, promotion: int, dx: int, dy: int, near: int, dst_code: int, word: int) -> [int]:
+        let pm1 = (piece - 1)
+        let a0 = (((4096 * game) + (64 * src)) + dst)
+        let a1 = ((((8192 + (1350 * game)) + (225 * pm1)) + (15 * dy)) + dx)
+        let a2 = (((11000 + (1000 * game)) + (64 * piece)) + dst)
+        let a3 = (((13000 + (200 * game)) + (16 * piece)) + captures)
+        let a4 = (((14000 + (96 * game)) + (8 * piece)) + promotion)
+        let a5 = (((14200 + (486 * game)) + (81 * pm1)) + near)
+        let a6 = (((15180 + (96 * game)) + (16 * pm1)) + dst_code)
+        let a7 = select((word == 0), -1, (((15400 + (14 * (word - 1))) + (7 * game)) + piece))
+        let a8 = select((word == 0), -1, ((15850 + (13 * (word - 1))) + captures))
+        return [a0, a1, a2, a3, a4, a5, a6, a7, a8]
+
+dec try_move_contacts:
+    (frame: BoardFrame, packed: int, scope_kinematics: bool) -> (bool, [int]):
+        let frame_ok = ((frame.loaded == 8) and (packed >= 0))
+        let safe_p = select(frame_ok, packed, 0)
+        let src = (safe_p % 64)
+        let dst = ((safe_p // 64) % 64)
+        let piece = ((safe_p // 4096) % 8)
+        let captures = ((safe_p // 32768) % 16)
+        let promotion = ((safe_p // 524288) % 8)
+        let game = (safe_p // 4194304)
+        let fields_ok = ((((((frame_ok and (game >= 0)) and (game <= 1)) and (piece >= 1)) and (piece <= 6)) and (captures <= 12)) and (promotion <= 6))
+        let src_ok = (fields_ok and (square(frame, (src % 8), (src // 8)) == piece))
+        let empty_a: [int] = []
+        return dispatch_move_contacts(src_ok, scope_kinematics, frame, game, src, dst, piece, captures, promotion, empty_a)
+
+dec dispatch_move_contacts:
+    (false: bool, _: bool, _: BoardFrame, _: int, _: int, _: int, _: int, _: int, _: int, fallback: [int]) -> (bool, [int]):
+        return (false, fallback)
+    (true: bool, false: bool, frame: BoardFrame, game: int, src: int, dst: int, piece: int, captures: int, promotion: int, _: [int]) -> (bool, [int]):
+        let dx = (((dst % 8) - (src % 8)) + 7)
+        let dy = (((dst // 8) - (src // 8)) + 7)
+        let file = (dst % 8)
+        let rank = (dst // 8)
+        let dst_code = square(frame, file, rank)
+        let near = near_occupancy(frame, file, rank)
+        return (true, build_shared_contacts(game, src, dst, piece, captures, promotion, dx, dy, near, dst_code, frame.word))
+    (true: bool, true: bool, frame: BoardFrame, game: int, src: int, dst: int, piece: int, captures: int, promotion: int, _: [int]) -> (bool, [int]):
+        let dx = (((dst % 8) - (src % 8)) + 7)
+        let dy = (((dst // 8) - (src // 8)) + 7)
+        let file = (dst % 8)
+        let rank = (dst // 8)
+        let dst_code = square(frame, file, rank)
+        let near = near_occupancy(frame, file, rank)
+        return (true, build_scoped_contacts(game, src, dst, piece, captures, promotion, dx, dy, near, dst_code, frame.word))
+
+struct ContactWriteAcc:
+    weights: IntTable
+    delta: int
+
+dec write_move_addr_step:
+    (acc: ContactWriteAcc, -1: int) -> ContactWriteAcc:
+        return acc
+    (acc: ContactWriteAcc, addr: int) -> ContactWriteAcc:
+        assert ((addr >= 0) and (addr < MOVE_ADDRESS_CAP))
+        let old = int_table_get_or(acc.weights, addr, 0)
+        return ContactWriteAcc(int_table_put(acc.weights, addr, (old + acc.delta)), acc.delta)
+
+dec try_watch_move:
+    (m: MoveMemory, frame: BoardFrame, packed: int, sign: int) -> (bool, MoveMemory):
+        let sign_ok = ((sign == 1) or (sign == -1))
+        let (c_ok, addrs) = try_move_contacts(frame, packed, m.scope_kinematics)
+        let ok = (sign_ok and c_ok)
+        return commit_watched_if_valid(ok, m, addrs, sign)
+
+dec commit_watched_if_valid:
+    (false: bool, m: MoveMemory, _: [int], _: int) -> (bool, MoveMemory):
+        return (false, m)
+    (true: bool, m: MoveMemory, addrs: [int], sign: int) -> (bool, MoveMemory):
+        let witness = measure_cross_return(1t, 1t).deficit
+        let wr = fold(addrs, ContactWriteAcc(m.weights, (sign * witness)), write_move_addr_step)
+        let next_pos = (m.positive + select((sign == 1), 1, 0))
+        let next_neg = (m.negative + select((sign == -1), 1, 0))
+        return (true, MoveMemory(m.scope_kinematics, m.cue_gain, next_pos, next_neg, wr.weights))
+
+dec val_at_slot_or_zero:
+    (false: bool, _: [int], _: int) -> int:
+        return 0
+    (true: bool, vals: [int], slot: int) -> int:
+        return vals[slot]
+
+dec weight_raw:
+    (_: [int], _: [int], _: [int], _: int, -1: int) -> int:
+        return 0
+    (keys: [int], slots: [int], vals: [int], n: int, addr: int) -> int:
+        let slot = key_lookup_raw(keys, slots, n, addr)
+        return val_at_slot_or_zero((slot >= 0), vals, slot)
+
+dec score_packed_move_direct:
+    (m: MoveMemory, frame: BoardFrame, packed: int) -> (bool, int):
+        let frame_ok = ((frame.loaded == 8) and (packed >= 0))
+        let safe_p = select(frame_ok, packed, 0)
+        let src = (safe_p % 64)
+        let dst = ((safe_p // 64) % 64)
+        let piece = ((safe_p // 4096) % 8)
+        let captures = ((safe_p // 32768) % 16)
+        let promotion = ((safe_p // 524288) % 8)
+        let game = (safe_p // 4194304)
+        let fields_ok = ((((((frame_ok and (game >= 0)) and (game <= 1)) and (piece >= 1)) and (piece <= 6)) and (captures <= 12)) and (promotion <= 6))
+        let src_ok = (fields_ok and (square(frame, (src % 8), (src // 8)) == piece))
+        return eval_score_if_src_ok(src_ok, m.scope_kinematics, m, frame, game, src, dst, piece, captures, promotion)
+
+dec eval_score_if_src_ok:
+    (false: bool, _: bool, _: MoveMemory, _: BoardFrame, _: int, _: int, _: int, _: int, _: int, _: int) -> (bool, int):
+        return (false, 0)
+    (true: bool, false: bool, m: MoveMemory, frame: BoardFrame, game: int, src: int, dst: int, piece: int, captures: int, promotion: int) -> (bool, int):
+        let dx = (((dst % 8) - (src % 8)) + 7)
+        let dy = (((dst // 8) - (src // 8)) + 7)
+        let file = (dst % 8)
+        let rank = (dst // 8)
+        let dst_code = square(frame, file, rank)
+        let near = near_occupancy(frame, file, rank)
+        let word = frame.word
+        let idx = m.weights.index
+        let keys = idx.keys
+        let slots = idx.slots
+        let vals = m.weights.vals
+        let n = len(keys)
+        let a0 = (((4096 * game) + (64 * src)) + dst)
+        let a1 = (((8192 + (225 * piece)) + (15 * dy)) + dx)
+        let a2 = (((11000 + (1000 * game)) + (64 * piece)) + dst)
+        let a3 = (((13000 + (200 * game)) + (16 * piece)) + captures)
+        let a4 = (((14000 + (96 * game)) + (8 * piece)) + promotion)
+        let a5 = ((14500 + (81 * piece)) + near)
+        let a6 = ((15300 + (16 * piece)) + dst_code)
+        let a7 = select((word == 0), -1, ((15420 + (7 * (word - 1))) + piece))
+        let a8 = select((word == 0), -1, ((15700 + (13 * (word - 1))) + captures))
+        let b_sum = ((((((weight_raw(keys, slots, vals, n, a0) + weight_raw(keys, slots, vals, n, a1)) + weight_raw(keys, slots, vals, n, a2)) + weight_raw(keys, slots, vals, n, a3)) + weight_raw(keys, slots, vals, n, a4)) + weight_raw(keys, slots, vals, n, a5)) + weight_raw(keys, slots, vals, n, a6))
+        let c_sum = (m.cue_gain * (weight_raw(keys, slots, vals, n, a7) + weight_raw(keys, slots, vals, n, a8)))
+        return (true, (b_sum + c_sum))
+    (true: bool, true: bool, m: MoveMemory, frame: BoardFrame, game: int, src: int, dst: int, piece: int, captures: int, promotion: int) -> (bool, int):
+        let dx = (((dst % 8) - (src % 8)) + 7)
+        let dy = (((dst // 8) - (src // 8)) + 7)
+        let file = (dst % 8)
+        let rank = (dst // 8)
+        let dst_code = square(frame, file, rank)
+        let near = near_occupancy(frame, file, rank)
+        let word = frame.word
+        let pm1 = (piece - 1)
+        let idx = m.weights.index
+        let keys = idx.keys
+        let slots = idx.slots
+        let vals = m.weights.vals
+        let n = len(keys)
+        let a0 = (((4096 * game) + (64 * src)) + dst)
+        let a1 = ((((8192 + (1350 * game)) + (225 * pm1)) + (15 * dy)) + dx)
+        let a2 = (((11000 + (1000 * game)) + (64 * piece)) + dst)
+        let a3 = (((13000 + (200 * game)) + (16 * piece)) + captures)
+        let a4 = (((14000 + (96 * game)) + (8 * piece)) + promotion)
+        let a5 = (((14200 + (486 * game)) + (81 * pm1)) + near)
+        let a6 = (((15180 + (96 * game)) + (16 * pm1)) + dst_code)
+        let a7 = select((word == 0), -1, (((15400 + (14 * (word - 1))) + (7 * game)) + piece))
+        let a8 = select((word == 0), -1, ((15850 + (13 * (word - 1))) + captures))
+        let b_sum = ((((((weight_raw(keys, slots, vals, n, a0) + weight_raw(keys, slots, vals, n, a1)) + weight_raw(keys, slots, vals, n, a2)) + weight_raw(keys, slots, vals, n, a3)) + weight_raw(keys, slots, vals, n, a4)) + weight_raw(keys, slots, vals, n, a5)) + weight_raw(keys, slots, vals, n, a6))
+        let c_sum = (m.cue_gain * (weight_raw(keys, slots, vals, n, a7) + weight_raw(keys, slots, vals, n, a8)))
+        return (true, (b_sum + c_sum))
+
+struct CandidateScanAcc:
+    ok: bool
+    mem: MoveMemory
+    frame: BoardFrame
+    candidates: [int]
+    best_idx: int
+    best_score: int
+    has_second: bool
+    second_score: int
+    ties: int
+
+dec scan_candidate_step:
+    (acc: CandidateScanAcc, _: int) where not acc.ok -> CandidateScanAcc:
+        return acc
+    (acc: CandidateScanAcc, idx: int) where (acc.best_idx < 0) -> CandidateScanAcc:
+        let (ok_s, sc) = score_packed_move_direct(acc.mem, acc.frame, acc.candidates[idx])
+        return CandidateScanAcc(ok_s, acc.mem, acc.frame, acc.candidates, select(ok_s, idx, -1), sc, false, 0, 1)
+    (acc: CandidateScanAcc, idx: int) -> CandidateScanAcc:
+        let (ok_s, sc) = score_packed_move_direct(acc.mem, acc.frame, acc.candidates[idx])
+        let leads = (sc > acc.best_score)
+        let tied = (sc == acc.best_score)
+        let next_idx = select(leads, idx, acc.best_idx)
+        let next_best = select(leads, sc, acc.best_score)
+        let next_sec = select((leads or tied), acc.best_score, select(acc.has_second, max(acc.second_score, sc), sc))
+        let next_ties = select(leads, 1, (acc.ties + select(tied, 1, 0)))
+        return CandidateScanAcc(ok_s, acc.mem, acc.frame, acc.candidates, next_idx, next_best, true, next_sec, next_ties)
+
+dec try_choose_move:
+    (m: MoveMemory, frame: BoardFrame, candidates: [int]) -> (bool, [int]):
+        let non_empty = (len(candidates) > 0)
+        let init = CandidateScanAcc(non_empty, m, frame, candidates, -1, 0, false, 0, 0)
+        let fin = fold(range_seq(0, len(candidates)), init, scan_candidate_step)
+        let unique_lead = select(not fin.has_second, (fin.ties == 1), stronger_score(fin.best_score, fin.second_score))
+        assert (not fin.ok or (unique_lead == (fin.ties == 1)))
+        let fallback: [int] = []
+        return (fin.ok, select(fin.ok, [fin.best_idx, fin.best_score, fin.ties], fallback))
+
+dec move_stats:
+    (m: MoveMemory) -> [int]:
+        return [m.positive, m.negative, len(m.weights.vals), MOVE_ADDRESS_CAP]
+
+dec main:
+    () -> int:
+        let m0 = move_memory_init(false, 1)
+        emit move_stats(m0)
+        return 0
