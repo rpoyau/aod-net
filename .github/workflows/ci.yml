@@ -1,0 +1,49 @@
+name: AOD-NET Self-Hosted Stage-2 Pure-Num CI
+
+on:
+  push:
+    branches: ["main", "dev"]
+  pull_request:
+    branches: ["main", "dev"]
+
+permissions:
+  contents: read
+
+jobs:
+  stage2-dn02-and-plants:
+    name: Self-Hosted aod-dec stage2 ELF64 DN02 Kernel & All 6 Python Plants
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout rpoyau/aod-net
+        uses: actions/checkout@v4
+        with:
+          path: aod-net
+
+      - name: Checkout rpoyau/aod-dec (dev)
+        uses: actions/checkout@v4
+        with:
+          repository: rpoyau/aod-dec
+          ref: dev
+          path: aod-dec
+
+      - name: Install pytest
+        run: python3 -m pip install pytest
+
+      - name: Bootstrap frozen stage0 -> stage2 ELF64 and compile dn02_kernel_daemon.dec
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          set -euo pipefail
+          cargo build --release --offline --manifest-path aod-dec/Cargo.toml -p stage0_bootstrap
+          mkdir -p aod-dec/target/stage2 aod-net/target
+          (cd aod-dec && ./target/release/stage0_bootstrap bootstrap-verify --emit-stage2 target/stage2/aodc_stage2 --json)
+          ./aod-net/stage2_num/build_stage2.sh aod-dec aod-net/target/stage2_dn02_kernel
+
+      - name: Run full DN02 6-plant suite, stage2 AF_UNIX & strict_num audit, and tier/teacher tests
+        env:
+          AOD_DEC: "${{ github.workspace }}/aod-dec"
+          AOD_STAGE2_BIN: "${{ github.workspace }}/aod-dec/target/stage2/aodc_stage2"
+          AOD_KERNEL_BIN: "${{ github.workspace }}/aod-net/target/stage2_dn02_kernel"
+          PYTHONPATH: "${{ github.workspace }}/aod-net"
+        run: |
+          pytest -v aod-net/tests/test_packed.py aod-net/tests/test_stage2_af_unix.py aod-net/tests/test_tiers_and_teacher.py

@@ -14,10 +14,12 @@ from .packed import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-KERNEL_DAEMON_DEC = REPO_ROOT / "kernel" / "daemon.dec"
+STAGE2_BUILD_SCRIPT = REPO_ROOT / "stage2_num" / "build_stage2.sh"
+STAGE2_KERNEL_DEC = REPO_ROOT / "stage2_num" / "dn02_kernel_daemon.dec"
+STAGE2_KERNEL_CACHE = REPO_ROOT / "target" / "stage2_dn02_kernel"
 
 
-def _resolve_aod_dec_paths():
+def _resolve_aod_dec_root():
     dec_root = os.environ.get("AOD_DEC")
     candidates = []
     if dec_root:
@@ -25,15 +27,33 @@ def _resolve_aod_dec_paths():
     candidates.append(REPO_ROOT.parent / "aod-dec")
 
     for cand in candidates:
-        stdlib = cand / "stdlib"
-        for profile in ("release", "debug"):
-            aodc = cand / "target" / profile / "aodc"
-            if aodc.is_file() and os.access(aodc, os.X_OK) and stdlib.is_dir():
-                return aodc, stdlib
+        if (cand / "stage0_bootstrap" / "Cargo.toml").is_file() and (
+            cand / "self_host" / "aodc_self.dec"
+        ).is_file():
+            return cand
 
     raise RuntimeError(
-        "Could not locate built aodc binary and stdlib; set AOD_DEC=/path/to/aod-dec"
+        "Could not locate aod-dec checkout with stage0_bootstrap/ and self_host/aodc_self.dec; set AOD_DEC=/path/to/aod-dec"
     )
+
+
+def ensure_stage2_kernel_bin():
+    """Compile (or reuse cached) static libc-free stage2 ELF64 binary for dn02_kernel_daemon.dec."""
+    kernel_bin = os.environ.get("AOD_KERNEL_BIN")
+    if kernel_bin:
+        return Path(kernel_bin)
+    if (
+        STAGE2_KERNEL_CACHE.is_file()
+        and os.access(STAGE2_KERNEL_CACHE, os.X_OK)
+        and STAGE2_KERNEL_CACHE.stat().st_mtime >= STAGE2_KERNEL_DEC.stat().st_mtime
+    ):
+        return STAGE2_KERNEL_CACHE
+    dec_root = _resolve_aod_dec_root()
+    subprocess.run(
+        [str(STAGE2_BUILD_SCRIPT), str(dec_root), str(STAGE2_KERNEL_CACHE)],
+        check=True,
+    )
+    return STAGE2_KERNEL_CACHE
 
 
 def _read_exact(read_fn, n):
@@ -47,32 +67,23 @@ def _read_exact(read_fn, n):
 
 
 class OperativeBusSession:
-    """Client session speaking length-prefixed DN02 binary frames to kernel/daemon.dec."""
+    """Client session speaking length-prefixed DN02 binary frames to stage2_num/dn02_kernel_daemon.dec."""
 
-    def __init__(self, tcp_addr=None, fuel=500_000_000):
+    def __init__(self, tcp_addr=None, unix_path=None, fuel=500_000_000):
+        del fuel  # self-hosted stage2 ELF64 executes natively without a VM fuel cap
         self.process = None
         self.sock = None
-        if tcp_addr is not None:
+        if unix_path is not None:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(10.0)
+            sock.connect(str(unix_path))
+            self.sock = sock
+        elif tcp_addr is not None:
             self.sock = socket.create_connection(tcp_addr, timeout=10.0)
         else:
-            kernel_bin = os.environ.get("AOD_KERNEL_BIN")
-            if kernel_bin:
-                cmd = [kernel_bin]
-            else:
-                aodc, stdlib = _resolve_aod_dec_paths()
-                cmd = [
-                    str(aodc),
-                    "run",
-                    "--fuel",
-                    str(fuel),
-                    "--stdlib",
-                    str(stdlib),
-                    "--mount",
-                    "stdio:/net/bus",
-                    str(KERNEL_DAEMON_DEC),
-                ]
+            kernel_bin = ensure_stage2_kernel_bin()
             self.process = subprocess.Popen(
-                cmd,
+                [str(kernel_bin)],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,

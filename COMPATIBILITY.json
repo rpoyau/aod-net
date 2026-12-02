@@ -108,5 +108,19 @@
         "forced_no_rest_control": {"win": 8, "draw": 1, "loss": 39, "voluntary_rests": 0}
       }
     }
+  },
+  "stage2_selfhost_num": {
+    "status": "PASS",
+    "aod_dec_repository": "https://github.com/rpoyau/aod-dec",
+    "aod_dec_branch": "dev",
+    "aod_dec_commit": "44c8a7de635603c35931811805c455e762e75464",
+    "aod_dec_tree": "b75177fad3140a208e74359f041f6be2b4fae927",
+    "stage2_sha256": "d0aa85c02af92121792973a6b25eca4fdb60dbfa2fd257bc8370bccc873f144a",
+    "stage2_bytes": 362235,
+    "rust_runtime_dependency": "NONE (stage0_bootstrap only; compiled kernel is static libc-free ELF64)",
+    "dn02_kernel_source": "stage2_num/dn02_kernel_daemon.dec",
+    "dn02_kernel_sha256": "f0fb0933a56a0145efcb7f7fea08cd2c174eb57cde03a2befda70252bb2dc5db",
+    "transports_verified": ["/net/bus (stdio framed DN02)", "AF_UNIX (framed DN02)"],
+    "six_python_plants_verified": ["bounce", "ballistic", "blackjack", "maze_nav", "rotation", "rotation_id"]
   }
 }
