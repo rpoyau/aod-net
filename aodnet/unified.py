@@ -42,6 +42,9 @@ PORT_HOT_MARY_Y = 11
 PORT_HOT_MARY_AMB = 12
 PORT_TTT_BOARD = 20
 PORT_CHESS_BOARD = 30
+PORT_CHESS_MATERIAL = 31
+PORT_CHESS_DEVELOPMENT = 32
+PORT_CHESS_STRUCTURE = 33
 PORT_REGULATOR_1D = 40
 PORT_BOOK_TEXT = 50
 PORT_SEARCH_PROXY = 60
@@ -202,11 +205,17 @@ class UnifiedDaemonClient:
         fold_enabled: bool = True,
         fold_threshold: int = 2,
         closure_cap: int = 4,
+        fold_cap: Optional[int] = None,
     ) -> dict[str, int]:
         fe = 1 if fold_enabled else 0
-        return self._parse_inspect(
-            self.ok(f"configure {span} {route_cap} {branch_cap} {evict_mode} {fe} {fold_threshold} {closure_cap}")
-        )
+        cmd = f"configure {span} {route_cap} {branch_cap} {evict_mode} {fe} {fold_threshold} {closure_cap}"
+        if fold_cap is not None:
+            cmd = f"{cmd} {int(fold_cap)}"
+        return self._parse_inspect(self.ok(cmd))
+
+    def set_fold_cap(self, fold_cap: int) -> tuple[int, int]:
+        vals = self.ok(f"set_fold_cap {int(fold_cap)}")
+        return (vals[0], vals[1])
 
     def inspect(self) -> dict[str, int]:
         return self._parse_inspect(self.ok("inspect"))
@@ -923,6 +932,7 @@ class UnifiedTieredEngine:
         fold_enabled: bool = True,
         fold_threshold: int = 2,
         closure_cap: int = 4,
+        fold_cap: Optional[int] = None,
         ssd_max_routes: Optional[int] = None,
         hydrate_on_start: bool = True,
     ) -> None:
@@ -937,6 +947,7 @@ class UnifiedTieredEngine:
             fold_enabled=self.fold_enabled,
             fold_threshold=fold_threshold,
             closure_cap=closure_cap,
+            fold_cap=fold_cap,
         )
         self.ssd = TernaryBranchStore(ssd_path, max_routes=ssd_max_routes)
         self.gpu = GpuUnifiedSlab()
@@ -950,6 +961,9 @@ class UnifiedTieredEngine:
             except Exception:
                 self.close()
                 raise
+
+    def set_fold_cap(self, fold_cap: int) -> tuple[int, int]:
+        return self.cpu.set_fold_cap(fold_cap)
 
     def __enter__(self) -> "UnifiedTieredEngine":
         return self

@@ -38,6 +38,7 @@ try {
         "lcx/transfer.dec",
         "lcx/phrase_smoke.dec",
         "boards/smoke_watch.dec",
+        "boards/chess_fide.dec",
         "game/routed_smoke.dec",
         "lcx/stream_smoke.dec",
         "kernel/unified_smoke.dec",
@@ -54,6 +55,7 @@ try {
         "lcx/stream_daemon.dec",
         "boards/frame.dec",
         "boards/motor.dec",
+        "chess_phases.dec",
         "session.dec",
         "game/board.dec",
         "game/net.dec",
@@ -67,7 +69,7 @@ try {
         "plants/bus_multi_plant.dec",
     ];
 
-    // 1. Canonical format + 6-hook native Dec audit across all 32 .dec files in aod-net
+    // 1. Canonical format + 6-hook native Dec audit across all .dec files in aod-net
     for (const rel of allDec) {
         runChecked(aodc, ["fmt", "--check", rel]);
         const audit = JSON.parse(runChecked(aodc, ["audit-dec", "--stdlib", stdlib, "--json", rel]));
@@ -75,7 +77,7 @@ try {
         assert.equal(audit.hooks_passed, 6, `expected 6/6 hooks on ${rel}`);
     }
 
-    // 2. 4-mode exact parity (VM, serialized IR compile+exec, ORC LLJIT -O2, standalone AOT -O2) on all 12 standalone programs
+    // 2. 4-mode exact parity (VM, serialized IR compile+exec, ORC LLJIT -O2, standalone AOT -O2) on all standalone programs
     const parityResults = {};
     for (const rel of plants) {
         const stem = rel.split("/").pop().replace(".dec", "");
@@ -91,6 +93,16 @@ try {
         assert.equal(vmOut, jitOut, `VM vs JIT mismatch on ${rel}`);
         assert.equal(vmOut, aotOut, `VM vs AOT mismatch on ${rel}`);
         parityResults[stem] = vmOut.trim().split("\n");
+    }
+
+    // 2b. Native compiled JIT -O2 == AOT -O2 exact parity on full Gate 7 + 4200-fold chess_phases.dec
+    {
+        const cpBin = join(workDir, "chess_phases.elf");
+        const cpJit = runChecked(aodc, ["jit", "-O2", "--fuel", "150000000", "--stdlib", stdlib, "chess_phases.dec"]);
+        runChecked(aodc, ["build", "-O2", "--stdlib", stdlib, "chess_phases.dec", "-o", cpBin]);
+        const cpAot = runChecked(cpBin, ["--fuel", "150000000"]);
+        assert.equal(cpJit, cpAot, "JIT vs AOT mismatch on chess_phases.dec");
+        parityResults.chess_phases = cpAot.trim().split("\n");
     }
 
     // 3. Live 2-process TCP Binary DN02 Universal Kernel Daemon serving multiple distinct plants
