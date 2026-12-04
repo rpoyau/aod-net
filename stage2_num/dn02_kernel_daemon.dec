@@ -3,20 +3,19 @@
 # (ZERO Rust runtime, ZERO LLVM, ZERO lower numeric primitives; uses `aod::sys` framed streams + TCO + arena reclamation).
 
 use aod::sys:
-    accept_stream, arena_mark, arena_reset, cli_args, push_octet,
-    read_stream_frame, u16_le_bytes, write_stream_frame
+    accept_stream, arena_mark, arena_reset, cli_args, read_stream_frame, u16_le_nums, write_stream_frame
 
 # ============================================================================
 # Section 1: Pure-`num` Helpers & Balanced-Ternary DN02 Binary Codec
 # ============================================================================
 
 struct UnpackWord:
-    ok: bool
+    ok: num
     val: num
 
-struct UnpackBools:
-    ok: bool
-    vals: [bool]
+struct UnpackInds:
+    ok: num
+    vals: [num]
 
 struct DuonicPulse:
     channel: num
@@ -35,30 +34,30 @@ struct DuonicCurrent:
     sadar_flux: num
 
 struct DuonicInitSpec:
-    ok: bool
+    ok: num
     motor_count: num
     c3_cap: num
     win_len: num
     max_relations: num
-    mindful_reflex: bool
+    mindful_reflex: num
 
 struct DuonicBoundaryFrame:
-    ok: bool
+    ok: num
     outer_close: num
     action_echo_id: num
     return_traversals: num
-    admissible: [bool]
+    admissible: [num]
     pulses: [DuonicPulse]
 
 struct DuonicMotorFrame:
-    status_ok: bool
+    status_ok: num
     cut: num
     action_id: num
     command_u: num
     selected_motor: num
     removed_motor: num
     restored_motor: num
-    changed_by_carriage: bool
+    changed_by_carriage: num
     op_sources: [num]
     actuated_sigma: num
     actuated_current: num
@@ -76,66 +75,66 @@ dec num_max(a: num, b: num) -> num:
 dec num_signum(x: num) -> num:
     select(x > 0, 1, select(x < 0, -1, 0))
 
-dec join_bytes_range(xs: [bytes], lo: num, hi: num) -> bytes:
+dec join_seq_range(xs: [[num]], lo: num, hi: num) -> [num]:
     let n = hi - lo
     select(
         n <= 0,
-        b"",
-        select(n == 1, xs[lo], join_bytes_split(xs, lo, hi)),
+        "",
+        select(n == 1, xs[lo], join_seq_split(xs, lo, hi)),
     )
 
-dec join_bytes_split(xs: [bytes], lo: num, hi: num) -> bytes:
+dec join_seq_split(xs: [[num]], lo: num, hi: num) -> [num]:
     let mid = lo + ((hi - lo) // 2)
-    concat_bytes(join_bytes_range(xs, lo, mid), join_bytes_range(xs, mid, hi))
+    concat(join_seq_range(xs, lo, mid), join_seq_range(xs, mid, hi))
 
-dec join_bytes(xs: [bytes]) -> bytes:
-    join_bytes_range(xs, 0, len(xs))
+dec join_seq(xs: [[num]]) -> [num]:
+    join_seq_range(xs, 0, len(xs))
 
-dec contains_num_loop(xs: [num], target: num, idx: num, n: num) -> bool:
+dec contains_num_loop(xs: [num], target: num, idx: num, n: num) -> num:
     select(
         idx >= n,
-        false,
-        select(xs[idx] == target, true, contains_num_loop(xs, target, idx + 1, n)),
+        0,
+        select(xs[idx] == target, 1, contains_num_loop(xs, target, idx + 1, n)),
     )
 
-dec contains_num(xs: [num], target: num) -> bool:
+dec contains_num(xs: [num], target: num) -> num:
     contains_num_loop(xs, target, 0, len(xs))
 
-dec num_list_eq_loop(a: [num], b: [num], idx: num, n: num) -> bool:
+dec num_list_eq_loop(a: [num], b: [num], idx: num, n: num) -> num:
     select(
         idx >= n,
-        true,
-        select(a[idx] == b[idx], num_list_eq_loop(a, b, idx + 1, n), false),
+        1,
+        select(a[idx] == b[idx], num_list_eq_loop(a, b, idx + 1, n), 0),
     )
 
-dec num_list_eq(a: [num], b: [num]) -> bool:
-    select(len(a) != len(b), false, num_list_eq_loop(a, b, 0, len(a)))
+dec num_list_eq(a: [num], b: [num]) -> num:
+    select(len(a) != len(b), 0, num_list_eq_loop(a, b, 0, len(a)))
 
-dec u16_le_at(raw: bytes, off: num) -> num:
+dec u16_le_at(raw: [num], off: num) -> num:
     raw[off] + raw[off + 1] * 256
 
-dec trit_to_lane(t: num) -> num:
+dec polar_to_lane(t: num) -> num:
     select(t == -1, 2, select(t == 1, 1, 0))
 
-dec lane_to_trit_checked(lane: num) -> UnpackWord:
+dec lane_to_polar_checked(lane: num) -> UnpackWord:
     select(
         lane == 0,
-        UnpackWord(true, 0),
+        UnpackWord(1, 0),
         select(
             lane == 1,
-            UnpackWord(true, 1),
-            select(lane == 2, UnpackWord(true, -1), UnpackWord(false, 0)),
+            UnpackWord(1, 1),
+            select(lane == 2, UnpackWord(1, -1), UnpackWord(0, 0)),
         ),
     )
 
-dec pack_trit_word64_loop(rem_n: num, byte_idx: num, acc: bytes) -> bytes:
+dec pack_word64_loop(rem_n: num, byte_idx: num, acc: [num]) -> [num]:
     select(
         byte_idx >= 8,
         acc,
-        pack_trit_word64_byte(rem_n, byte_idx, acc),
+        pack_word64_byte(rem_n, byte_idx, acc),
     )
 
-dec pack_trit_word64_byte(n0: num, byte_idx: num, acc: bytes) -> bytes:
+dec pack_word64_byte(n0: num, byte_idx: num, acc: [num]) -> [num]:
     let d0 = ((n0 + 1) % 3) - 1
     let n1 = (n0 + 1) // 3
     let d1 = ((n1 + 1) % 3) - 1
@@ -144,89 +143,89 @@ dec pack_trit_word64_byte(n0: num, byte_idx: num, acc: bytes) -> bytes:
     let n3 = (n2 + 1) // 3
     let d3 = ((n3 + 1) % 3) - 1
     let n4 = (n3 + 1) // 3
-    let bv = trit_to_lane(d0) + trit_to_lane(d1) * 4 + trit_to_lane(d2) * 16 + trit_to_lane(d3) * 64
-    pack_trit_word64_loop(n4, byte_idx + 1, push_octet(acc, bv))
+    let bv = polar_to_lane(d0) + polar_to_lane(d1) * 4 + polar_to_lane(d2) * 16 + polar_to_lane(d3) * 64
+    pack_word64_loop(n4, byte_idx + 1, push(acc, bv))
 
-dec pack_trit_word64(v: num) -> bytes:
-    pack_trit_word64_loop(v, 0, b"")
+dec pack_word64(v: num) -> [num]:
+    pack_word64_loop(v, 0, "")
 
-dec unpack_trit_word64_loop(raw: bytes, off: num, byte_idx: num, acc: num) -> UnpackWord:
+dec unpack_word64_loop(raw: [num], off: num, byte_idx: num, acc: num) -> UnpackWord:
     select(
         byte_idx < 0,
-        UnpackWord(true, acc),
-        unpack_trit_word64_byte(raw, off, byte_idx, acc),
+        UnpackWord(1, acc),
+        unpack_word64_byte(raw, off, byte_idx, acc),
     )
 
-dec unpack_trit_word64_byte(raw: bytes, off: num, byte_idx: num, acc: num) -> UnpackWord:
+dec unpack_word64_byte(raw: [num], off: num, byte_idx: num, acc: num) -> UnpackWord:
     let bv = raw[off + byte_idx]
     let l0 = bv % 4
     let l1 = (bv // 4) % 4
     let l2 = (bv // 16) % 4
     let l3 = (bv // 64) % 4
     let ok = l0 != 3 and l1 != 3 and l2 != 3 and l3 != 3
-    let t3 = select(l3 == 2, -1, l3)
-    let t2 = select(l2 == 2, -1, l2)
-    let t1 = select(l1 == 2, -1, l1)
-    let t0 = select(l0 == 2, -1, l0)
-    let a1 = acc * 3 + t3
-    let a2 = a1 * 3 + t2
-    let a3 = a2 * 3 + t1
-    let a4 = a3 * 3 + t0
-    select(ok, unpack_trit_word64_loop(raw, off, byte_idx - 1, a4), UnpackWord(false, 0))
+    let tr3 = select(l3 == 2, -1, l3)
+    let tr2 = select(l2 == 2, -1, l2)
+    let tr1 = select(l1 == 2, -1, l1)
+    let tr0 = select(l0 == 2, -1, l0)
+    let a1 = acc * 3 + tr3
+    let a2 = a1 * 3 + tr2
+    let a3 = a2 * 3 + tr1
+    let a4 = a3 * 3 + tr0
+    select(ok, unpack_word64_loop(raw, off, byte_idx - 1, a4), UnpackWord(0, 0))
 
-dec unpack_trit_word64(raw: bytes, off: num) -> UnpackWord:
-    unpack_trit_word64_loop(raw, off, 7, 0)
+dec unpack_word64(raw: [num], off: num) -> UnpackWord:
+    unpack_word64_loop(raw, off, 7, 0)
 
 dec pow4_small(k: num) -> num:
     select(k == 0, 1, select(k == 1, 4, select(k == 2, 16, 64)))
 
-dec unpack_adm_loop(raw: bytes, base: num, idx: num, count: num, acc: [bool]) -> UnpackBools:
+dec unpack_adm_loop(raw: [num], base: num, idx: num, count: num, acc: [num]) -> UnpackInds:
     select(
         idx >= count,
-        UnpackBools(true, acc),
+        UnpackInds(1, acc),
         unpack_adm_step(raw, base, idx, count, acc),
     )
 
-dec unpack_adm_step(raw: bytes, base: num, idx: num, count: num, acc: [bool]) -> UnpackBools:
+dec unpack_adm_step(raw: [num], base: num, idx: num, count: num, acc: [num]) -> UnpackInds:
     let bv = raw[base + (idx // 4)]
     let lane = (bv // pow4_small(idx % 4)) % 4
     select(
         lane == 0 or lane == 1,
         unpack_adm_loop(raw, base, idx + 1, count, push(acc, lane == 1)),
-        UnpackBools(false, acc),
+        UnpackInds(0, acc),
     )
 
-dec check_adm_pad(raw: bytes, base: num, count: num) -> bool:
+dec check_adm_pad(raw: [num], base: num, count: num) -> num:
     let rem = count % 4
     select(
         rem == 0,
-        true,
+        1,
         (raw[base + (count // 4)] // pow4_small(rem)) == 0,
     )
 
-dec zeros_7_at(raw: bytes, off: num) -> bool:
+dec zeros_7_at(raw: [num], off: num) -> num:
     raw[off + 1] == 0 and raw[off + 2] == 0 and raw[off + 3] == 0 and raw[off + 4] == 0 and raw[off + 5] == 0 and raw[off + 6] == 0 and raw[off + 7] == 0
 
 struct UnpackPulses:
-    ok: bool
+    ok: num
     pulses: [DuonicPulse]
 
-dec unpack_pulses_loop(raw: bytes, off: num, rem: num, acc: [DuonicPulse]) -> UnpackPulses:
+dec unpack_pulses_loop(raw: [num], off: num, rem: num, acc: [DuonicPulse]) -> UnpackPulses:
     select(
         rem <= 0,
-        UnpackPulses(true, acc),
+        UnpackPulses(1, acc),
         unpack_pulse_step(raw, off, rem, acc),
     )
 
-dec unpack_pulse_step(raw: bytes, off: num, rem: num, acc: [DuonicPulse]) -> UnpackPulses:
-    let sg = lane_to_trit_checked(raw[off])
+dec unpack_pulse_step(raw: [num], off: num, rem: num, acc: [DuonicPulse]) -> UnpackPulses:
+    let sg = lane_to_polar_checked(raw[off])
     let z_ok = zeros_7_at(raw, off)
-    let ch = unpack_trit_word64(raw, off + 8)
-    let c3 = unpack_trit_word64(raw, off + 16)
-    let rd = unpack_trit_word64(raw, off + 24)
-    let wl = unpack_trit_word64(raw, off + 32)
-    let ln = unpack_trit_word64(raw, off + 40)
-    let ld = unpack_trit_word64(raw, off + 48)
+    let ch = unpack_word64(raw, off + 8)
+    let c3 = unpack_word64(raw, off + 16)
+    let rd = unpack_word64(raw, off + 24)
+    let wl = unpack_word64(raw, off + 32)
+    let ln = unpack_word64(raw, off + 40)
+    let ld = unpack_word64(raw, off + 48)
     let ok = sg.ok and z_ok and ch.ok and c3.ok and rd.ok and wl.ok and ln.ok and ld.ok and ld.val > 0
     select(
         ok,
@@ -236,11 +235,11 @@ dec unpack_pulse_step(raw: bytes, off: num, rem: num, acc: [DuonicPulse]) -> Unp
             rem - 1,
             push(acc, DuonicPulse(ch.val, sg.val, c3.val, rd.val, wl.val, ln.val / ld.val)),
         ),
-        UnpackPulses(false, acc),
+        UnpackPulses(0, acc),
     )
 
-dec decode_init_spec(raw: bytes) -> DuonicInitSpec:
-    let ok_hdr = len(raw) == 16 and slice_bytes(raw, 0, 4) == b"DN02" and raw[4] == 0
+dec decode_init_spec(raw: [num]) -> DuonicInitSpec:
+    let ok_hdr = len(raw) == 16 and slice(raw, 0, 4) == "DN02" and raw[4] == 0
     let ok_mr = ok_hdr and (raw[5] == 0 or raw[5] == 1)
     let mc = select(ok_mr, u16_le_at(raw, 6), 0)
     let c3 = select(ok_mr, u16_le_at(raw, 8), 0)
@@ -248,19 +247,19 @@ dec decode_init_spec(raw: bytes) -> DuonicInitSpec:
     let mr = select(ok_mr, u16_le_at(raw, 12), 0)
     let res = select(ok_mr, u16_le_at(raw, 14), 1)
     let ok = ok_mr and mc >= 1 and c3 >= 1 and wl >= 1 and mr >= 1 and res == 0
-    DuonicInitSpec(ok, mc, c3, wl, mr, select(ok_mr, raw[5] == 1, true))
+    DuonicInitSpec(ok, mc, c3, wl, mr, select(ok_mr, raw[5] == 1, 1))
 
 dec empty_boundary_frame() -> DuonicBoundaryFrame:
-    let ea: [bool] = []
+    let ea: [num] = []
     let ep: [DuonicPulse] = []
-    DuonicBoundaryFrame(false, 0, 0, 0, ea, ep)
+    DuonicBoundaryFrame(0, 0, 0, 0, ea, ep)
 
-dec decode_boundary_frame(raw: bytes) -> DuonicBoundaryFrame:
-    let ok_hdr = len(raw) >= 26 and slice_bytes(raw, 0, 4) == b"DN02" and raw[4] == 1
+dec decode_boundary_frame(raw: [num]) -> DuonicBoundaryFrame:
+    let ok_hdr = len(raw) >= 26 and slice(raw, 0, 4) == "DN02" and raw[4] == 1
     select(ok_hdr, decode_boundary_body(raw), empty_boundary_frame())
 
-dec decode_boundary_body(raw: bytes) -> DuonicBoundaryFrame:
-    let oc = lane_to_trit_checked(raw[5])
+dec decode_boundary_body(raw: [num]) -> DuonicBoundaryFrame:
+    let oc = lane_to_polar_checked(raw[5])
     let p_cnt = u16_le_at(raw, 6)
     let a_cnt = u16_le_at(raw, 8)
     let a_bytes = (a_cnt + 3) // 4
@@ -272,10 +271,10 @@ dec decode_boundary_body(raw: bytes) -> DuonicBoundaryFrame:
         empty_boundary_frame(),
     )
 
-dec decode_boundary_payload(raw: bytes, oc: num, p_cnt: num, a_cnt: num, a_bytes: num) -> DuonicBoundaryFrame:
-    let echo = unpack_trit_word64(raw, 10)
-    let trav = unpack_trit_word64(raw, 18)
-    let empty_b: [bool] = []
+dec decode_boundary_payload(raw: [num], oc: num, p_cnt: num, a_cnt: num, a_bytes: num) -> DuonicBoundaryFrame:
+    let echo = unpack_word64(raw, 10)
+    let trav = unpack_word64(raw, 18)
+    let empty_b: [num] = []
     let adm = unpack_adm_loop(raw, 26, 0, a_cnt, empty_b)
     let pad_ok = check_adm_pad(raw, 26, a_cnt)
     let empty_p: [DuonicPulse] = []
@@ -283,41 +282,41 @@ dec decode_boundary_payload(raw: bytes, oc: num, p_cnt: num, a_cnt: num, a_bytes
     let ok = echo.ok and trav.ok and echo.val >= 0 and trav.val >= 0 and adm.ok and pad_ok and ps.ok
     DuonicBoundaryFrame(ok, oc, echo.val, trav.val, adm.vals, ps.pulses)
 
-dec encode_op_sources_loop(ops: [num], idx: num, n: num, acc: [bytes]) -> [bytes]:
+dec encode_op_sources_loop(ops: [num], idx: num, n: num, acc: [[num]]) -> [[num]]:
     select(
         idx >= n,
         acc,
-        encode_op_sources_loop(ops, idx + 1, n, push(acc, pack_trit_word64(ops[idx]))),
+        encode_op_sources_loop(ops, idx + 1, n, push(acc, pack_word64(ops[idx]))),
     )
 
-dec encode_motor_frame(mf: DuonicMotorFrame) -> bytes:
-    let h0 = push_octet(b"DN02", 2)
-    let h1 = push_octet(h0, trit_to_lane(mf.actuated_sigma))
-    let h2 = push_octet(h1, select(mf.changed_by_carriage, 1, 0))
-    let h3 = push_octet(h2, select(mf.status_ok, 1, 0))
-    let hdr = concat_bytes(h3, u16_le_bytes(len(mf.op_sources)))
+dec encode_motor_frame(mf: DuonicMotorFrame) -> [num]:
+    let h0 = push("DN02", 2)
+    let h1 = push(h0, polar_to_lane(mf.actuated_sigma))
+    let h2 = push(h1, select(mf.changed_by_carriage, 1, 0))
+    let h3 = push(h2, select(mf.status_ok, 1, 0))
+    let hdr = concat(h3, u16_le_nums(len(mf.op_sources)))
     let base_parts = [
         hdr,
-        pack_trit_word64(mf.cut),
-        pack_trit_word64(mf.action_id),
-        pack_trit_word64(mf.command_u),
-        pack_trit_word64(mf.selected_motor),
-        pack_trit_word64(mf.removed_motor),
-        pack_trit_word64(mf.restored_motor),
-        pack_trit_word64(num_part(mf.actuated_current)),
-        pack_trit_word64(den_part(mf.actuated_current)),
-        pack_trit_word64(num_part(mf.shed_excess)),
-        pack_trit_word64(den_part(mf.shed_excess)),
+        pack_word64(mf.cut),
+        pack_word64(mf.action_id),
+        pack_word64(mf.command_u),
+        pack_word64(mf.selected_motor),
+        pack_word64(mf.removed_motor),
+        pack_word64(mf.restored_motor),
+        pack_word64(num_part(mf.actuated_current)),
+        pack_word64(den_part(mf.actuated_current)),
+        pack_word64(num_part(mf.shed_excess)),
+        pack_word64(den_part(mf.shed_excess)),
     ]
-    join_bytes(encode_op_sources_loop(mf.op_sources, 0, len(mf.op_sources), base_parts))
+    join_seq(encode_op_sources_loop(mf.op_sources, 0, len(mf.op_sources), base_parts))
 
 dec empty_motor_frame() -> DuonicMotorFrame:
     let eo: [num] = []
-    DuonicMotorFrame(false, 0, 0, 0, -1, -1, -1, false, eo, 0, 0, 0)
+    DuonicMotorFrame(0, 0, 0, 0, -1, -1, -1, 0, eo, 0, 0, 0)
 
 dec ack_motor_frame(cut: num) -> DuonicMotorFrame:
     let eo: [num] = []
-    DuonicMotorFrame(true, cut, 0, 0, -1, -1, -1, false, eo, 0, 0, 0)
+    DuonicMotorFrame(1, cut, 0, 0, -1, -1, -1, 0, eo, 0, 0, 0)
 
 # ============================================================================
 # Section 2: Pure-`num` OperativeNet Domain-Blind Engine
@@ -352,10 +351,10 @@ struct PresentCoords:
     max_relations: num
     pressure: num
     gain: num
-    mindful_reflex: bool
+    mindful_reflex: num
     currents: [num]
     sources: [num]
-    admissible: [bool]
+    admissible: [num]
     cycle_count: num
     shedding_count: num
     flux_accum: num
@@ -363,7 +362,7 @@ struct PresentCoords:
 struct ClosureMemory:
     next_action_id: num
     next_event_id: num
-    has_pending: bool
+    has_pending: num
     pending_action: IssuedAction
     window_actions: [IssuedAction]
 
@@ -376,7 +375,7 @@ struct MotorDecision:
     selected_slot: num
     removed_slot: num
     restored_slot: num
-    changed_by_carriage: bool
+    changed_by_carriage: num
 
 struct UpsertOut:
     rels: [RetainedRelation]
@@ -384,7 +383,7 @@ struct UpsertOut:
     shed_added: num
 
 struct StepOut:
-    ok: bool
+    ok: num
     net: OperativeNet
     motor: DuonicMotorFrame
 
@@ -409,22 +408,22 @@ dec admit_sensor_pulse(p: DuonicPulse) -> DuonicCurrent:
 dec repeat_num_loop(n: num, v: num, acc: [num]) -> [num]:
     select(n <= 0, acc, repeat_num_loop(n - 1, v, push(acc, v)))
 
-dec repeat_bool_loop(n: num, v: bool, acc: [bool]) -> [bool]:
-    select(n <= 0, acc, repeat_bool_loop(n - 1, v, push(acc, v)))
+dec repeat_ind_loop(n: num, v: num, acc: [num]) -> [num]:
+    select(n <= 0, acc, repeat_ind_loop(n - 1, v, push(acc, v)))
 
 dec empty_issued_action() -> IssuedAction:
     let es: [num] = []
     IssuedAction(0, 0, 0, 0, -1, es, 0)
 
-dec operative_net_init(self_id: num, motor_count: num, c3_cap: num, win_len: num, max_relations: num, mindful_reflex: bool) -> OperativeNet:
+dec operative_net_init(self_id: num, motor_count: num, c3_cap: num, win_len: num, max_relations: num, mindful_reflex: num) -> OperativeNet:
     let en: [num] = []
-    let eb: [bool] = []
+    let eb: [num] = []
     let ew: [IssuedAction] = []
     let er: [RetainedRelation] = []
     let curs = repeat_num_loop(motor_count, 0, en)
-    let adms = repeat_bool_loop(motor_count, true, eb)
+    let adms = repeat_ind_loop(motor_count, 1, eb)
     let x0 = PresentCoords(self_id, 0, motor_count, c3_cap, win_len, max_relations, 1, 1, mindful_reflex, curs, en, adms, 0, 0, 0)
-    let mc0 = ClosureMemory(1, 1, false, empty_issued_action(), ew)
+    let mc0 = ClosureMemory(1, 1, 0, empty_issued_action(), ew)
     OperativeNet(x0, mc0, er)
 
 dec edge_lineage_key(source_i: num, motor_slot: num, motor_count: num) -> num:
@@ -531,14 +530,14 @@ dec eval_currents(x: PresentCoords, rels: [RetainedRelation], srcs: [num], skip_
     let empty_c: [num] = []
     eval_currents_loop(x, rels, srcs, skip_src, 0, empty_c)
 
-dec pick_motor_arm_loop(curs: [num], adm: [bool], gate_open: num, idx: num, has_w: bool, w_slot: num, w_ret: num) -> num:
+dec pick_motor_arm_loop(curs: [num], adm: [num], gate_open: num, idx: num, has_w: num, w_slot: num, w_ret: num) -> num:
     select(
         idx >= len(curs),
         w_slot,
         pick_motor_arm_step(curs, adm, gate_open, idx, has_w, w_slot, w_ret),
     )
 
-dec pick_motor_arm_step(curs: [num], adm: [bool], gate_open: num, idx: num, has_w: bool, w_slot: num, w_ret: num) -> num:
+dec pick_motor_arm_step(curs: [num], adm: [num], gate_open: num, idx: num, has_w: num, w_slot: num, w_ret: num) -> num:
     let is_adm = adm[idx]
     let c = curs[idx]
     let leads = is_adm and ((not has_w) or (gate_open * (c - w_ret) > 0))
@@ -552,19 +551,19 @@ dec pick_motor_arm_step(curs: [num], adm: [bool], gate_open: num, idx: num, has_
         select(leads, c, w_ret),
     )
 
-dec pick_motor(curs: [num], adm: [bool]) -> MotorDecision:
-    let act_s = pick_motor_arm_loop(curs, adm, 1, 0, false, -1, 0)
-    let rem_s = pick_motor_arm_loop(curs, adm, 0, 0, false, -1, 0)
+dec pick_motor(curs: [num], adm: [num]) -> MotorDecision:
+    let act_s = pick_motor_arm_loop(curs, adm, 1, 0, 0, -1, 0)
+    let rem_s = pick_motor_arm_loop(curs, adm, 0, 0, 0, -1, 0)
     MotorDecision(act_s, rem_s, act_s, act_s != rem_s)
 
-dec scan_op_sources_loop(x: PresentCoords, rels: [RetainedRelation], srcs: [num], adm: [bool], actual_curs: [num], actual_m: num, idx: num, acc: [num]) -> [num]:
+dec scan_op_sources_loop(x: PresentCoords, rels: [RetainedRelation], srcs: [num], adm: [num], actual_curs: [num], actual_m: num, idx: num, acc: [num]) -> [num]:
     select(
         idx >= len(srcs),
         acc,
         scan_op_sources_step(x, rels, srcs, adm, actual_curs, actual_m, idx, acc),
     )
 
-dec scan_op_sources_step(x: PresentCoords, rels: [RetainedRelation], srcs: [num], adm: [bool], actual_curs: [num], actual_m: num, idx: num, acc: [num]) -> [num]:
+dec scan_op_sources_step(x: PresentCoords, rels: [RetainedRelation], srcs: [num], adm: [num], actual_curs: [num], actual_m: num, idx: num, acc: [num]) -> [num]:
     let s = srcs[idx]
     let c_minus = eval_currents(x, rels, srcs, s)
     let d_minus = pick_motor(c_minus, adm)
@@ -572,12 +571,12 @@ dec scan_op_sources_step(x: PresentCoords, rels: [RetainedRelation], srcs: [num]
     scan_op_sources_loop(x, rels, srcs, adm, actual_curs, actual_m, idx + 1, select(is_op, push(acc, s), acc))
 
 struct PulseCheckOut:
-    ok: bool
+    ok: num
     sources: [num]
     overhang_sum: num
     flux_sum: num
 
-dec check_pulses_loop(ps: [DuonicPulse], idx: num, ok: bool, srcs: [num], oh: num, fl: num) -> PulseCheckOut:
+dec check_pulses_loop(ps: [DuonicPulse], idx: num, ok: num, srcs: [num], oh: num, fl: num) -> PulseCheckOut:
     select(
         (not ok) or idx >= len(ps),
         PulseCheckOut(ok, srcs, oh, fl),
@@ -600,7 +599,7 @@ dec try_step_operative_net(net: OperativeNet, frame: DuonicBoundaryFrame) -> Ste
     let trav_ok = frame.return_traversals >= 0
     let echo_ok = select(
         frame.action_echo_id == 0,
-        true,
+        1,
         net.mc.has_pending and frame.action_echo_id == net.mc.pending_action.action_id and net.mc.pending_action.issue_cut < net.x.cut,
     )
     let es: [num] = []
@@ -608,7 +607,7 @@ dec try_step_operative_net(net: OperativeNet, frame: DuonicBoundaryFrame) -> Ste
     select(
         pc.ok,
         apply_valid_operative_step(net, frame, pc),
-        StepOut(false, net, empty_motor_frame()),
+        StepOut(0, net, empty_motor_frame()),
     )
 
 dec apply_valid_operative_step(net: OperativeNet, frame: DuonicBoundaryFrame, pc: PulseCheckOut) -> StepOut:
@@ -682,7 +681,7 @@ dec apply_valid_operative_step(net: OperativeNet, frame: DuonicBoundaryFrame, pc
     )
     let changed = (sel_m != dec_removed.selected_slot) or (not num_list_eq(cur_actual, cur_removed))
     let mf = DuonicMotorFrame(
-        true,
+        1,
         net.x.cut,
         issued_id,
         issued_u,
@@ -695,20 +694,20 @@ dec apply_valid_operative_step(net: OperativeNet, frame: DuonicBoundaryFrame, pc
         sel_cur,
         shed_exc,
     )
-    StepOut(true, OperativeNet(next_x, next_mc, rels_after), mf)
+    StepOut(1, OperativeNet(next_x, next_mc, rels_after), mf)
 
 # ============================================================================
 # Section 3: TCO Framed Stream Server Loop (with Wire-Scratch Arena Reclamation)
 # ============================================================================
 
-dec send_frame_reclaimed(bus: bytes, mf: DuonicMotorFrame) -> num:
+dec send_frame_reclaimed(bus: [num], mf: DuonicMotorFrame) -> num:
     let mk = arena_mark()
     let enc = encode_motor_frame(mf)
     let _w = write_stream_frame(bus, enc)
     let _rec = arena_reset(mk)
     0
 
-dec serve_dn02_loop(bus: bytes, net: OperativeNet, turns: num) -> num:
+dec serve_dn02_loop(bus: [num], net: OperativeNet, turns: num) -> num:
     let raw = read_stream_frame(bus, 16384)
     select(
         len(raw) == 0,
@@ -716,19 +715,19 @@ dec serve_dn02_loop(bus: bytes, net: OperativeNet, turns: num) -> num:
         dispatch_dn02_frame(bus, net, turns, raw),
     )
 
-dec dispatch_dn02_frame(bus: bytes, net: OperativeNet, turns: num, raw: bytes) -> num:
-    let is_dn02 = len(raw) >= 5 and slice_bytes(raw, 0, 4) == b"DN02"
+dec dispatch_dn02_frame(bus: [num], net: OperativeNet, turns: num, raw: [num]) -> num:
+    let is_dn02 = len(raw) >= 5 and slice(raw, 0, 4) == "DN02"
     select(
         not is_dn02,
         reject_and_continue(bus, net, turns),
         dispatch_dn02_kind(bus, net, turns, raw[4], raw),
     )
 
-dec reject_and_continue(bus: bytes, net: OperativeNet, turns: num) -> num:
+dec reject_and_continue(bus: [num], net: OperativeNet, turns: num) -> num:
     let _s = send_frame_reclaimed(bus, empty_motor_frame())
     serve_dn02_loop(bus, net, turns + 1)
 
-dec dispatch_dn02_kind(bus: bytes, net: OperativeNet, turns: num, kind: num, raw: bytes) -> num:
+dec dispatch_dn02_kind(bus: [num], net: OperativeNet, turns: num, kind: num, raw: [num]) -> num:
     select(
         kind == 0,
         handle_init_frame(bus, net, turns, raw),
@@ -743,7 +742,7 @@ dec dispatch_dn02_kind(bus: bytes, net: OperativeNet, turns: num, kind: num, raw
         ),
     )
 
-dec handle_init_frame(bus: bytes, net: OperativeNet, turns: num, raw: bytes) -> num:
+dec handle_init_frame(bus: [num], net: OperativeNet, turns: num, raw: [num]) -> num:
     let spec = decode_init_spec(raw)
     let next_net = select(
         spec.ok,
@@ -753,20 +752,20 @@ dec handle_init_frame(bus: bytes, net: OperativeNet, turns: num, raw: bytes) -> 
     let _s = send_frame_reclaimed(bus, select(spec.ok, ack_motor_frame(0), empty_motor_frame()))
     serve_dn02_loop(bus, next_net, turns + 1)
 
-dec handle_boundary_frame(bus: bytes, net: OperativeNet, turns: num, raw: bytes) -> num:
+dec handle_boundary_frame(bus: [num], net: OperativeNet, turns: num, raw: [num]) -> num:
     let bf = decode_boundary_frame(raw)
-    let res = select(bf.ok, try_step_operative_net(net, bf), StepOut(false, net, empty_motor_frame()))
+    let res = select(bf.ok, try_step_operative_net(net, bf), StepOut(0, net, empty_motor_frame()))
     let _s = send_frame_reclaimed(bus, res.motor)
     serve_dn02_loop(bus, select(res.ok, res.net, net), turns + 1)
 
-dec handle_shutdown_frame(bus: bytes, net: OperativeNet, turns: num) -> num:
+dec handle_shutdown_frame(bus: [num], net: OperativeNet, turns: num) -> num:
     let _s = send_frame_reclaimed(bus, ack_motor_frame(net.x.cut))
     turns + 1
 
 dec main() -> num:
     let args = cli_args()
-    let bus = select(len(args) >= 2, args[1], b"/net/bus")
+    let bus = select(len(args) >= 2, args[1], "/net/bus")
     assert accept_stream(bus)
-    let init_net = operative_net_init(0, 4, 3, 5, 128, true)
+    let init_net = operative_net_init(0, 4, 3, 5, 128, 1)
     let _turns = serve_dn02_loop(bus, init_net, 0)
     0
