@@ -26,7 +26,6 @@ def _resolve_aod_dec_root():
         if env_val:
             candidates.append(Path(env_val))
     candidates.append(REPO_ROOT.parent / "aod")
-    candidates.append(REPO_ROOT.parent / "wt-aod-selfhost-dec")
 
     for raw_cand in candidates:
         cand = raw_cand.expanduser().resolve()
@@ -47,13 +46,15 @@ def ensure_stage2_kernel_bin():
     kernel_bin = os.environ.get("AOD_KERNEL_BIN")
     if kernel_bin:
         return Path(kernel_bin)
+    dec_root = _resolve_aod_dec_root()
+    compiler_src = dec_root / "dec" / "src" / "dec.dec"
+    newest_input = max(STAGE2_KERNEL_DEC.stat().st_mtime, compiler_src.stat().st_mtime)
     if (
         STAGE2_KERNEL_CACHE.is_file()
         and os.access(STAGE2_KERNEL_CACHE, os.X_OK)
-        and STAGE2_KERNEL_CACHE.stat().st_mtime >= STAGE2_KERNEL_DEC.stat().st_mtime
+        and STAGE2_KERNEL_CACHE.stat().st_mtime >= newest_input
     ):
         return STAGE2_KERNEL_CACHE
-    dec_root = _resolve_aod_dec_root()
     subprocess.run(
         [str(STAGE2_BUILD_SCRIPT), str(dec_root), str(STAGE2_KERNEL_CACHE)],
         check=True,

@@ -1,6 +1,6 @@
 {
   "schema": "aod.net_dec.compatibility.v1",
-  "date": "2026-11-27",
+  "date": "2026-12-04",
   "target": "x86_64-unknown-linux-gnu",
   "aod_dec": {
     "repository": "https://github.com/rpoyau/aod-dec",
@@ -113,8 +113,8 @@
     "status": "PASS",
     "aod_repository": "https://github.com/rpoyau/aod",
     "aod_branch": "feat/aod-dec-selfhost-reference-engine",
-    "aod_commit": "d88254ac6f879b5d32fd695db3f0ef14fbec0f6a",
-    "aod_tree": "d69adf171b027d938615d57bfaae435be2f3f36d",
+    "aod_commit": "c287fd7096b1ca13e41b1424fe3aa6efa4beda4c",
+    "aod_tree": "a0f39bb264415e388cb87b92141274fd92c4fb24",
     "compiler_source": "dec/src/dec.dec",
     "compiler_source_sha256": "0d5b02dd0789e1f054f3025d0a04cf379794958f83908e404432f41e5ed59ba0",
     "bootstrap_manifest": "dec/BOOTSTRAP_SEED.json",
@@ -122,13 +122,13 @@
     "bootstrap_seed": {
       "origin_repository": "https://github.com/rpoyau/aod-dec",
       "origin_branch": "feat/stage0-bootstrap-seed-only",
-      "origin_commit": "539e4dce1eaa2cd974ec277a186f02bebf9ec4ee",
-      "origin_tree": "577511a8543e35663fd81399df8c62e33d699c0f",
+      "origin_commit": "f8a01dd9e990ddb3d8339914828467b16ff2b46f",
+      "origin_tree": "05435fb595957fb8eeaa48c56281e74b3d9688d2",
       "seed_source_path": "self_host/dec_seed.dec",
-      "seed_source_sha256": "10a032e9fd97e7852c54987ef15bff45db53772a24fb9c1d2803aba972294585",
+      "seed_source_sha256": "8359df8ab90c6656385adc9118ce4b1350dd5c829a7e1081a718056a09e3efe6",
       "seed_elf64_name": "dec-seed-linux-x86_64",
-      "seed_elf64_bytes": 398387,
-      "seed_elf64_sha256": "a99e48de53734c3b717fd1874718d422391bcb9512932083fb74a0329f2f3170"
+      "seed_elf64_bytes": 398396,
+      "seed_elf64_sha256": "24521063f6fb419df52ae6f80c5cd07de86b9658361ef5c4ae344a1849e2a9c4"
     },
     "fixed_point_verified": true,
     "stage2_sha256": "3804e8178e2d1157c615b6602de9d94dd91ae691c272602286eb87384f78cb9e",

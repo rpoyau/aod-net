@@ -24,7 +24,7 @@ if [ ! -x "$dec_bin" ]; then
     seed_bin="${AOD_DEC_SEED_BIN:-/tmp/dec-seed-linux-x86_64}"
     if [ ! -f "$seed_bin" ]; then
         seed_repo=""
-        for cand in "${AOD_SEED_REPO:-}" "$aod_root/../aod-dec" "$aod_root/../wt-aod-dec-bootstrap"; do
+        for cand in "${AOD_SEED_REPO:-}" "$aod_root/../aod-dec"; do
             if [ -n "$cand" ] && [ -f "$cand/self_host/dec_seed.dec" ]; then
                 seed_repo=$(CDPATH= cd -- "$cand" && pwd)
                 break
