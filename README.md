@@ -138,5 +138,13 @@ python3 -m aodnet.unified_cli --bin /tmp/aod-unified --ssd /tmp/brain.t3b inspec
 python3 -m aodnet.unified_cli --bin /tmp/aod-unified --ssd /tmp/brain.t3b eval-chess
 ```
 
+## Canonical Self-Hosted Pure-`num` `dec` Stage-2 `DN02` Kernel (`rpoyau/aod` `dec/`, `stage2_num/`)
 
+`stage2_num/dn02_kernel_daemon.dec` compiles directly to a standalone static libc-free Linux `x86_64` `ELF64` binary via the canonical pure-`num` self-hosted `dec` compiler in `rpoyau/aod` (`dec/src/dec.dec`, verified to `SHA256(stage2) == SHA256(stage3)` by `dec/bootstrap.sh` from the cold-start seed pinned in `dec/BOOTSTRAP_SEED.json` and recorded under `stage2_selfhost_num` in [COMPATIBILITY.json](COMPATIBILITY.json)):
 
+```sh
+"$AOD_ROOT/dec/bootstrap.sh" /tmp/dec-seed-linux-x86_64 "$AOD_ROOT/_build/bin/dec"
+AOD_DEC_BIN="$AOD_ROOT/_build/bin/dec" ./stage2_num/build_stage2.sh "$AOD_ROOT" target/stage2_dn02_kernel
+AOD_ROOT="$AOD_ROOT" AOD_DEC_BIN="$AOD_ROOT/_build/bin/dec" AOD_KERNEL_BIN="$PWD/target/stage2_dn02_kernel" \
+  PYTHONPATH="$PWD" pytest -v tests/test_packed.py tests/test_stage2_af_unix.py tests/test_tiers_and_teacher.py
+```

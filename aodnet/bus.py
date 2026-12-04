@@ -20,20 +20,25 @@ STAGE2_KERNEL_CACHE = REPO_ROOT / "target" / "stage2_dn02_kernel"
 
 
 def _resolve_aod_dec_root():
-    dec_root = os.environ.get("AOD_DEC")
     candidates = []
-    if dec_root:
-        candidates.append(Path(dec_root))
-    candidates.append(REPO_ROOT.parent / "aod-dec")
+    for env_key in ("AOD_ROOT", "AOD_DEC"):
+        env_val = os.environ.get(env_key)
+        if env_val:
+            candidates.append(Path(env_val))
+    candidates.append(REPO_ROOT.parent / "aod")
+    candidates.append(REPO_ROOT.parent / "wt-aod-selfhost-dec")
 
-    for cand in candidates:
-        if (cand / "stage0_bootstrap" / "Cargo.toml").is_file() and (
-            cand / "self_host" / "aodc_self.dec"
+    for raw_cand in candidates:
+        cand = raw_cand.expanduser().resolve()
+        if cand.name == "dec":
+            cand = cand.parent
+        if (cand / "dec" / "BOOTSTRAP_SEED.json").is_file() and (
+            cand / "dec" / "src" / "dec.dec"
         ).is_file():
             return cand
 
     raise RuntimeError(
-        "Could not locate aod-dec checkout with stage0_bootstrap/ and self_host/aodc_self.dec; set AOD_DEC=/path/to/aod-dec"
+        "Could not locate canonical aod checkout with dec/BOOTSTRAP_SEED.json and dec/src/dec.dec; set AOD_ROOT=/path/to/aod"
     )
 
 

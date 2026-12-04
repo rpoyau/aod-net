@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   stage2-dn02-and-plants:
-    name: Self-Hosted aod-dec stage2 ELF64 DN02 Kernel & All 6 Python Plants
+    name: Canonical Self-Hosted aod/dec ELF64 DN02 Kernel & All 6 Python Plants
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout rpoyau/aod-net
@@ -19,30 +19,44 @@ jobs:
         with:
           path: aod-net
 
-      - name: Checkout rpoyau/aod-dec (dev)
+      - name: Checkout canonical rpoyau/aod (dec/ self-hosted compiler)
         uses: actions/checkout@v4
         with:
-          repository: rpoyau/aod-dec
-          ref: dev
-          path: aod-dec
+          repository: rpoyau/aod
+          ref: d88254ac6f879b5d32fd695db3f0ef14fbec0f6a
+          path: aod
 
       - name: Install pytest
         run: python3 -m pip install pytest
 
-      - name: Bootstrap frozen stage0 -> stage2 ELF64 and compile dn02_kernel_daemon.dec
+      - name: Emit frozen Stage-0 seed outside workspace, bootstrap canonical aod/dec, and compile dn02_kernel_daemon.dec
         env:
           RUSTFLAGS: "-D warnings"
         run: |
           set -euo pipefail
-          cargo build --release --offline --manifest-path aod-dec/Cargo.toml -p stage0_bootstrap
-          mkdir -p aod-dec/target/stage2 aod-net/target
-          (cd aod-dec && ./target/release/stage0_bootstrap bootstrap-verify --emit-stage2 target/stage2/aodc_stage2 --json)
-          ./aod-net/stage2_num/build_stage2.sh aod-dec aod-net/target/stage2_dn02_kernel
+          read -r SEED_REPO SEED_COMMIT SEED_SHA256 < <(
+            python3 -c 'import json; d = json.load(open("aod/dec/BOOTSTRAP_SEED.json")); print(d["origin_repository"], d["origin_commit"], d["seed_elf64_sha256"])'
+          )
+          test "$SEED_COMMIT" = "539e4dce1eaa2cd974ec277a186f02bebf9ec4ee"
+          test "$SEED_SHA256" = "a99e48de53734c3b717fd1874718d422391bcb9512932083fb74a0329f2f3170"
+          rm -rf /tmp/aod-dec-seed /tmp/aod-dec-seed-target /tmp/dec-seed-linux-x86_64
+          git init /tmp/aod-dec-seed
+          git -C /tmp/aod-dec-seed fetch --depth 1 "${SEED_REPO%.git}.git" "$SEED_COMMIT"
+          git -C /tmp/aod-dec-seed checkout FETCH_HEAD
+          CARGO_TARGET_DIR=/tmp/aod-dec-seed-target cargo run --release --manifest-path /tmp/aod-dec-seed/Cargo.toml --offline --locked -- bootstrap-verify --compiler /tmp/aod-dec-seed/self_host/dec_seed.dec --emit-stage2 /tmp/dec-seed-linux-x86_64
+          rm -rf /tmp/aod-dec-seed /tmp/aod-dec-seed-target
+          echo "${SEED_SHA256}  /tmp/dec-seed-linux-x86_64" | sha256sum -c -
+          ./aod/dec/bootstrap.sh /tmp/dec-seed-linux-x86_64 aod/_build/bin/dec
+          echo "3804e8178e2d1157c615b6602de9d94dd91ae691c272602286eb87384f78cb9e  aod/_build/bin/dec" | sha256sum -c -
+          mkdir -p aod-net/target
+          AOD_DEC_BIN="$PWD/aod/_build/bin/dec" ./aod-net/stage2_num/build_stage2.sh aod aod-net/target/stage2_dn02_kernel
 
       - name: Run full DN02 6-plant suite, stage2 AF_UNIX & strict_num audit, and tier/teacher tests
         env:
-          AOD_DEC: "${{ github.workspace }}/aod-dec"
-          AOD_STAGE2_BIN: "${{ github.workspace }}/aod-dec/target/stage2/aodc_stage2"
+          AOD_ROOT: "${{ github.workspace }}/aod"
+          AOD_DEC: "${{ github.workspace }}/aod/dec"
+          AOD_DEC_BIN: "${{ github.workspace }}/aod/_build/bin/dec"
+          AOD_STAGE2_BIN: "${{ github.workspace }}/aod/_build/bin/dec"
           AOD_KERNEL_BIN: "${{ github.workspace }}/aod-net/target/stage2_dn02_kernel"
           PYTHONPATH: "${{ github.workspace }}/aod-net"
         run: |
