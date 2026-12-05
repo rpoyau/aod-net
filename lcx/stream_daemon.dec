@@ -1,0 +1,263 @@
+use aod::core:
+    concat_bytes, contains, len, select, settle
+
+use aod::sys:
+    accept_stream, cli_args, read_stream_line, write_stream_bytes
+
+use stdlib::aod::net:
+    format_ok_ints, parse_i64_bytes, parse_i64_csv, split_ascii_words
+
+use stream:
+    STREAM_POLICY_COMPAT, STREAM_POLICY_HOMEOSTATIC, TokenStreamNet, make_stream_net, stream_generate, stream_graph_page, stream_import_route, stream_ingest_seq, stream_inspect, stream_observe_step, stream_predict, stream_probe_route, stream_probe_source, stream_remove_source, stream_rest, stream_rest_probe, stream_restore_source, stream_source_ids, stream_source_page, stream_teach_contrast
+
+struct StreamSession:
+    active: bool
+    quit_requested: bool
+    turns: int
+    net: TokenStreamNet
+
+dec reply_ints:
+    (st: StreamSession, ok: bool, vals: [int], next_net: TokenStreamNet, err_msg: bytes) -> StreamSession:
+        let payload = select(ok, format_ok_ints(vals), err_msg)
+        let _w = write_stream_bytes(b"/net/bus", payload)
+        return StreamSession(true, false, (st.turns + 1), select(ok, next_net, st.net))
+
+dec parse_policy_tok:
+    (tok: bytes) where (tok == b"compat") -> (bool, int):
+        return (true, STREAM_POLICY_COMPAT)
+    (tok: bytes) where (tok == b"homeostatic") -> (bool, int):
+        return (true, STREAM_POLICY_HOMEOSTATIC)
+    (tok: bytes) -> (bool, int):
+        return parse_i64_bytes(tok)
+
+dec parse_opt_csv:
+    (tok: bytes) where (tok == b"-") -> (bool, [int]):
+        let empty_xs: [int] = []
+        return (true, empty_xs)
+    (tok: bytes) -> (bool, [int]):
+        return parse_i64_csv(tok, 128)
+
+dec handle_configure:
+    (st: StreamSession, w_span: bytes, w_rcap: bytes, w_bcap: bytes, w_pol: bytes) -> StreamSession:
+        let (ok1, span) = parse_i64_bytes(w_span)
+        let (ok2, rcap) = parse_i64_bytes(w_rcap)
+        let (ok3, bcap) = parse_i64_bytes(w_bcap)
+        let (ok4, pol) = parse_policy_tok(w_pol)
+        let ok = (((((ok1 and ok2) and ok3) and ok4) and (span >= 1)) and ((span <= 8) and (rcap >= 1)))
+        let fresh = select(ok, make_stream_net(span, rcap, bcap, pol), st.net)
+        return reply_ints(st, ok, stream_inspect(fresh), fresh, b"ERR invalid_configure\n")
+
+dec handle_predict:
+    (st: StreamSession, w_ctx: bytes) -> StreamSession:
+        let (ok, ctx) = parse_opt_csv(w_ctx)
+        let p = select(ok, stream_predict(st.net, ctx), stream_predict(st.net, []))
+        return reply_ints(st, ok, [p.chosen, p.best_score, p.second_score, p.cand_count, p.matched_depths], st.net, b"ERR invalid_ctx\n")
+
+dec handle_observe:
+    (st: StreamSession, w_sid: bytes, w_tok: bytes, w_ctx: bytes) -> StreamSession:
+        let (ok1, sid) = parse_i64_bytes(w_sid)
+        let (ok2, tok) = parse_i64_bytes(w_tok)
+        let (ok3, ctx) = parse_opt_csv(w_ctx)
+        let ok = (((ok1 and ok2) and ok3) and ((sid >= 0) and (tok >= 0)))
+        return finish_observe(ok, st, sid, tok, ctx)
+
+dec finish_observe:
+    (false: bool, st: StreamSession, _: int, _: int, _: [int]) -> StreamSession:
+        return reply_ints(st, false, [], st.net, b"ERR invalid_observe\n")
+    (true: bool, st: StreamSession, sid: int, tok: int, ctx: [int]) -> StreamSession:
+        let out = stream_observe_step(st.net, sid, ctx, tok)
+        let m = select(out.matched, 1, 0)
+        return reply_ints(st, true, [out.pred.chosen, m, out.drive_used, out.net.allocated, out.net.homeo.balance, out.net.homeo.burden], out.net, b"ERR\n")
+
+dec handle_teach_contrast:
+    (st: StreamSession, w_sid: bytes, w_tok: bytes, w_con: bytes, w_ctx: bytes) -> StreamSession:
+        let (ok1, sid) = parse_i64_bytes(w_sid)
+        let (ok2, tok) = parse_i64_bytes(w_tok)
+        let (ok3, cons) = parse_opt_csv(w_con)
+        let (ok4, ctx) = parse_opt_csv(w_ctx)
+        let ok = ((((ok1 and ok2) and ok3) and ok4) and ((sid >= 0) and (tok >= 0)))
+        return finish_teach_contrast(ok, st, sid, tok, cons, ctx)
+
+dec finish_teach_contrast:
+    (false: bool, st: StreamSession, _: int, _: int, _: [int], _: [int]) -> StreamSession:
+        return reply_ints(st, false, [], st.net, b"ERR invalid_teach_contrast\n")
+    (true: bool, st: StreamSession, sid: int, tok: int, cons: [int], ctx: [int]) -> StreamSession:
+        let out = stream_teach_contrast(st.net, sid, ctx, tok, cons)
+        let m = select(out.matched, 1, 0)
+        return reply_ints(st, true, [out.pred.chosen, m, out.drive_used, out.net.allocated, out.net.homeo.balance, out.net.homeo.burden], out.net, b"ERR\n")
+
+dec handle_ingest:
+    (st: StreamSession, w_sid: bytes, w_seq: bytes) -> StreamSession:
+        let (ok1, sid) = parse_i64_bytes(w_sid)
+        let (ok2, seq) = parse_i64_csv(w_seq, 2048)
+        let ok = ((ok1 and ok2) and (sid >= 0))
+        return finish_ingest(ok, st, sid, seq)
+
+dec finish_ingest:
+    (false: bool, st: StreamSession, _: int, _: [int]) -> StreamSession:
+        return reply_ints(st, false, [], st.net, b"ERR invalid_ingest\n")
+    (true: bool, st: StreamSession, sid: int, seq: [int]) -> StreamSession:
+        let (next_net, hits, misses, refusals) = stream_ingest_seq(st.net, sid, seq)
+        return reply_ints(st, true, [hits, misses, refusals, next_net.allocated, next_net.homeo.balance, next_net.homeo.burden], next_net, b"ERR\n")
+
+dec handle_generate:
+    (st: StreamSession, w_steps: bytes, w_eos: bytes, w_ctx: bytes) -> StreamSession:
+        let (ok1, steps) = parse_i64_bytes(w_steps)
+        let (ok2, eos) = parse_i64_bytes(w_eos)
+        let (ok3, ctx) = parse_opt_csv(w_ctx)
+        let ok = ((ok1 and ok2) and ok3)
+        let out = select(ok, stream_generate(st.net, ctx, steps, eos), [])
+        return reply_ints(st, ok, out, st.net, b"ERR invalid_generate\n")
+
+dec handle_toggle_source:
+    (st: StreamSession, w_sid: bytes, is_remove: bool) -> StreamSession:
+        let (ok1, sid) = parse_i64_bytes(w_sid)
+        return finish_toggle_cmd(ok1, st, sid, is_remove)
+
+dec finish_toggle_cmd:
+    (false: bool, st: StreamSession, _: int, _: bool) -> StreamSession:
+        return reply_ints(st, false, [], st.net, b"ERR invalid_source_id\n")
+    (true: bool, st: StreamSession, sid: int, is_remove: bool) -> StreamSession:
+        let (changed, next_net) = select(is_remove, stream_remove_source(st.net, sid), stream_restore_source(st.net, sid))
+        let flag = select(changed, 1, 0)
+        return reply_ints(st, true, [sid, flag, next_net.allocated], next_net, b"ERR\n")
+
+dec handle_probe_source:
+    (st: StreamSession, w_sid: bytes, w_ctx: bytes) -> StreamSession:
+        let (ok1, sid) = parse_i64_bytes(w_sid)
+        let (ok2, ctx) = parse_opt_csv(w_ctx)
+        let ok = (ok1 and ok2)
+        return finish_probe_source(ok, st, sid, ctx)
+
+dec finish_probe_source:
+    (false: bool, st: StreamSession, _: int, _: [int]) -> StreamSession:
+        return reply_ints(st, false, [], st.net, b"ERR invalid_probe_source\n")
+    (true: bool, st: StreamSession, sid: int, ctx: [int]) -> StreamSession:
+        let p = stream_probe_source(st.net, sid, ctx)
+        return reply_ints(st, true, [p.source_id, p.actual_tok, p.actual_score, p.removed_tok, p.removed_score, p.restored_tok, p.score_changed, p.choice_changed], st.net, b"ERR\n")
+
+dec handle_probe_route:
+    (st: StreamSession, w_d: bytes, w_tok: bytes, w_ctx: bytes) -> StreamSession:
+        let (ok1, d) = parse_i64_bytes(w_d)
+        let (ok2, tok) = parse_i64_bytes(w_tok)
+        let (ok3, ctx) = parse_opt_csv(w_ctx)
+        let ok = ((ok1 and ok2) and ok3)
+        return finish_probe_route_cmd(ok, st, d, tok, ctx)
+
+dec finish_probe_route_cmd:
+    (false: bool, st: StreamSession, _: int, _: int, _: [int]) -> StreamSession:
+        return reply_ints(st, false, [], st.net, b"ERR invalid_probe_route\n")
+    (true: bool, st: StreamSession, d: int, tok: int, ctx: [int]) -> StreamSession:
+        let p = stream_probe_route(st.net, d, tok, ctx)
+        return reply_ints(st, true, [p.depth, p.ctx_hash, p.route_key, p.weight, p.actual_tok, p.removed_tok, p.restored_tok, p.score_changed, p.choice_changed], st.net, b"ERR\n")
+
+dec handle_graph_page:
+    (st: StreamSession, w_off: bytes, w_lim: bytes) -> StreamSession:
+        let (ok1, off) = parse_i64_bytes(w_off)
+        let (ok2, lim) = parse_i64_bytes(w_lim)
+        let (ok_p, vals) = select((ok1 and ok2), stream_graph_page(st.net, off, lim), (false, []))
+        return reply_ints(st, ok_p, vals, st.net, b"ERR invalid_graph_page\n")
+
+dec handle_source_page:
+    (st: StreamSession, w_sid: bytes, w_off: bytes, w_lim: bytes) -> StreamSession:
+        let (ok1, sid) = parse_i64_bytes(w_sid)
+        let (ok2, off) = parse_i64_bytes(w_off)
+        let (ok3, lim) = parse_i64_bytes(w_lim)
+        let (ok_p, vals) = select(((ok1 and ok2) and ok3), stream_source_page(st.net, sid, off, lim), (false, []))
+        return reply_ints(st, ok_p, vals, st.net, b"ERR invalid_source_page\n")
+
+dec handle_import_route:
+    (st: StreamSession, w_sid: bytes, w_tok: bytes, w_w: bytes, w_ctx: bytes) -> StreamSession:
+        let (ok1, sid) = parse_i64_bytes(w_sid)
+        let (ok2, tok) = parse_i64_bytes(w_tok)
+        let (ok3, w) = parse_i64_bytes(w_w)
+        let (ok4, ctx) = parse_opt_csv(w_ctx)
+        let ok = ((((ok1 and ok2) and ok3) and ok4) and ((sid >= 0) and (tok >= 0)))
+        let next_net = select(ok, stream_import_route(st.net, sid, ctx, tok, w), st.net)
+        return reply_ints(st, ok, [next_net.allocated, next_net.accepted_inserts, next_net.refused_inserts], next_net, b"ERR invalid_import_route\n")
+
+dec dispatch_command:
+    (st: StreamSession, words: [bytes]) where (len(words) == 0) -> StreamSession:
+        return st
+    (st: StreamSession, words: [bytes]) where ((len(words) == 1) and (words[0] == b"quit")) -> StreamSession:
+        let _w = write_stream_bytes(b"/net/bus", b"BYE\n")
+        return StreamSession(false, true, (st.turns + 1), st.net)
+    (st: StreamSession, words: [bytes]) where ((len(words) == 1) and (words[0] == b"inspect")) -> StreamSession:
+        return reply_ints(st, true, stream_inspect(st.net), st.net, b"ERR\n")
+    (st: StreamSession, words: [bytes]) where ((len(words) == 1) and (words[0] == b"source_ids")) -> StreamSession:
+        return reply_ints(st, true, stream_source_ids(st.net), st.net, b"ERR\n")
+    (st: StreamSession, words: [bytes]) where ((len(words) == 1) and (words[0] == b"rest_probe")) -> StreamSession:
+        return reply_ints(st, true, stream_rest_probe(st.net), st.net, b"ERR\n")
+    (st: StreamSession, words: [bytes]) where ((len(words) == 1) and (words[0] == b"rest")) -> StreamSession:
+        let next_net = stream_rest(st.net, false)
+        return reply_ints(st, true, stream_inspect(next_net), next_net, b"ERR\n")
+    (st: StreamSession, words: [bytes]) where ((len(words) == 1) and (words[0] == b"rest_consolidate")) -> StreamSession:
+        let next_net = stream_rest(st.net, true)
+        return reply_ints(st, true, stream_inspect(next_net), next_net, b"ERR\n")
+    (st: StreamSession, words: [bytes]) where ((len(words) == 5) and (words[0] == b"configure")) -> StreamSession:
+        return handle_configure(st, words[1], words[2], words[3], words[4])
+    (st: StreamSession, words: [bytes]) where ((len(words) == 2) and (words[0] == b"predict")) -> StreamSession:
+        return handle_predict(st, words[1])
+    (st: StreamSession, words: [bytes]) where ((len(words) == 4) and (words[0] == b"observe")) -> StreamSession:
+        return handle_observe(st, words[1], words[2], words[3])
+    (st: StreamSession, words: [bytes]) where ((len(words) == 5) and (words[0] == b"teach_contrast")) -> StreamSession:
+        return handle_teach_contrast(st, words[1], words[2], words[3], words[4])
+    (st: StreamSession, words: [bytes]) where ((len(words) == 3) and (words[0] == b"ingest")) -> StreamSession:
+        return handle_ingest(st, words[1], words[2])
+    (st: StreamSession, words: [bytes]) where ((len(words) == 4) and (words[0] == b"generate")) -> StreamSession:
+        return handle_generate(st, words[1], words[2], words[3])
+    (st: StreamSession, words: [bytes]) where ((len(words) == 2) and (words[0] == b"remove_source")) -> StreamSession:
+        return handle_toggle_source(st, words[1], true)
+    (st: StreamSession, words: [bytes]) where ((len(words) == 2) and (words[0] == b"restore_source")) -> StreamSession:
+        return handle_toggle_source(st, words[1], false)
+    (st: StreamSession, words: [bytes]) where ((len(words) == 3) and (words[0] == b"probe_source")) -> StreamSession:
+        return handle_probe_source(st, words[1], words[2])
+    (st: StreamSession, words: [bytes]) where ((len(words) == 4) and (words[0] == b"probe_route")) -> StreamSession:
+        return handle_probe_route(st, words[1], words[2], words[3])
+    (st: StreamSession, words: [bytes]) where ((len(words) == 3) and (words[0] == b"graph_page")) -> StreamSession:
+        return handle_graph_page(st, words[1], words[2])
+    (st: StreamSession, words: [bytes]) where ((len(words) == 4) and (words[0] == b"source_page")) -> StreamSession:
+        return handle_source_page(st, words[1], words[2], words[3])
+    (st: StreamSession, words: [bytes]) where ((len(words) == 5) and (words[0] == b"import_route")) -> StreamSession:
+        return handle_import_route(st, words[1], words[2], words[3], words[4])
+    (st: StreamSession, _: [bytes]) -> StreamSession:
+        let _w = write_stream_bytes(b"/net/bus", b"ERR unknown_stream_command\n")
+        return StreamSession(true, false, (st.turns + 1), st.net)
+
+dec handle_overflow:
+    (st: StreamSession, reason: bytes) -> StreamSession:
+        let _w = write_stream_bytes(b"/net/bus", concat_bytes(b"ERR ", concat_bytes(reason, b"\n")))
+        return StreamSession(true, false, (st.turns + 1), st.net)
+
+dec step_client:
+    (st: StreamSession) where not st.active -> StreamSession:
+        return st
+    (st: StreamSession) -> StreamSession:
+        let (status, line) = read_stream_line(b"/net/bus", 32768)
+        return select((status == 0t), StreamSession(false, st.quit_requested, st.turns, st.net), select((status == -1t), handle_overflow(st, line), dispatch_command(st, split_ascii_words(line))))
+
+struct StreamServer:
+    listening: bool
+    keep_alive: bool
+    clients_served: int
+    net: TokenStreamNet
+
+dec step_server:
+    (srv: StreamServer) where not srv.listening -> StreamServer:
+        return srv
+    (srv: StreamServer) -> StreamServer:
+        let connected = accept_stream(b"/net/bus")
+        return select(not connected, StreamServer(false, srv.keep_alive, srv.clients_served, srv.net), serve_client(srv))
+
+dec serve_client:
+    (srv: StreamServer) -> StreamServer:
+        let fin = settle(StreamSession(true, false, 0, srv.net), 2000000, step_client)
+        let keep = (srv.keep_alive and not fin.quit_requested)
+        return StreamServer(keep, srv.keep_alive, (srv.clients_served + 1), fin.net)
+
+dec main:
+    () -> ():
+        let args = cli_args()
+        let keep_alive = contains(args, b"--keep-alive")
+        let init_net = make_stream_net(4, 262144, 32, STREAM_POLICY_HOMEOSTATIC)
+        let _fin = settle(StreamServer(true, keep_alive, 0, init_net), 10000, step_server)

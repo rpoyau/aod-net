@@ -1,0 +1,122 @@
+# AOD-Net v5 at 361cc277a2ca19f4dda19de2479996549a71206f
+# D.E.C. at 5b77a72cf239ea9bbb4a7fa721008c8c1b98d062
+# Copy kernel/unified.dec from the AOD-Net commit above beside this file.
+# DEC is the pinned aod-dec checkout. With its aodc on PATH, run
+# aodc run --stdlib "$DEC/stdlib" --fuel 20000000000 --max-depth 2048 SADAR_Chain_Witness.dec
+# This selected teaching schedule supplies two competing motors at the same sensory ports.
+# All retained folds arise through the published return update.
+use aod::core:
+    fold, len, range_seq
+use unified:
+    EVICT_MODE_FIFO, UnifiedNet, make_unified_net, unified_act, unified_clear_window, unified_last_shed, unified_peek, unified_return, unified_sense, unified_set_fold_removed, unified_set_port_active
+
+dec cue(net: UnifiedNet, i: int) -> UnifiedNet:
+    return unified_sense(net, 50, 50001 + i)
+
+dec frame(net: UnifiedNet) -> UnifiedNet:
+    let cues = fold(range_seq(0,8), unified_clear_window(net), cue)
+    return unified_sense(cues, 30, 30099)
+
+dec teach(net: UnifiedNet, action: int) -> UnifiedNet:
+    let (issued, pending, decision, ticket) = unified_act(frame(net), [action], true)
+    assert issued and decision.chosen == action
+    let (ok, trained, residual) = unified_return(pending, ticket, action, 1t)
+    assert ok and residual == 0
+    return trained
+
+dec first_motor(net: UnifiedNet, step: int) -> UnifiedNet:
+    return teach(net,77)
+
+dec second_motor(net: UnifiedNet, step: int) -> UnifiedNet:
+    return teach(net,88)
+
+dec scores(net: UnifiedNet) -> [int]:
+    return [unified_peek(net,[77]).best_score, unified_peek(net,[88]).best_score]
+
+dec motor_witness() -> int:
+    let initial = make_unified_net(2, 2048, 32, EVICT_MODE_FIFO, true, 2, 4)
+    let primed = fold(range_seq(0,10), initial, first_motor)
+    let trained = fold(range_seq(0,12), primed, second_motor)
+    assert trained.cut == 242 and len(trained.folds) == 30
+    let top = trained.folds[29]
+    assert top.scale == 4 and top.inner_action == 88 and top.active
+    assert top.inner_contacts == [trained.folds[27].fold_id, trained.folds[28].fold_id]
+    emit [trained.cut, top.fold_id, top.scale, top.carried_r, top.lineage_hash]
+    # Each line lists the inner operands of one fold for motor 88, from B1 up to B4.
+    emit fold(range_seq(15,30), trained, trace_parents).cut
+    let (found, removed) = unified_set_fold_removed(trained, top.fold_id, true)
+    let (found_again, restored) = unified_set_fold_removed(removed, top.fold_id, false)
+    assert found and found_again and restored == trained
+    let together = frame(trained)
+    let excluded = frame(removed)
+    let (has_cue, board_only) = unified_set_port_active(together,50,false)
+    let (has_board, cue_only) = unified_set_port_active(together,30,false)
+    let (ok_both, neither) = unified_set_port_active(board_only,30,false)
+    assert has_cue and has_board and ok_both
+    # Both ports, board only, cue only, neither, then both with B4 excluded.
+    # Positions in each score pair correspond to motors 77 and 88.
+    emit scores(together)
+    emit scores(board_only)
+    emit scores(cue_only)
+    emit scores(neither)
+    emit scores(excluded)
+    assert scores(together) == [436, 454] and scores(excluded) == [436, 424]
+    let (yes, pending, chosen, ticket) = unified_act(together, [77,88], false)
+    let (off_ok, off, choice_off, ticket_off) = unified_act(excluded, [77,88], false)
+    let (back_ok, back, choice_back, ticket_back) = unified_act(frame(restored), [77,88], false)
+    assert yes and off_ok and back_ok and ticket == ticket_off and ticket == ticket_back
+    assert chosen.chosen == 88 and choice_off.chosen == 77 and choice_back.chosen == 88
+    assert back == pending and pending.cut > trained.cut
+    emit [pending.cut, ticket, chosen.chosen, choice_off.chosen, choice_back.chosen]
+    let (accepted, exposed, residual) = unified_return(pending, ticket, chosen.chosen, -1t)
+    assert accepted and residual == 0
+    assert not exposed.folds[29].active and exposed.folds[29].inner_contacts == top.inner_contacts
+    assert exposed.folds[27] == trained.folds[27] and exposed.folds[28] == trained.folds[28]
+    assert unified_last_shed(exposed) == [253, 900029, 6, 4, 2, 2]
+    emit unified_last_shed(exposed)
+    let next = teach(exposed,88)
+    let reclosed = teach(next,88)
+    let again = reclosed.folds[29]
+    assert not next.folds[29].active and again.active
+    assert again.fold_id == top.fold_id and again.lineage_hash == top.lineage_hash
+    assert again.inner_contacts == top.inner_contacts
+    emit [reclosed.cut, again.fold_id, again.closures, again.lineage_hash]
+    return 0
+
+dec trace_parents(net: UnifiedNet, i: int) -> UnifiedNet:
+    let item = net.folds[i]
+    assert item.active and item.inner_action == 88 and len(item.inner_contacts) == 2
+    emit [item.scale, item.fold_id, item.inner_contacts[0], item.inner_contacts[1]]
+    return net
+
+# A fresh history measures whether a retained B3 parent changes the next B4 offer.
+dec next_fold_witness() -> int:
+    let initial = make_unified_net(2,2048,32,EVICT_MODE_FIFO,true,2,4)
+    let trained = fold(range_seq(0,6), initial, first_motor)
+    assert trained.cut == 66 and len(trained.folds) == 14
+    let parent = trained.folds[13]
+    assert parent.fold_id == 900013 and parent.scale == 3 and parent.active
+    let (ok, removed) = unified_set_fold_removed(trained, parent.fold_id, true)
+    let (again, restored) = unified_set_fold_removed(removed, parent.fold_id, false)
+    assert ok and again and restored == trained
+    let intact = teach(trained,77)
+    let without = teach(removed,77)
+    let back = teach(restored,77)
+    assert intact == back and intact.cut == 77 and without.cut == 77
+    emit [parent.fold_id,intact.cut,len(intact.folds),len(without.folds)]
+    let nextfold = intact.folds[14]
+    assert len(intact.folds) == 15 and len(without.folds) == 14
+    assert nextfold.scale == 4 and nextfold.fold_id == 900014 and nextfold.closures == 1
+    assert nextfold.inner_contacts == [900012, 900013] and not nextfold.active
+    emit [nextfold.fold_id,nextfold.scale,nextfold.closures,nextfold.inner_contacts[0],nextfold.inner_contacts[1]]
+    let live = teach(intact,77)
+    let unbound = teach(without,77)
+    let restored_live = teach(back,77)
+    assert live == restored_live and live.cut == 88 and unbound.cut == 88
+    assert live.folds[14].active and live.folds[14].closures == 2 and len(unbound.folds) == 14
+    emit [live.cut,live.folds[14].closures,len(unbound.folds)]
+    return 0
+
+dec main() -> int:
+    assert motor_witness() == 0
+    return next_fold_witness()

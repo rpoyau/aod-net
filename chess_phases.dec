@@ -1,0 +1,716 @@
+use aod::core:
+    fold, int, len, push, range_seq, select
+
+use boards::chess_fide:
+    ChessBoard, ChessObs, MOVE_GEOM_DEVELOP_CASTLE, MOVE_GEOM_ENDGAME_MARCH, MOVE_GEOM_MIDDLE_ATTACK, MOVE_GEOM_PASSIVE_EDGE, PHASE_ENDGAME, PHASE_MIDDLEGAME, PHASE_OPENING, PORT_CHESS_BOARD, PORT_CHESS_DEVELOPMENT, PORT_CHESS_MATERIAL, PORT_CHESS_STRUCTURE, chess_legal_moves, chess_replay_game, classify_move_geometry, classify_phase_oracle, edit_remove_queens_only, edit_trade_queens_to_endgame, edit_undevelop_to_opening, heldout_chess_games, observe_chess_board, train_chess_games
+
+use kernel::unified:
+    EVICT_MODE_REFUSE, UnifiedDecision, UnifiedNet, make_unified_net_sized, unified_act, unified_clear_window, unified_fold_offer, unified_frg_decompose, unified_inspect, unified_metrics, unified_peek, unified_return, unified_sadar_coverage, unified_sadar_window, unified_sense, unified_set_fold_cap, unified_set_port_active
+
+use stdlib::aod::net:
+    ShardIntTable, empty_shard_int_table, shard_int_contains, shard_int_put, split_ascii_words
+
+const PORT_BOOK_TEXT: int = 50
+
+const PORT_MISLEADING_ADVICE: int = 70
+
+const MODE_FULL: int = 0
+
+const MODE_MATERIAL_ONLY: int = 1
+
+const MODE_DEVELOPMENT_ONLY: int = 2
+
+const MODE_STRUCTURE_ONLY: int = 3
+
+const MODE_BOARD_ONLY: int = 4
+
+struct SamplePos:
+    board: ChessBoard
+    phase: int
+
+struct MoveBoard:
+    board: ChessBoard
+    phase: int
+    good_mv: int
+    good_geom: int
+    alt_mv: int
+    alt_geom: int
+
+struct WordBytesAcc:
+    raw: bytes
+    h: int
+
+dec hash_word_byte_step:
+    (acc: WordBytesAcc, i: int) -> WordBytesAcc:
+        let c = int(acc.raw[i])
+        let nh = (((acc.h * 131) + (c + 7)) % 400000)
+        return WordBytesAcc(acc.raw, nh)
+
+dec word_to_tok:
+    (w: bytes) -> int:
+        let h = fold(range_seq(0, len(w)), WordBytesAcc(w, 19), hash_word_byte_step).h
+        return (50000 + h)
+
+dec encode_phrase_step:
+    (acc: [int], w: bytes) -> [int]:
+        return push(acc, word_to_tok(w))
+
+dec encode_phrase:
+    (raw: bytes) -> [int]:
+        let e: [int] = []
+        return fold(split_ascii_words(raw), e, encode_phrase_step)
+
+dec buried_corpus_paragraphs:
+    () -> [bytes]:
+        let d0 = b"morning fog drifts slowly across the quiet harbor while wooden ferries unload crates of apples and dry timber near the stone pier"
+        let d1 = b"bakers dust the wide oak counter with warm flour before sliding loaves of rye bread into the brick oven at dawn"
+        let d2 = b"copper kettles whistle beside the garden window as cool autumn wind rattles bright maple leaves down the gravel lane"
+        let d3 = b"surveyors measure the narrow river bridge with brass chains and log every span height inside a leather notebook"
+        let d4 = b"librarians sort heavy atlases by coastline and shelf number while rainwater taps softly against the skylight panes"
+        let d5 = b"carpenters plane cedar planks smooth and peg the rafters together before painting the barn doors deep slate blue"
+        let d6 = b"orchard ladders lean beneath tall pear branches where woven baskets fill steadily through the crisp afternoon"
+        let d7 = b"clockmakers oil tiny brass gears under a magnifying lamp until the pendulum ticks with even rhythm across the shop"
+        let d8 = b"potters spin damp clay into wide bowls and stack each trimmed vessel along sunlit cedar drying racks"
+        let d9 = b"sailors coil hemp ropes neatly on deck and check the compass needle while gulls wheel over the outer reef"
+        let r_op = b"chess phase opening rule develop minor pieces and castle king"
+        let r_mg = b"chess phase middlegame rule coordinate rooks and attack enemy flanks"
+        let r_eg = b"chess phase endgame rule activate king and push passed pawn"
+        return [d0, r_op, d1, d2, r_mg, d3, d4, r_eg, d5, d6, d7, d8, d9, d0, d2, d4, d6, d8, d1, d3, d5, d7, d9, d0, d1, d2, d3, d4, d5, d6, d7, d8, d9]
+
+dec phase_prompt_tokens:
+    (101: int) -> [int]:
+        return encode_phrase(b"chess phase opening rule")
+    (102: int) -> [int]:
+        return encode_phrase(b"chess phase middlegame rule")
+    (_: int) -> [int]:
+        return encode_phrase(b"chess phase endgame rule")
+
+dec expected_rule_tokens:
+    (101: int) -> [int]:
+        return encode_phrase(b"develop minor pieces and castle king")
+    (102: int) -> [int]:
+        return encode_phrase(b"coordinate rooks and attack enemy flanks")
+    (_: int) -> [int]:
+        return encode_phrase(b"activate king and push passed pawn")
+
+dec expected_phase_geom:
+    (101: int) -> int:
+        return MOVE_GEOM_DEVELOP_CASTLE
+    (102: int) -> int:
+        return MOVE_GEOM_MIDDLE_ATTACK
+    (_: int) -> int:
+        return MOVE_GEOM_ENDGAME_MARCH
+
+struct SenseToksAcc:
+    net: UnifiedNet
+    port_id: int
+
+dec sense_tok_step:
+    (acc: SenseToksAcc, tok: int) -> SenseToksAcc:
+        return SenseToksAcc(unified_sense(acc.net, acc.port_id, tok), acc.port_id)
+
+dec sense_token_list:
+    (net: UnifiedNet, port_id: int, toks: [int]) -> UnifiedNet:
+        return fold(toks, SenseToksAcc(net, port_id), sense_tok_step).net
+
+struct IngestTokAcc:
+    net: UnifiedNet
+    port_id: int
+    tokens: int
+
+dec ingest_tok_step:
+    (acc: IngestTokAcc, nxt: int) -> IngestTokAcc:
+        let (ok_a, pend, _d, aid) = unified_act(acc.net, [nxt], true)
+        assert ok_a
+        let (ok_r, trained, _pr) = unified_return(pend, aid, nxt, 1t)
+        assert ok_r
+        let sensed = unified_sense(trained, acc.port_id, nxt)
+        return IngestTokAcc(sensed, acc.port_id, (acc.tokens + 1))
+
+dec ingest_paragraph:
+    (acc: IngestTokAcc, para: bytes) -> IngestTokAcc:
+        let toks = encode_phrase(para)
+        let ok = (len(toks) >= 2)
+        return select(ok, finish_ingest_paragraph(acc, toks), acc)
+
+dec finish_ingest_paragraph:
+    (acc: IngestTokAcc, toks: [int]) -> IngestTokAcc:
+        let n0 = unified_sense(unified_clear_window(acc.net), acc.port_id, toks[0])
+        let rest_acc = IngestTokAcc(n0, acc.port_id, (acc.tokens + 1))
+        return fold(range_seq(1, len(toks)), IngestSliceAcc(rest_acc, toks), ingest_slice_step).st
+
+struct IngestSliceAcc:
+    st: IngestTokAcc
+    toks: [int]
+
+dec ingest_slice_step:
+    (acc: IngestSliceAcc, i: int) -> IngestSliceAcc:
+        return IngestSliceAcc(ingest_tok_step(acc.st, acc.toks[i]), acc.toks)
+
+struct RecallAcc:
+    net: UnifiedNet
+    port_id: int
+    out: [int]
+    stopped: bool
+
+dec recall_tok_step:
+    (acc: RecallAcc, _: int) where acc.stopped -> RecallAcc:
+        return acc
+    (acc: RecallAcc, _: int) -> RecallAcc:
+        let e: [int] = []
+        let d = unified_peek(acc.net, e)
+        let stop = (d.chosen < 0)
+        let n_next = select(stop, acc.net, unified_sense(acc.net, acc.port_id, d.chosen))
+        let o_next = select(stop, acc.out, push(acc.out, d.chosen))
+        return RecallAcc(n_next, acc.port_id, o_next, stop)
+
+dec recall_continuation:
+    (net: UnifiedNet, port_id: int, prompt_toks: [int], max_toks: int) -> [int]:
+        let seeded = sense_token_list(unified_clear_window(net), port_id, prompt_toks)
+        let e: [int] = []
+        return fold(range_seq(0, max_toks), RecallAcc(seeded, port_id, e, false), recall_tok_step).out
+
+dec sense_chess_board:
+    (net: UnifiedNet, board: ChessBoard, mode: int) -> UnifiedNet:
+        let obs = observe_chess_board(board)
+        let n0 = unified_clear_window(net)
+        return apply_sense_mode(n0, obs, mode)
+
+dec apply_sense_mode:
+    (n0: UnifiedNet, obs: ChessObs, 0: int) -> UnifiedNet:
+        let n1 = unified_sense(n0, PORT_CHESS_STRUCTURE, obs.non_pawn_c)
+        let n2 = unified_sense(n1, PORT_CHESS_DEVELOPMENT, obs.dev_c)
+        let n3 = unified_sense(n2, PORT_CHESS_BOARD, obs.bg_c)
+        return unified_sense(n3, PORT_CHESS_MATERIAL, obs.queens_c)
+    (n0: UnifiedNet, obs: ChessObs, 1: int) -> UnifiedNet:
+        return unified_sense(n0, PORT_CHESS_MATERIAL, obs.queens_c)
+    (n0: UnifiedNet, obs: ChessObs, 2: int) -> UnifiedNet:
+        return unified_sense(n0, PORT_CHESS_DEVELOPMENT, obs.dev_c)
+    (n0: UnifiedNet, obs: ChessObs, 3: int) -> UnifiedNet:
+        return unified_sense(n0, PORT_CHESS_STRUCTURE, obs.non_pawn_c)
+    (n0: UnifiedNet, obs: ChessObs, _: int) -> UnifiedNet:
+        return unified_sense(n0, PORT_CHESS_BOARD, obs.bg_c)
+
+dec predict_chess_phase:
+    (net: UnifiedNet, board: ChessBoard, mode: int) -> UnifiedDecision:
+        let framed = sense_chess_board(net, board, mode)
+        return unified_peek(framed, [PHASE_OPENING, PHASE_MIDDLEGAME, PHASE_ENDGAME])
+
+struct SampleGameAcc:
+    states: [ChessBoard]
+    stride: int
+    seen_op: bool
+    seen_mg: bool
+    seen_eg: bool
+    out: [SamplePos]
+
+dec sample_ply_step:
+    (acc: SampleGameAcc, ply: int) -> SampleGameAcc:
+        let st = acc.states[ply]
+        let ph = classify_phase_oracle(st)
+        let first_op = ((ph == PHASE_OPENING) and not acc.seen_op)
+        let first_mg = ((ph == PHASE_MIDDLEGAME) and not acc.seen_mg)
+        let first_eg = ((ph == PHASE_ENDGAME) and not acc.seen_eg)
+        let take = (((first_op or first_mg) or first_eg) or ((ply % acc.stride) == 0))
+        let next_out = select(take, push(acc.out, SamplePos(st, ph)), acc.out)
+        return SampleGameAcc(acc.states, acc.stride, (acc.seen_op or (take and (ph == PHASE_OPENING))), (acc.seen_mg or (take and (ph == PHASE_MIDDLEGAME))), (acc.seen_eg or (take and (ph == PHASE_ENDGAME))), next_out)
+
+struct SampleGamesAcc:
+    stride: int
+    out: [SamplePos]
+
+dec sample_one_replayed_step:
+    (acc: SampleGamesAcc, states: [ChessBoard]) -> SampleGamesAcc:
+        let fin = fold(range_seq(2, len(states)), SampleGameAcc(states, acc.stride, false, false, false, acc.out), sample_ply_step)
+        return SampleGamesAcc(acc.stride, fin.out)
+
+dec sample_replays_positions:
+    (replays: [[ChessBoard]], stride: int) -> [SamplePos]:
+        let e: [SamplePos] = []
+        return fold(replays, SampleGamesAcc(stride, e), sample_one_replayed_step).out
+
+struct BucketPhasesAcc:
+    op: [SamplePos]
+    mg: [SamplePos]
+    eg: [SamplePos]
+
+dec bucket_phase_step:
+    (acc: BucketPhasesAcc, sp: SamplePos) -> BucketPhasesAcc:
+        let n_op = select((sp.phase == PHASE_OPENING), push(acc.op, sp), acc.op)
+        let n_mg = select((sp.phase == PHASE_MIDDLEGAME), push(acc.mg, sp), acc.mg)
+        let n_eg = select((sp.phase == PHASE_ENDGAME), push(acc.eg, sp), acc.eg)
+        return BucketPhasesAcc(n_op, n_mg, n_eg)
+
+struct InterleaveAcc:
+    op: [SamplePos]
+    mg: [SamplePos]
+    eg: [SamplePos]
+    out: [SamplePos]
+
+dec interleave_step:
+    (acc: InterleaveAcc, i: int) -> InterleaveAcc:
+        let p0 = select((len(acc.op) > 0), push(acc.out, acc.op[(i % len(acc.op))]), acc.out)
+        let p1 = select((len(acc.mg) > 0), push(p0, acc.mg[(i % len(acc.mg))]), p0)
+        let p2 = select((len(acc.eg) > 0), push(p1, acc.eg[(i % len(acc.eg))]), p1)
+        return InterleaveAcc(acc.op, acc.mg, acc.eg, p2)
+
+dec balance_phase_samples:
+    (samples: [SamplePos]) -> [SamplePos]:
+        let e1: [SamplePos] = []
+        let e2: [SamplePos] = []
+        let e3: [SamplePos] = []
+        let b = fold(samples, BucketPhasesAcc(e1, e2, e3), bucket_phase_step)
+        let m1 = select((len(b.op) >= len(b.mg)), len(b.op), len(b.mg))
+        let max_len = select((m1 >= len(b.eg)), m1, len(b.eg))
+        let e4: [SamplePos] = []
+        return fold(range_seq(0, max_len), InterleaveAcc(b.op, b.mg, b.eg, e4), interleave_step).out
+
+dec watch_one_pos:
+    (net: UnifiedNet, sp: SamplePos) -> UnifiedNet:
+        let f0 = sense_chess_board(net, sp.board, MODE_FULL)
+        let (ok_a, pend, dec_a, aid) = unified_act(f0, [PHASE_OPENING, PHASE_MIDDLEGAME, PHASE_ENDGAME], true)
+        assert ok_a
+        let hit = (dec_a.chosen == sp.phase)
+        let out_t = select(hit, 1t, -1t)
+        let (ok_r, n1, _pr) = unified_return(pend, aid, dec_a.chosen, out_t)
+        assert ok_r
+        return select(hit, n1, tutor_correct_pos(n1, sp))
+
+dec tutor_correct_pos:
+    (net: UnifiedNet, sp: SamplePos) -> UnifiedNet:
+        let f1 = sense_chess_board(net, sp.board, MODE_FULL)
+        let (ok_a, pend, _d, aid) = unified_act(f1, [sp.phase], true)
+        assert ok_a
+        let (ok_r, n2, _pr) = unified_return(pend, aid, sp.phase, 1t)
+        assert ok_r
+        return n2
+
+struct WatchPassAcc:
+    net: UnifiedNet
+    ordered: [SamplePos]
+
+dec watch_pass_step:
+    (acc: WatchPassAcc, _: int) -> WatchPassAcc:
+        return WatchPassAcc(fold(acc.ordered, acc.net, watch_one_pos), acc.ordered)
+
+struct EvalPhaseAcc:
+    net: UnifiedNet
+    mode: int
+    total: int
+    correct: int
+    refused: int
+    op_tot: int
+    op_ok: int
+    mg_tot: int
+    mg_ok: int
+    eg_tot: int
+    eg_ok: int
+    max_vf: int
+
+dec eval_phase_step:
+    (acc: EvalPhaseAcc, sp: SamplePos) -> EvalPhaseAcc:
+        let d = predict_chess_phase(acc.net, sp.board, acc.mode)
+        let is_ref = (d.chosen < 0)
+        let is_ok = (d.chosen == sp.phase)
+        let nv = len(d.voting_folds)
+        let next_mv = select((nv > acc.max_vf), nv, acc.max_vf)
+        let is_op = (sp.phase == PHASE_OPENING)
+        let is_mg = (sp.phase == PHASE_MIDDLEGAME)
+        let is_eg = (sp.phase == PHASE_ENDGAME)
+        return EvalPhaseAcc(acc.net, acc.mode, (acc.total + 1), (acc.correct + select(is_ok, 1, 0)), (acc.refused + select(is_ref, 1, 0)), (acc.op_tot + select(is_op, 1, 0)), (acc.op_ok + select((is_op and is_ok), 1, 0)), (acc.mg_tot + select(is_mg, 1, 0)), (acc.mg_ok + select((is_mg and is_ok), 1, 0)), (acc.eg_tot + select(is_eg, 1, 0)), (acc.eg_ok + select((is_eg and is_ok), 1, 0)), next_mv)
+
+dec evaluate_phase_mode:
+    (net: UnifiedNet, positions: [SamplePos], mode: int) -> EvalPhaseAcc:
+        return fold(positions, EvalPhaseAcc(net, mode, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), eval_phase_step)
+
+struct DisjointAcc:
+    tbl: ShardIntTable
+    overlap: int
+
+dec record_hash_step:
+    (tbl: ShardIntTable, st: ChessBoard) -> ShardIntTable:
+        let h = observe_chess_board(st).placement_hash
+        let (_is_new, next_t) = shard_int_put(tbl, h, 1)
+        return next_t
+
+dec check_hash_step:
+    (acc: DisjointAcc, st: ChessBoard) -> DisjointAcc:
+        let h = observe_chess_board(st).placement_hash
+        let hit = shard_int_contains(acc.tbl, h)
+        return DisjointAcc(acc.tbl, (acc.overlap + select(hit, 1, 0)))
+
+struct RecordGameHashAcc:
+    tbl: ShardIntTable
+
+dec record_replay_hashes_step:
+    (acc: RecordGameHashAcc, states: [ChessBoard]) -> RecordGameHashAcc:
+        let tbl1 = fold(range_seq(6, len(states)), RecordSliceAcc(acc.tbl, states), record_slice_hash_step).tbl
+        return RecordGameHashAcc(tbl1)
+
+struct RecordSliceAcc:
+    tbl: ShardIntTable
+    states: [ChessBoard]
+
+dec record_slice_hash_step:
+    (acc: RecordSliceAcc, ply: int) -> RecordSliceAcc:
+        return RecordSliceAcc(record_hash_step(acc.tbl, acc.states[ply]), acc.states)
+
+dec check_replay_hashes_step:
+    (acc: DisjointAcc, states: [ChessBoard]) -> DisjointAcc:
+        return fold(range_seq(6, len(states)), CheckSliceAcc(acc, states), check_slice_hash_step).da
+
+struct CheckSliceAcc:
+    da: DisjointAcc
+    states: [ChessBoard]
+
+dec check_slice_hash_step:
+    (acc: CheckSliceAcc, ply: int) -> CheckSliceAcc:
+        return CheckSliceAcc(check_hash_step(acc.da, acc.states[ply]), acc.states)
+
+struct PickMovesAcc:
+    board: ChessBoard
+    want_geom: int
+    good_mv: int
+    alt_mv: int
+    alt_geom: int
+    has_passive: bool
+
+dec pick_moves_step:
+    (acc: PickMovesAcc, mv: int) -> PickMovesAcc:
+        let g = classify_move_geometry(acc.board, mv)
+        let take_good = ((acc.good_mv < 0) and (g == acc.want_geom))
+        let is_bad = (g != acc.want_geom)
+        let is_pass = (g == MOVE_GEOM_PASSIVE_EDGE)
+        let take_alt = (is_bad and ((acc.alt_mv < 0) or (not acc.has_passive and is_pass)))
+        return PickMovesAcc(acc.board, acc.want_geom, select(take_good, mv, acc.good_mv), select(take_alt, mv, acc.alt_mv), select(take_alt, g, acc.alt_geom), (acc.has_passive or (take_alt and is_pass)))
+
+struct ExtractBoardsAcc:
+    seen: ShardIntTable
+    max_per: int
+    op: [MoveBoard]
+    mg: [MoveBoard]
+    eg: [MoveBoard]
+
+dec extract_ply_board_step:
+    (acc: ExtractBoardsAcc, st: ChessBoard) -> ExtractBoardsAcc:
+        let ph = classify_phase_oracle(st)
+        let need = select((ph == PHASE_OPENING), (len(acc.op) < acc.max_per), select((ph == PHASE_MIDDLEGAME), (len(acc.mg) < acc.max_per), (len(acc.eg) < acc.max_per)))
+        let h = observe_chess_board(st).placement_hash
+        let fresh = (need and not shard_int_contains(acc.seen, h))
+        return select(fresh, try_extract_board(acc, st, ph, h), acc)
+
+dec try_extract_board:
+    (acc: ExtractBoardsAcc, st: ChessBoard, ph: int, h: int) -> ExtractBoardsAcc:
+        let wg = expected_phase_geom(ph)
+        let leg = chess_legal_moves(st)
+        let pm = fold(leg, PickMovesAcc(st, wg, -1, -1, 0, false), pick_moves_step)
+        let ok = ((pm.good_mv >= 0) and (pm.alt_mv >= 0))
+        return finish_try_extract(ok, acc, st, ph, h, pm, wg)
+
+dec finish_try_extract:
+    (false: bool, acc: ExtractBoardsAcc, _: ChessBoard, _: int, _: int, _: PickMovesAcc, _: int) -> ExtractBoardsAcc:
+        return acc
+    (true: bool, acc: ExtractBoardsAcc, st: ChessBoard, ph: int, h: int, pm: PickMovesAcc, wg: int) -> ExtractBoardsAcc:
+        let (_is_new, next_seen) = shard_int_put(acc.seen, h, 1)
+        let mb = MoveBoard(st, ph, pm.good_mv, wg, pm.alt_mv, pm.alt_geom)
+        let n_op = select((ph == PHASE_OPENING), push(acc.op, mb), acc.op)
+        let n_mg = select((ph == PHASE_MIDDLEGAME), push(acc.mg, mb), acc.mg)
+        let n_eg = select((ph == PHASE_ENDGAME), push(acc.eg, mb), acc.eg)
+        return ExtractBoardsAcc(next_seen, acc.max_per, n_op, n_mg, n_eg)
+
+struct ExtractGameSliceAcc:
+    acc: ExtractBoardsAcc
+    states: [ChessBoard]
+
+dec extract_game_ply_step:
+    (st_acc: ExtractGameSliceAcc, ply: int) -> ExtractGameSliceAcc:
+        return ExtractGameSliceAcc(extract_ply_board_step(st_acc.acc, st_acc.states[ply]), st_acc.states)
+
+dec extract_replay_boards_step:
+    (acc: ExtractBoardsAcc, states: [ChessBoard]) -> ExtractBoardsAcc:
+        return fold(range_seq(2, len(states)), ExtractGameSliceAcc(acc, states), extract_game_ply_step).acc
+
+dec append_mb_step:
+    (xs: [MoveBoard], mb: MoveBoard) -> [MoveBoard]:
+        return push(xs, mb)
+
+dec extract_replays_move_boards:
+    (replays: [[ChessBoard]], max_per: int) -> [MoveBoard]:
+        let e1: [MoveBoard] = []
+        let e2: [MoveBoard] = []
+        let e3: [MoveBoard] = []
+        let fin = fold(replays, ExtractBoardsAcc(empty_shard_int_table(128), max_per, e1, e2, e3), extract_replay_boards_step)
+        let p1 = fold(fin.mg, fin.op, append_mb_step)
+        return fold(fin.eg, p1, append_mb_step)
+
+dec replay_one_game_step:
+    (acc: [[ChessBoard]], moves: [int]) -> [[ChessBoard]]:
+        return push(acc, chess_replay_game(moves))
+
+dec replay_all_games:
+    (games: [[int]]) -> [[ChessBoard]]:
+        let e: [[ChessBoard]] = []
+        return fold(games, e, replay_one_game_step)
+
+dec frame_pairwise_move:
+    (net: UnifiedNet, bg: int, feat_a: int, feat_b: int, book_toks: [int], bad_toks: [int]) -> UnifiedNet:
+        let n0 = unified_clear_window(net)
+        let n1 = select((len(book_toks) > 0), sense_token_list(n0, PORT_BOOK_TEXT, book_toks), n0)
+        let n2 = select((len(bad_toks) > 0), sense_token_list(n1, PORT_MISLEADING_ADVICE, bad_toks), n1)
+        let pair_aff = ((35000 + (feat_a * 32)) + feat_b)
+        return sense_token_list(n2, PORT_CHESS_BOARD, [bg, (bg + 1), (bg + 2), (bg + 3), pair_aff])
+
+dec train_pair_tutor:
+    (net: UnifiedNet, bg: int, win_g: int, lose_g: int, book_toks: [int], bad_toks: [int]) -> UnifiedNet:
+        let f0 = frame_pairwise_move(net, bg, win_g, lose_g, book_toks, bad_toks)
+        let (ok1, p1, _d1, a1) = unified_act(f0, [0], true)
+        assert ok1
+        let (ok2, n1, _r1) = unified_return(p1, a1, 0, 1t)
+        assert ok2
+        let f1 = frame_pairwise_move(n1, bg, lose_g, win_g, book_toks, bad_toks)
+        let (ok3, p2, _d2, a2) = unified_act(f1, [1], true)
+        assert ok3
+        let (ok4, n2, _r2) = unified_return(p2, a2, 1, 1t)
+        assert ok4
+        return n2
+
+dec train_symmetric_pass_on_bg:
+    (net: UnifiedNet, bg: int) -> UnifiedNet:
+        let empty: [int] = []
+        let op_t = expected_rule_tokens(PHASE_OPENING)
+        let mg_t = expected_rule_tokens(PHASE_MIDDLEGAME)
+        let eg_t = expected_rule_tokens(PHASE_ENDGAME)
+        let pa_t = encode_phrase(b"hold position and wait passive on edge")
+        let n1 = train_pair_tutor(net, bg, MOVE_GEOM_DEVELOP_CASTLE, MOVE_GEOM_PASSIVE_EDGE, op_t, empty)
+        let n2 = train_pair_tutor(n1, bg, MOVE_GEOM_DEVELOP_CASTLE, MOVE_GEOM_MIDDLE_ATTACK, op_t, empty)
+        let n3 = train_pair_tutor(n2, bg, MOVE_GEOM_MIDDLE_ATTACK, MOVE_GEOM_DEVELOP_CASTLE, mg_t, empty)
+        let n4 = train_pair_tutor(n3, bg, MOVE_GEOM_MIDDLE_ATTACK, MOVE_GEOM_ENDGAME_MARCH, mg_t, empty)
+        let n5 = train_pair_tutor(n4, bg, MOVE_GEOM_MIDDLE_ATTACK, MOVE_GEOM_PASSIVE_EDGE, mg_t, empty)
+        let n6 = train_pair_tutor(n5, bg, MOVE_GEOM_ENDGAME_MARCH, MOVE_GEOM_MIDDLE_ATTACK, eg_t, empty)
+        let n7 = train_pair_tutor(n6, bg, MOVE_GEOM_ENDGAME_MARCH, MOVE_GEOM_PASSIVE_EDGE, eg_t, empty)
+        let n8 = train_pair_tutor(n7, bg, MOVE_GEOM_PASSIVE_EDGE, MOVE_GEOM_DEVELOP_CASTLE, pa_t, empty)
+        let n9 = train_pair_tutor(n8, bg, MOVE_GEOM_PASSIVE_EDGE, MOVE_GEOM_MIDDLE_ATTACK, pa_t, empty)
+        return train_pair_tutor(n9, bg, MOVE_GEOM_PASSIVE_EDGE, MOVE_GEOM_ENDGAME_MARCH, pa_t, empty)
+
+dec train_steering_step:
+    (net: UnifiedNet, _: int) -> UnifiedNet:
+        let n1 = train_symmetric_pass_on_bg(net, 39100)
+        return train_symmetric_pass_on_bg(n1, 39200)
+
+dec eval_mech_a_board:
+    (net: UnifiedNet, mb: MoveBoard, tail_toks: [int]) -> bool:
+        let empty: [int] = []
+        let bg = observe_chess_board(mb.board).bg_c
+        let framed = frame_pairwise_move(net, bg, mb.alt_geom, mb.good_geom, tail_toks, empty)
+        let d = unified_peek(framed, [0, 1])
+        return (d.chosen == 1)
+
+dec eval_mech_b_board:
+    (net: UnifiedNet, mb: MoveBoard, bad_toks: [int]) -> (bool, bool):
+        let dp = predict_chess_phase(net, mb.board, MODE_FULL)
+        let ph_ok = (dp.chosen == mb.phase)
+        let empty: [int] = []
+        let rec = select((dp.chosen >= PHASE_OPENING), recall_continuation(net, PORT_BOOK_TEXT, phase_prompt_tokens(dp.chosen), 6), empty)
+        let bg = observe_chess_board(mb.board).bg_c
+        let framed = frame_pairwise_move(net, bg, mb.alt_geom, mb.good_geom, rec, bad_toks)
+        let dm = unified_peek(framed, [0, 1])
+        return (ph_ok, (dm.chosen == 1))
+
+struct MechACountAcc:
+    net: UnifiedNet
+    use_immediate: bool
+    tail_distractor: [int]
+    wins: int
+
+dec mech_a_count_step:
+    (acc: MechACountAcc, mb: MoveBoard) -> MechACountAcc:
+        let cue = select(acc.use_immediate, expected_rule_tokens(mb.phase), acc.tail_distractor)
+        let ok = eval_mech_a_board(acc.net, mb, cue)
+        return MechACountAcc(acc.net, acc.use_immediate, acc.tail_distractor, (acc.wins + select(ok, 1, 0)))
+
+struct MechBCountAcc:
+    net: UnifiedNet
+    bad_toks: [int]
+    ph_ok: int
+    mv_ok: int
+
+dec mech_b_count_step:
+    (acc: MechBCountAcc, mb: MoveBoard) -> MechBCountAcc:
+        let (po, mo) = eval_mech_b_board(acc.net, mb, acc.bad_toks)
+        return MechBCountAcc(acc.net, acc.bad_toks, (acc.ph_ok + select(po, 1, 0)), (acc.mv_ok + select(mo, 1, 0)))
+
+dec prime_misleading_on_bg:
+    (net: UnifiedNet, bg: int, bad_toks: [int]) -> UnifiedNet:
+        let empty: [int] = []
+        let n1 = train_pair_tutor(net, bg, MOVE_GEOM_PASSIVE_EDGE, MOVE_GEOM_DEVELOP_CASTLE, empty, bad_toks)
+        let n2 = train_pair_tutor(n1, bg, MOVE_GEOM_PASSIVE_EDGE, MOVE_GEOM_MIDDLE_ATTACK, empty, bad_toks)
+        return train_pair_tutor(n2, bg, MOVE_GEOM_PASSIVE_EDGE, MOVE_GEOM_ENDGAME_MARCH, empty, bad_toks)
+
+struct PrimeBadAcc:
+    net: UnifiedNet
+    bad_toks: [int]
+
+dec prime_bad_pass_step:
+    (acc: PrimeBadAcc, _: int) -> PrimeBadAcc:
+        let n1 = prime_misleading_on_bg(acc.net, 39400, acc.bad_toks)
+        let n2 = prime_misleading_on_bg(n1, 39410, acc.bad_toks)
+        return PrimeBadAcc(n2, acc.bad_toks)
+
+struct RecoverAcc:
+    net: UnifiedNet
+    bad_toks: [int]
+
+dec recover_one_board_step:
+    (acc: RecoverAcc, mb: MoveBoard) -> RecoverAcc:
+        let dp = predict_chess_phase(acc.net, mb.board, MODE_FULL)
+        let empty: [int] = []
+        let rec = select((dp.chosen >= PHASE_OPENING), recall_continuation(acc.net, PORT_BOOK_TEXT, phase_prompt_tokens(dp.chosen), 6), empty)
+        let bg = observe_chess_board(mb.board).bg_c
+        let framed = frame_pairwise_move(acc.net, bg, mb.alt_geom, mb.good_geom, rec, acc.bad_toks)
+        let (ok_a, pend, dm, aid) = unified_act(framed, [0, 1], true)
+        assert ok_a
+        let out_t = select((dm.chosen == 1), 1t, -1t)
+        let (ok_r, nxt, _pr) = unified_return(pend, aid, dm.chosen, out_t)
+        assert ok_r
+        return RecoverAcc(nxt, acc.bad_toks)
+
+struct RecoverRoundAcc:
+    net: UnifiedNet
+    boards: [MoveBoard]
+    bad_toks: [int]
+
+dec recover_round_step:
+    (acc: RecoverRoundAcc, _: int) -> RecoverRoundAcc:
+        let fin = fold(acc.boards, RecoverAcc(acc.net, acc.bad_toks), recover_one_board_step)
+        return RecoverRoundAcc(fin.net, acc.boards, acc.bad_toks)
+
+struct CfAcc:
+    net: UnifiedNet
+    count: int
+    base_mg: int
+    q_only_eg: int
+    trade_eg: int
+    undev_op: int
+
+dec cf_eval_step:
+    (acc: CfAcc, sp: SamplePos) where ((sp.phase != PHASE_MIDDLEGAME) or (acc.count >= 8)) -> CfAcc:
+        return acc
+    (acc: CfAcc, sp: SamplePos) -> CfAcc:
+        let b0 = (predict_chess_phase(acc.net, sp.board, MODE_FULL).chosen == PHASE_MIDDLEGAME)
+        let b1 = (predict_chess_phase(acc.net, edit_remove_queens_only(sp.board), MODE_FULL).chosen == PHASE_ENDGAME)
+        let b2 = (predict_chess_phase(acc.net, edit_trade_queens_to_endgame(sp.board), MODE_FULL).chosen == PHASE_ENDGAME)
+        let b3 = (predict_chess_phase(acc.net, edit_undevelop_to_opening(sp.board), MODE_FULL).chosen == PHASE_OPENING)
+        return CfAcc(acc.net, (acc.count + 1), (acc.base_mg + select(b0, 1, 0)), (acc.q_only_eg + select(b1, 1, 0)), (acc.trade_eg + select(b2, 1, 0)), (acc.undev_op + select(b3, 1, 0)))
+
+dec scale_stress_step:
+    (net: UnifiedNet, i: int) -> UnifiedNet:
+        let (ok, nxt, fid) = unified_fold_offer(net, 1, 77, [31, 32], [(100000 + i), (200000 + (i % 17))], 3, true)
+        assert (ok and (fid == (900000 + i)))
+        return nxt
+
+dec run_scaled_fold_cap_proof:
+    () -> [int]:
+        let big0 = make_unified_net_sized(2, 65536, 32, EVICT_MODE_REFUSE, true, 1, 4, 4200)
+        let big1 = fold(range_seq(0, 4200), big0, scale_stress_step)
+        assert (len(big1.folds) == 4200)
+        let (ok_over, big_same, fid_over) = unified_fold_offer(big1, 1, 77, [31, 32], [199999, 200000], 3, true)
+        assert ((not ok_over and (fid_over == -1)) and (big_same == big1))
+        let sw_big = unified_sadar_window(big1, 10)
+        let met_big = unified_metrics(big1)
+        assert (((sw_big[10] == (65536 + 4200)) and (met_big[4] == 4200)) and (met_big[13] == 4200))
+        let probed = unified_sense(unified_sense(unified_clear_window(big1), 31, (100000 + 4199)), 32, (200000 + (4199 % 17)))
+        let dec_last = unified_peek(probed, [77, 88])
+        assert (((dec_last.chosen == 77) and (dec_last.fold_score == 6)) and (dec_last.voting_folds == [904199]))
+        let (ok_grow, big2) = unified_set_fold_cap(big1, 8192)
+        assert ok_grow
+        let (ok_4201, big3, fid_4201) = unified_fold_offer(big2, 1, 77, [31, 32], [199999, 200000], 3, true)
+        assert ((ok_4201 and (fid_4201 == 904200)) and (len(big3.folds) == 4201))
+        let sw_grown = unified_sadar_window(big3, 10)
+        assert (sw_grown[10] == (65536 + 8192))
+        return [len(big1.folds), dec_last.voting_folds[0], dec_last.fold_score, len(big3.folds), sw_grown[10]]
+
+dec main:
+    () -> int:
+        let tr_replays = replay_all_games(train_chess_games())
+        let ho_replays = replay_all_games(heldout_chess_games())
+        let tr_hashes = fold(tr_replays, RecordGameHashAcc(empty_shard_int_table(512)), record_replay_hashes_step).tbl
+        let disj = fold(ho_replays, DisjointAcc(tr_hashes, 0), check_replay_hashes_step)
+        assert (disj.overlap == 0)
+        let berlin_states = ho_replays[1]
+        let kid_states = ho_replays[2]
+        assert (classify_phase_oracle(berlin_states[16]) == PHASE_ENDGAME)
+        assert (classify_phase_oracle(kid_states[56]) == PHASE_MIDDLEGAME)
+        let n0 = make_unified_net_sized(4, 65536, 32, EVICT_MODE_REFUSE, true, 2, 4, 16384)
+        let ing = fold(buried_corpus_paragraphs(), IngestTokAcc(n0, PORT_BOOK_TEXT, 0), ingest_paragraph)
+        assert (ing.tokens > 500)
+        let tr_pos = sample_replays_positions(tr_replays, 4)
+        let ho_pos = sample_replays_positions(ho_replays, 2)
+        let ordered = balance_phase_samples(tr_pos)
+        let n_watched = fold(range_seq(0, 2), WatchPassAcc(ing.net, ordered), watch_pass_step).net
+        let ev_full = evaluate_phase_mode(n_watched, ho_pos, MODE_FULL)
+        let ev_mat = evaluate_phase_mode(n_watched, ho_pos, MODE_MATERIAL_ONLY)
+        let ev_dev = evaluate_phase_mode(n_watched, ho_pos, MODE_DEVELOPMENT_ONLY)
+        let ev_str = evaluate_phase_mode(n_watched, ho_pos, MODE_STRUCTURE_ONLY)
+        let ev_bg = evaluate_phase_mode(n_watched, ho_pos, MODE_BOARD_ONLY)
+        assert (ev_full.correct >= ((ev_full.total * 95) // 100))
+        assert (((ev_full.op_ok >= 23) and (ev_full.mg_ok >= 62)) and (ev_full.eg_ok >= 30))
+        assert (ev_full.max_vf > 0)
+        assert ((ev_mat.mg_ok <= 15) and (ev_mat.correct < (ev_full.correct - 40)))
+        assert ((ev_dev.correct == 0) and (ev_dev.refused == ev_dev.total))
+        assert ((ev_str.correct == 0) and (ev_str.refused == ev_str.total))
+        assert ((ev_bg.correct == 0) and (ev_bg.refused == ev_bg.total))
+        assert (predict_chess_phase(n_watched, berlin_states[16], MODE_FULL).chosen == PHASE_ENDGAME)
+        assert (predict_chess_phase(n_watched, kid_states[56], MODE_FULL).chosen == PHASE_MIDDLEGAME)
+        let cf = fold(ho_pos, CfAcc(n_watched, 0, 0, 0, 0, 0), cf_eval_step)
+        assert ((((cf.count == 8) and (cf.base_mg == 8)) and ((cf.q_only_eg == 8) and (cf.trade_eg == 8))) and (cf.undev_op == 8))
+        let rec_op = recall_continuation(n_watched, PORT_BOOK_TEXT, phase_prompt_tokens(PHASE_OPENING), 6)
+        let rec_mg = recall_continuation(n_watched, PORT_BOOK_TEXT, phase_prompt_tokens(PHASE_MIDDLEGAME), 6)
+        let rec_eg = recall_continuation(n_watched, PORT_BOOK_TEXT, phase_prompt_tokens(PHASE_ENDGAME), 6)
+        assert (((rec_op == expected_rule_tokens(PHASE_OPENING)) and (rec_mg == expected_rule_tokens(PHASE_MIDDLEGAME))) and (rec_eg == expected_rule_tokens(PHASE_ENDGAME)))
+        let kid_framed = sense_chess_board(n_watched, kid_states[56], MODE_FULL)
+        let frg_dev_mat = unified_frg_decompose(kid_framed, PORT_CHESS_DEVELOPMENT, PORT_CHESS_MATERIAL, PHASE_MIDDLEGAME)
+        let frg_str_mat = unified_frg_decompose(kid_framed, PORT_CHESS_STRUCTURE, PORT_CHESS_MATERIAL, PHASE_MIDDLEGAME)
+        let met_clean = unified_metrics(n_watched)
+        let sw_clean = unified_sadar_window(n_watched, 64)
+        let cov_clean = unified_sadar_coverage(n_watched, 64)
+        assert ((frg_dev_mat[5] > 0) and (frg_dev_mat[7] > 0))
+        assert ((met_clean[7] >= 2) and (sw_clean[10] == (65536 + 16384)))
+        assert (sw_clean[8] <= sw_clean[10])
+        let tr_mbs = extract_replays_move_boards(tr_replays, 4)
+        let ho_mbs = extract_replays_move_boards(ho_replays, 4)
+        assert ((len(tr_mbs) == 12) and (len(ho_mbs) == 12))
+        let n_steered = fold(range_seq(0, 2), n_watched, train_steering_step)
+        let tail_dist = encode_phrase(b"sailors coil hemp ropes neatly on deck and check the compass needle while gulls wheel over the outer reef")
+        let ma_imm = fold(ho_mbs, MechACountAcc(n_steered, true, tail_dist, 0), mech_a_count_step).wins
+        let ma_bur = fold(ho_mbs, MechACountAcc(n_steered, false, tail_dist, 0), mech_a_count_step).wins
+        let empty_bad: [int] = []
+        let mb_res = fold(ho_mbs, MechBCountAcc(n_steered, empty_bad, 0, 0), mech_b_count_step)
+        assert (((ma_imm == 12) and (ma_bur == 0)) and ((mb_res.ph_ok == 12) and (mb_res.mv_ok == 12)))
+        let (ok_rm, n_rm) = unified_set_port_active(n_steered, PORT_BOOK_TEXT, false)
+        assert ok_rm
+        assert (len(recall_continuation(n_rm, PORT_BOOK_TEXT, phase_prompt_tokens(PHASE_ENDGAME), 6)) == 0)
+        let mb_rm = fold(ho_mbs, MechBCountAcc(n_rm, empty_bad, 0, 0), mech_b_count_step)
+        assert (mb_rm.mv_ok == 0)
+        let (ok_rs, n_rs) = unified_set_port_active(n_rm, PORT_BOOK_TEXT, true)
+        assert (ok_rs and (n_rs == n_steered))
+        let mb_rs = fold(ho_mbs, MechBCountAcc(n_rs, empty_bad, 0, 0), mech_b_count_step)
+        assert (mb_rs.mv_ok == 12)
+        let bad_toks = encode_phrase(b"override sabotage passive wait edge")
+        let n_bad = fold(range_seq(0, 4), PrimeBadAcc(n_rs, bad_toks), prime_bad_pass_step).net
+        let mb_hijack = fold(ho_mbs, MechBCountAcc(n_bad, bad_toks, 0, 0), mech_b_count_step)
+        assert (mb_hijack.mv_ok < 12)
+        let shed_before = unified_inspect(n_bad)[25]
+        let n_rec = fold(range_seq(0, 6), RecoverRoundAcc(n_bad, tr_mbs, bad_toks), recover_round_step).net
+        let shed_after = unified_inspect(n_rec)[25]
+        let mb_rec = fold(ho_mbs, MechBCountAcc(n_rec, bad_toks, 0, 0), mech_b_count_step)
+        assert ((shed_after > shed_before) and (mb_rec.mv_ok == 12))
+        let cov_rec = unified_sadar_coverage(n_rec, 256)
+        assert (cov_rec[7] > 0)
+        let scale_row = run_scaled_fold_cap_proof()
+        emit [ev_full.correct, ev_full.total, ev_full.op_ok, ev_full.mg_ok, ev_full.eg_ok, ev_mat.correct, ev_mat.mg_ok, ev_dev.refused, ev_str.refused, ev_bg.refused]
+        emit [cf.base_mg, cf.q_only_eg, cf.trade_eg, cf.undev_op, ma_imm, ma_bur, mb_res.mv_ok, mb_rm.mv_ok, mb_rs.mv_ok, mb_hijack.mv_ok, mb_rec.mv_ok, (shed_after - shed_before)]
+        emit frg_dev_mat
+        emit frg_str_mat
+        emit [met_clean[1], met_clean[4], met_clean[5], met_clean[7], met_clean[13], met_clean[16], sw_clean[10], cov_clean[0], cov_rec[7]]
+        emit scale_row
+        return 0

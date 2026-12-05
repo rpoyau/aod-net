@@ -1,0 +1,643 @@
+use aod::core:
+    fold, int, len, push, range_seq, select, set_at
+
+use stdlib::aod::net::split_ascii_words
+
+const PHASE_OPENING: int = 101
+
+const PHASE_MIDDLEGAME: int = 102
+
+const PHASE_ENDGAME: int = 103
+
+const PORT_CHESS_BOARD: int = 30
+
+const PORT_CHESS_MATERIAL: int = 31
+
+const PORT_CHESS_DEVELOPMENT: int = 32
+
+const PORT_CHESS_STRUCTURE: int = 33
+
+const C_QUEENS_0: int = 31000
+
+const C_QUEENS_1: int = 31001
+
+const C_QUEENS_2: int = 31002
+
+const C_MAT_LOW: int = 31010
+
+const C_MAT_MID: int = 31011
+
+const C_MAT_FULL: int = 31012
+
+const C_DEV_HOME_HIGH: int = 32000
+
+const C_DEV_HOME_LOW: int = 32002
+
+const MOVE_GEOM_DEVELOP_CASTLE: int = 11
+
+const MOVE_GEOM_MIDDLE_ATTACK: int = 12
+
+const MOVE_GEOM_ENDGAME_MARCH: int = 13
+
+const MOVE_GEOM_PASSIVE_EDGE: int = 14
+
+struct ChessBoard:
+    sq: [int]
+    white: bool
+    rights: int
+    ep: int
+    half: int
+    full: int
+
+struct ChessObs:
+    queens: int
+    non_pawn: int
+    home_minors: int
+    both_kings_home: bool
+    queens_c: int
+    non_pawn_c: int
+    dev_c: int
+    bg_c: int
+    placement_hash: int
+
+dec sq_file:
+    (s: int) -> int:
+        return (s % 8)
+
+dec sq_rank:
+    (s: int) -> int:
+        return (s // 8)
+
+dec sq_offset:
+    (s: int, dx: int, dy: int) -> int:
+        let x = (sq_file(s) + dx)
+        let y = (sq_rank(s) + dy)
+        let ok = ((((x >= 0) and (x <= 7)) and (y >= 0)) and (y <= 7))
+        return select(ok, ((y * 8) + x), -1)
+
+dec abs_diff:
+    (a: int, b: int) -> int:
+        return select((a >= b), (a - b), (b - a))
+
+dec is_white_piece:
+    (p: int) -> bool:
+        return ((p >= 1) and (p <= 6))
+
+dec is_black_piece:
+    (p: int) -> bool:
+        return ((p >= 9) and (p <= 14))
+
+dec is_own_piece:
+    (p: int, white: bool) -> bool:
+        return select(white, is_white_piece(p), is_black_piece(p))
+
+dec is_enemy_piece:
+    (p: int, white: bool) -> bool:
+        return select(white, is_black_piece(p), is_white_piece(p))
+
+dec piece_kind:
+    (p: int) -> int:
+        return select((p >= 9), (p - 8), p)
+
+dec make_piece:
+    (kind: int, white: bool) -> int:
+        return select(white, kind, (kind + 8))
+
+dec has_right:
+    (rights: int, bit: int) -> bool:
+        return (((rights // bit) % 2) == 1)
+
+dec clear_right:
+    (rights: int, bit: int) -> int:
+        return select(has_right(rights, bit), (rights - bit), rights)
+
+dec pack_move:
+    (src: int, dst: int, promo: int) -> int:
+        return ((src + (64 * dst)) + (4096 * promo))
+
+dec mv_src:
+    (mv: int) -> int:
+        return (mv % 64)
+
+dec mv_dst:
+    (mv: int) -> int:
+        return ((mv // 64) % 64)
+
+dec mv_promo:
+    (mv: int) -> int:
+        return (mv // 4096)
+
+dec parse_promo_byte:
+    (c: int) where (c == 113) -> int:
+        return 5
+    (c: int) where (c == 114) -> int:
+        return 4
+    (c: int) where (c == 98) -> int:
+        return 3
+    (c: int) where (c == 110) -> int:
+        return 2
+    (_: int) -> int:
+        return 0
+
+dec parse_uci_move:
+    (w: bytes) -> int:
+        let f1 = (int(w[0]) - 97)
+        let r1 = (int(w[1]) - 49)
+        let f2 = (int(w[2]) - 97)
+        let r2 = (int(w[3]) - 49)
+        let pr = select((len(w) >= 5), parse_promo_byte(int(w[4])), 0)
+        return pack_move(((r1 * 8) + f1), ((r2 * 8) + f2), pr)
+
+dec parse_uci_word_step:
+    (acc: [int], w: bytes) -> [int]:
+        return select((len(w) >= 4), push(acc, parse_uci_move(w)), acc)
+
+dec parse_uci_game:
+    (raw: bytes) -> [int]:
+        let empty: [int] = []
+        return fold(split_ascii_words(raw), empty, parse_uci_word_step)
+
+dec chess_start_board:
+    () -> ChessBoard:
+        let grid = [4, 2, 3, 5, 6, 3, 2, 4, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 9, 9, 9, 9, 9, 9, 9, 12, 10, 11, 13, 14, 11, 10, 12]
+        return ChessBoard(grid, true, 15, -1, 0, 1)
+
+struct RayAtkAcc:
+    sq: [int]
+    origin: int
+    dx: int
+    dy: int
+    by_white: bool
+    slider: int
+    blocked: bool
+    hit: bool
+
+dec ray_atk_step:
+    (acc: RayAtkAcc, _: int) where (acc.blocked or acc.hit) -> RayAtkAcc:
+        return acc
+    (acc: RayAtkAcc, dist: int) -> RayAtkAcc:
+        let t = sq_offset(acc.origin, (acc.dx * dist), (acc.dy * dist))
+        return check_ray_atk_sq((t >= 0), acc, t)
+
+dec check_ray_atk_sq:
+    (false: bool, acc: RayAtkAcc, _: int) -> RayAtkAcc:
+        return RayAtkAcc(acc.sq, acc.origin, acc.dx, acc.dy, acc.by_white, acc.slider, true, false)
+    (true: bool, acc: RayAtkAcc, t: int) -> RayAtkAcc:
+        let p = acc.sq[t]
+        let empty = (p == 0)
+        let own = is_own_piece(p, acc.by_white)
+        let k = piece_kind(p)
+        let is_hit = (own and ((k == acc.slider) or (k == 5)))
+        return RayAtkAcc(acc.sq, acc.origin, acc.dx, acc.dy, acc.by_white, acc.slider, not empty, is_hit)
+
+dec ray_attacks:
+    (sq: [int], origin: int, dx: int, dy: int, by_white: bool, slider: int) -> bool:
+        return fold(range_seq(1, 8), RayAtkAcc(sq, origin, dx, dy, by_white, slider, false, false), ray_atk_step).hit
+
+dec sq_has_piece:
+    (sq: [int], s: int, want: int) -> bool:
+        return ((s >= 0) and (sq[s] == want))
+
+dec is_square_attacked:
+    (sq: [int], target: int, by_white: bool) -> bool:
+        let pawn = make_piece(1, by_white)
+        let pdy = select(by_white, -1, 1)
+        let p_hit = (sq_has_piece(sq, sq_offset(target, -1, pdy), pawn) or sq_has_piece(sq, sq_offset(target, 1, pdy), pawn))
+        let knight = make_piece(2, by_white)
+        let n_hit = (((((((sq_has_piece(sq, sq_offset(target, 1, 2), knight) or sq_has_piece(sq, sq_offset(target, 1, -2), knight)) or sq_has_piece(sq, sq_offset(target, -1, 2), knight)) or sq_has_piece(sq, sq_offset(target, -1, -2), knight)) or sq_has_piece(sq, sq_offset(target, 2, 1), knight)) or sq_has_piece(sq, sq_offset(target, 2, -1), knight)) or sq_has_piece(sq, sq_offset(target, -2, 1), knight)) or sq_has_piece(sq, sq_offset(target, -2, -1), knight))
+        let king = make_piece(6, by_white)
+        let k_hit = (((((((sq_has_piece(sq, sq_offset(target, 1, 1), king) or sq_has_piece(sq, sq_offset(target, 1, -1), king)) or sq_has_piece(sq, sq_offset(target, -1, 1), king)) or sq_has_piece(sq, sq_offset(target, -1, -1), king)) or sq_has_piece(sq, sq_offset(target, 1, 0), king)) or sq_has_piece(sq, sq_offset(target, -1, 0), king)) or sq_has_piece(sq, sq_offset(target, 0, 1), king)) or sq_has_piece(sq, sq_offset(target, 0, -1), king))
+        let b_hit = (((ray_attacks(sq, target, 1, 1, by_white, 3) or ray_attacks(sq, target, 1, -1, by_white, 3)) or ray_attacks(sq, target, -1, 1, by_white, 3)) or ray_attacks(sq, target, -1, -1, by_white, 3))
+        let r_hit = (((ray_attacks(sq, target, 1, 0, by_white, 4) or ray_attacks(sq, target, -1, 0, by_white, 4)) or ray_attacks(sq, target, 0, 1, by_white, 4)) or ray_attacks(sq, target, 0, -1, by_white, 4))
+        return ((((p_hit or n_hit) or k_hit) or b_hit) or r_hit)
+
+struct FindPieceAcc:
+    sq: [int]
+    want: int
+    found: int
+
+dec find_piece_step:
+    (acc: FindPieceAcc, i: int) -> FindPieceAcc:
+        let hit = ((acc.found < 0) and (acc.sq[i] == acc.want))
+        return FindPieceAcc(acc.sq, acc.want, select(hit, i, acc.found))
+
+dec find_king_sq:
+    (sq: [int], white: bool) -> int:
+        return fold(range_seq(0, 64), FindPieceAcc(sq, make_piece(6, white), -1), find_piece_step).found
+
+dec chess_in_check:
+    (board: ChessBoard, white_side: bool) -> bool:
+        let ksq = find_king_sq(board.sq, white_side)
+        return ((ksq >= 0) and is_square_attacked(board.sq, ksq, not white_side))
+
+dec update_castling_rights:
+    (rights: int, src: int, dst: int, pkind: int, white: bool) -> int:
+        let r1 = select((pkind == 6), select(white, clear_right(clear_right(rights, 1), 2), clear_right(clear_right(rights, 4), 8)), rights)
+        let r2 = select(((src == 0) or (dst == 0)), clear_right(r1, 2), r1)
+        let r3 = select(((src == 7) or (dst == 7)), clear_right(r2, 1), r2)
+        let r4 = select(((src == 56) or (dst == 56)), clear_right(r3, 8), r3)
+        return select(((src == 63) or (dst == 63)), clear_right(r4, 4), r4)
+
+dec chess_apply_unchecked:
+    (board: ChessBoard, mv: int) -> ChessBoard:
+        let src = mv_src(mv)
+        let dst = mv_dst(mv)
+        let promo = mv_promo(mv)
+        let piece = board.sq[src]
+        let pkind = piece_kind(piece)
+        let is_ep = ((pkind == 1) and (dst == board.ep))
+        let is_cap = ((board.sq[dst] != 0) or is_ep)
+        let g1 = set_at(board.sq, src, 0)
+        let ep_cap_sq = select(board.white, (dst - 8), (dst + 8))
+        let g2 = select(is_ep, set_at(g1, ep_cap_sq, 0), g1)
+        let placed = select((promo > 0), make_piece(promo, board.white), piece)
+        let g3 = set_at(g2, dst, placed)
+        let is_castle = ((pkind == 6) and (abs_diff(dst, src) == 2))
+        let rook_from = select((dst > src), (src + 3), (src - 4))
+        let rook_to = ((src + dst) // 2)
+        let g4 = select(is_castle, set_at(set_at(g3, rook_to, g3[rook_from]), rook_from, 0), g3)
+        let next_rights = update_castling_rights(board.rights, src, dst, pkind, board.white)
+        let next_ep = select(((pkind == 1) and (abs_diff(dst, src) == 16)), ((src + dst) // 2), -1)
+        let next_half = select(((pkind == 1) or is_cap), 0, (board.half + 1))
+        let next_full = (board.full + select(board.white, 0, 1))
+        return ChessBoard(g4, not board.white, next_rights, next_ep, next_half, next_full)
+
+dec append_pawn_move:
+    (moves: [int], src: int, dst: int, white: bool) -> [int]:
+        let promo_rank = select(white, 7, 0)
+        let is_promo = (sq_rank(dst) == promo_rank)
+        return select(is_promo, push(push(push(push(moves, pack_move(src, dst, 5)), pack_move(src, dst, 4)), pack_move(src, dst, 3)), pack_move(src, dst, 2)), push(moves, pack_move(src, dst, 0)))
+
+dec append_pawn_moves_from:
+    (board: ChessBoard, src: int, moves: [int]) -> [int]:
+        let w = board.white
+        let dy = select(w, 1, -1)
+        let fwd = sq_offset(src, 0, dy)
+        let can_fwd = ((fwd >= 0) and (board.sq[fwd] == 0))
+        let m1 = select(can_fwd, append_pawn_move(moves, src, fwd, w), moves)
+        let twice = select(can_fwd, sq_offset(fwd, 0, dy), -1)
+        let start_r = select(w, 1, 6)
+        let can_twice = (((can_fwd and (sq_rank(src) == start_r)) and (twice >= 0)) and (board.sq[twice] == 0))
+        let m2 = select(can_twice, push(m1, pack_move(src, twice, 0)), m1)
+        let cap_l = sq_offset(src, -1, dy)
+        let can_l = ((cap_l >= 0) and (is_enemy_piece(board.sq[cap_l], w) or (cap_l == board.ep)))
+        let m3 = select(can_l, append_pawn_move(m2, src, cap_l, w), m2)
+        let cap_r = sq_offset(src, 1, dy)
+        let can_r = ((cap_r >= 0) and (is_enemy_piece(board.sq[cap_r], w) or (cap_r == board.ep)))
+        return select(can_r, append_pawn_move(m3, src, cap_r, w), m3)
+
+dec append_step_move:
+    (board: ChessBoard, src: int, dx: int, dy: int, moves: [int]) -> [int]:
+        let dst = sq_offset(src, dx, dy)
+        let ok = ((dst >= 0) and not is_own_piece(board.sq[dst], board.white))
+        return select(ok, push(moves, pack_move(src, dst, 0)), moves)
+
+struct SlideGenAcc:
+    board: ChessBoard
+    src: int
+    dx: int
+    dy: int
+    blocked: bool
+    moves: [int]
+
+dec slide_gen_step:
+    (acc: SlideGenAcc, _: int) where acc.blocked -> SlideGenAcc:
+        return acc
+    (acc: SlideGenAcc, dist: int) -> SlideGenAcc:
+        let dst = sq_offset(acc.src, (acc.dx * dist), (acc.dy * dist))
+        return finish_slide_gen((dst >= 0), acc, dst)
+
+dec finish_slide_gen:
+    (false: bool, acc: SlideGenAcc, _: int) -> SlideGenAcc:
+        return SlideGenAcc(acc.board, acc.src, acc.dx, acc.dy, true, acc.moves)
+    (true: bool, acc: SlideGenAcc, dst: int) -> SlideGenAcc:
+        let p = acc.board.sq[dst]
+        let own = is_own_piece(p, acc.board.white)
+        let next_m = select(own, acc.moves, push(acc.moves, pack_move(acc.src, dst, 0)))
+        return SlideGenAcc(acc.board, acc.src, acc.dx, acc.dy, (p != 0), next_m)
+
+dec append_ray_moves:
+    (board: ChessBoard, src: int, dx: int, dy: int, moves: [int]) -> [int]:
+        return fold(range_seq(1, 8), SlideGenAcc(board, src, dx, dy, false, moves), slide_gen_step).moves
+
+dec append_knight_moves:
+    (board: ChessBoard, src: int, moves: [int]) -> [int]:
+        let m1 = append_step_move(board, src, 1, 2, moves)
+        let m2 = append_step_move(board, src, 1, -2, m1)
+        let m3 = append_step_move(board, src, -1, 2, m2)
+        let m4 = append_step_move(board, src, -1, -2, m3)
+        let m5 = append_step_move(board, src, 2, 1, m4)
+        let m6 = append_step_move(board, src, 2, -1, m5)
+        let m7 = append_step_move(board, src, -2, 1, m6)
+        return append_step_move(board, src, -2, -1, m7)
+
+dec append_bishop_moves:
+    (board: ChessBoard, src: int, moves: [int]) -> [int]:
+        let m1 = append_ray_moves(board, src, 1, 1, moves)
+        let m2 = append_ray_moves(board, src, 1, -1, m1)
+        let m3 = append_ray_moves(board, src, -1, 1, m2)
+        return append_ray_moves(board, src, -1, -1, m3)
+
+dec append_rook_moves:
+    (board: ChessBoard, src: int, moves: [int]) -> [int]:
+        let m1 = append_ray_moves(board, src, 1, 0, moves)
+        let m2 = append_ray_moves(board, src, -1, 0, m1)
+        let m3 = append_ray_moves(board, src, 0, 1, m2)
+        return append_ray_moves(board, src, 0, -1, m3)
+
+dec append_king_moves:
+    (board: ChessBoard, src: int, moves: [int]) -> [int]:
+        let m1 = append_step_move(board, src, 1, 1, moves)
+        let m2 = append_step_move(board, src, 1, -1, m1)
+        let m3 = append_step_move(board, src, -1, 1, m2)
+        let m4 = append_step_move(board, src, -1, -1, m3)
+        let m5 = append_step_move(board, src, 1, 0, m4)
+        let m6 = append_step_move(board, src, -1, 0, m5)
+        let m7 = append_step_move(board, src, 0, 1, m6)
+        let m8 = append_step_move(board, src, 0, -1, m7)
+        let home_k = select(board.white, 4, 60)
+        let can_try = ((src == home_k) and not chess_in_check(board, board.white))
+        return select(can_try, append_castling_moves(board, src, m8), m8)
+
+dec append_castling_moves:
+    (board: ChessBoard, src: int, moves: [int]) -> [int]:
+        let w = board.white
+        let rook = make_piece(4, w)
+        let ks_bit = select(w, 1, 4)
+        let qs_bit = select(w, 2, 8)
+        let ks_ok = ((((has_right(board.rights, ks_bit) and (board.sq[(src + 3)] == rook)) and (board.sq[(src + 1)] == 0)) and (board.sq[(src + 2)] == 0)) and not is_square_attacked(board.sq, (src + 1), not w))
+        let m1 = select(ks_ok, push(moves, pack_move(src, (src + 2), 0)), moves)
+        let qs_ok = (((((has_right(board.rights, qs_bit) and (board.sq[(src - 4)] == rook)) and (board.sq[(src - 1)] == 0)) and (board.sq[(src - 2)] == 0)) and (board.sq[(src - 3)] == 0)) and not is_square_attacked(board.sq, (src - 1), not w))
+        return select(qs_ok, push(m1, pack_move(src, (src - 2), 0)), m1)
+
+struct GenSqAcc:
+    board: ChessBoard
+    moves: [int]
+
+dec gen_sq_moves_step:
+    (acc: GenSqAcc, src: int) -> GenSqAcc:
+        let p = acc.board.sq[src]
+        let own = is_own_piece(p, acc.board.white)
+        return select(own, GenSqAcc(acc.board, gen_piece_moves(acc.board, src, piece_kind(p), acc.moves)), acc)
+
+dec gen_piece_moves:
+    (board: ChessBoard, src: int, 1: int, moves: [int]) -> [int]:
+        return append_pawn_moves_from(board, src, moves)
+    (board: ChessBoard, src: int, 2: int, moves: [int]) -> [int]:
+        return append_knight_moves(board, src, moves)
+    (board: ChessBoard, src: int, 3: int, moves: [int]) -> [int]:
+        return append_bishop_moves(board, src, moves)
+    (board: ChessBoard, src: int, 4: int, moves: [int]) -> [int]:
+        return append_rook_moves(board, src, moves)
+    (board: ChessBoard, src: int, 5: int, moves: [int]) -> [int]:
+        return append_rook_moves(board, src, append_bishop_moves(board, src, moves))
+    (board: ChessBoard, src: int, 6: int, moves: [int]) -> [int]:
+        return append_king_moves(board, src, moves)
+    (_: ChessBoard, _: int, _: int, moves: [int]) -> [int]:
+        return moves
+
+struct FilterLegalAcc:
+    board: ChessBoard
+    legal: [int]
+
+dec filter_legal_step:
+    (acc: FilterLegalAcc, mv: int) -> FilterLegalAcc:
+        let nxt = chess_apply_unchecked(acc.board, mv)
+        let ok = not chess_in_check(nxt, acc.board.white)
+        return select(ok, FilterLegalAcc(acc.board, push(acc.legal, mv)), acc)
+
+dec chess_legal_moves:
+    (board: ChessBoard) -> [int]:
+        let e1: [int] = []
+        let pseudo = fold(range_seq(0, 64), GenSqAcc(board, e1), gen_sq_moves_step).moves
+        let e2: [int] = []
+        return fold(pseudo, FilterLegalAcc(board, e2), filter_legal_step).legal
+
+struct HasIntAcc:
+    target: int
+    found: bool
+
+dec has_int_step:
+    (acc: HasIntAcc, v: int) -> HasIntAcc:
+        return HasIntAcc(acc.target, (acc.found or (v == acc.target)))
+
+dec moves_has:
+    (xs: [int], mv: int) -> bool:
+        return fold(xs, HasIntAcc(mv, false), has_int_step).found
+
+dec chess_apply_move:
+    (board: ChessBoard, mv: int) -> (bool, ChessBoard):
+        let src = mv_src(mv)
+        let p = board.sq[src]
+        let own = is_own_piece(p, board.white)
+        let e: [int] = []
+        let src_moves = select(own, gen_piece_moves(board, src, piece_kind(p), e), e)
+        let pseudo_ok = (own and moves_has(src_moves, mv))
+        let nxt = select(pseudo_ok, chess_apply_unchecked(board, mv), board)
+        let ok = (pseudo_ok and not chess_in_check(nxt, board.white))
+        return (ok, select(ok, nxt, board))
+
+struct ReplayAcc:
+    cur: ChessBoard
+    states: [ChessBoard]
+
+dec replay_move_step:
+    (acc: ReplayAcc, mv: int) -> ReplayAcc:
+        let (ok, nxt) = chess_apply_move(acc.cur, mv)
+        assert ok
+        return ReplayAcc(nxt, push(acc.states, nxt))
+
+dec chess_replay_game:
+    (moves: [int]) -> [ChessBoard]:
+        let st0 = chess_start_board()
+        return fold(moves, ReplayAcc(st0, [st0]), replay_move_step).states
+
+struct ObsScanAcc:
+    sq: [int]
+    queens: int
+    non_pawn: int
+    h: int
+
+dec obs_scan_step:
+    (acc: ObsScanAcc, i: int) -> ObsScanAcc:
+        let p = acc.sq[i]
+        let k = piece_kind(p)
+        let add_q = select((k == 5), 1, 0)
+        let add_np = select(((k >= 2) and (k <= 5)), 1, 0)
+        let next_h = (((acc.h * 131) + (p + 3)) % 10000000000000)
+        return ObsScanAcc(acc.sq, (acc.queens + add_q), (acc.non_pawn + add_np), next_h)
+
+dec count_home_minors:
+    (sq: [int]) -> int:
+        let w1 = select((sq[1] == 2), 1, 0)
+        let w2 = select((sq[2] == 3), 1, 0)
+        let w3 = select((sq[5] == 3), 1, 0)
+        let w4 = select((sq[6] == 2), 1, 0)
+        let b1 = select((sq[57] == 10), 1, 0)
+        let b2 = select((sq[58] == 11), 1, 0)
+        let b3 = select((sq[61] == 11), 1, 0)
+        let b4 = select((sq[62] == 10), 1, 0)
+        return (((((((w1 + w2) + w3) + w4) + b1) + b2) + b3) + b4)
+
+dec observe_chess_board:
+    (board: ChessBoard) -> ChessObs:
+        let sc = fold(range_seq(0, 64), ObsScanAcc(board.sq, 0, 0, 17), obs_scan_step)
+        let hm = count_home_minors(board.sq)
+        let both_home = ((board.sq[4] == 6) and (board.sq[60] == 14))
+        let q_c = select((sc.queens == 0), C_QUEENS_0, select((sc.queens == 1), C_QUEENS_1, C_QUEENS_2))
+        let np_c = select((sc.non_pawn <= 4), C_MAT_LOW, select((sc.non_pawn <= 9), C_MAT_MID, C_MAT_FULL))
+        let undev = ((hm >= 4) or ((hm >= 2) and both_home))
+        let d_c = select(undev, C_DEV_HOME_HIGH, C_DEV_HOME_LOW)
+        let bg_c = (30000 + (sc.h % 9000))
+        return ChessObs(sc.queens, sc.non_pawn, hm, both_home, q_c, np_c, d_c, bg_c, sc.h)
+
+dec classify_phase_oracle:
+    (board: ChessBoard) -> int:
+        let obs = observe_chess_board(board)
+        let is_eg = (((obs.queens == 0) or (obs.non_pawn <= 4)) or ((obs.queens == 1) and (obs.non_pawn <= 5)))
+        let is_op = (((obs.queens >= 2) and (obs.non_pawn >= 10)) and ((obs.home_minors >= 4) or ((obs.home_minors >= 2) and obs.both_kings_home)))
+        return select(is_eg, PHASE_ENDGAME, select(is_op, PHASE_OPENING, PHASE_MIDDLEGAME))
+
+struct PassedCheckAcc:
+    sq: [int]
+    enemy_p: int
+    pf: int
+    pr: int
+    white: bool
+    blocked: bool
+
+dec passed_check_step:
+    (acc: PassedCheckAcc, i: int) where acc.blocked -> PassedCheckAcc:
+        return acc
+    (acc: PassedCheckAcc, i: int) -> PassedCheckAcc:
+        let match_p = (acc.sq[i] == acc.enemy_p)
+        let f_ok = (abs_diff(sq_file(i), acc.pf) <= 1)
+        let r_ok = select(acc.white, (sq_rank(i) > acc.pr), (sq_rank(i) < acc.pr))
+        return PassedCheckAcc(acc.sq, acc.enemy_p, acc.pf, acc.pr, acc.white, ((match_p and f_ok) and r_ok))
+
+dec is_pawn_passed:
+    (board: ChessBoard, src: int) -> bool:
+        let enemy_p = make_piece(1, not board.white)
+        let blk = fold(range_seq(0, 64), PassedCheckAcc(board.sq, enemy_p, sq_file(src), sq_rank(src), board.white, false), passed_check_step).blocked
+        return not blk
+
+dec is_home_minor_src:
+    (board: ChessBoard, src: int, piece: int) -> bool:
+        let w_hit = (board.white and (((((src == 1) and (piece == 2)) or ((src == 2) and (piece == 3))) or ((src == 5) and (piece == 3))) or ((src == 6) and (piece == 2))))
+        let b_hit = (not board.white and (((((src == 57) and (piece == 10)) or ((src == 58) and (piece == 11))) or ((src == 61) and (piece == 11))) or ((src == 62) and (piece == 10))))
+        return (w_hit or b_hit)
+
+dec classify_move_geometry:
+    (board: ChessBoard, mv: int) -> int:
+        let src = mv_src(mv)
+        let dst = mv_dst(mv)
+        let promo = mv_promo(mv)
+        let piece = board.sq[src]
+        let pkind = piece_kind(piece)
+        let is_cap = ((board.sq[dst] != 0) or ((pkind == 1) and (dst == board.ep)))
+        let nxt = chess_apply_unchecked(board, mv)
+        let gives_chk = chess_in_check(nxt, nxt.white)
+        let is_castle = ((pkind == 6) and (abs_diff(dst, src) == 2))
+        let dev_minor = (is_home_minor_src(board, src, piece) and select(board.white, (sq_rank(dst) >= 1), (sq_rank(dst) <= 6)))
+        let is_dev = (is_castle or dev_minor)
+        let dr = sq_rank(dst)
+        let df = sq_file(dst)
+        let king_center = ((pkind == 6) and ((((dr >= 2) and (dr <= 5)) and (df >= 2)) and (df <= 5)))
+        let pawn_march = ((pkind == 1) and ((promo > 0) or (not is_cap and is_pawn_passed(board, src))))
+        let is_eg_march = (king_center or pawn_march)
+        let central_major = (((pkind == 4) or (pkind == 5)) and ((df >= 2) and (df <= 5)))
+        let is_mid = ((is_cap or gives_chk) or central_major)
+        return select(is_dev, MOVE_GEOM_DEVELOP_CASTLE, select(is_eg_march, MOVE_GEOM_ENDGAME_MARCH, select(is_mid, MOVE_GEOM_MIDDLE_ATTACK, MOVE_GEOM_PASSIVE_EDGE)))
+
+dec clear_queens_step:
+    (acc: [int], p: int) -> [int]:
+        return push(acc, select(((p == 5) or (p == 13)), 0, p))
+
+dec edit_remove_queens_only:
+    (board: ChessBoard) -> ChessBoard:
+        let e: [int] = []
+        let g = fold(board.sq, e, clear_queens_step)
+        return ChessBoard(g, board.white, board.rights, board.ep, board.half, board.full)
+
+struct TradeEndgameAcc:
+    g: [int]
+    kw: int
+    kb: int
+
+dec trade_endgame_step:
+    (acc: TradeEndgameAcc, p: int) -> TradeEndgameAcc:
+        let k = piece_kind(p)
+        let drop_qm = (((k == 2) or (k == 3)) or (k == 5))
+        let is_wr = (p == 4)
+        let is_br = (p == 12)
+        let keep_wr = (is_wr and (acc.kw < 2))
+        let keep_br = (is_br and (acc.kb < 2))
+        let np = select(drop_qm, 0, select(is_wr, select(keep_wr, 4, 0), select(is_br, select(keep_br, 12, 0), p)))
+        return TradeEndgameAcc(push(acc.g, np), (acc.kw + select(keep_wr, 1, 0)), (acc.kb + select(keep_br, 1, 0)))
+
+dec edit_trade_queens_to_endgame:
+    (board: ChessBoard) -> ChessBoard:
+        let e: [int] = []
+        let fin = fold(board.sq, TradeEndgameAcc(e, 0, 0), trade_endgame_step)
+        return ChessBoard(fin.g, board.white, 0, -1, board.half, board.full)
+
+dec clear_km_step:
+    (acc: [int], p: int) -> [int]:
+        let k = piece_kind(p)
+        let clr = (((k == 2) or (k == 3)) or (k == 6))
+        return push(acc, select(clr, 0, p))
+
+struct CountPieceAcc:
+    want: int
+    cnt: int
+
+dec count_piece_step:
+    (acc: CountPieceAcc, p: int) -> CountPieceAcc:
+        return CountPieceAcc(acc.want, (acc.cnt + select((p == acc.want), 1, 0)))
+
+dec count_sq_piece:
+    (sq: [int], want: int) -> int:
+        return fold(sq, CountPieceAcc(want, 0), count_piece_step).cnt
+
+dec edit_undevelop_to_opening:
+    (board: ChessBoard) -> ChessBoard:
+        let e: [int] = []
+        let g0 = fold(board.sq, e, clear_km_step)
+        let g1 = set_at(set_at(set_at(set_at(set_at(g0, 4, 6), 60, 14), 1, 2), 2, 3), 5, 3)
+        let g2 = set_at(set_at(set_at(set_at(set_at(g1, 6, 2), 57, 10), 58, 11), 61, 11), 62, 10)
+        let g3 = select((count_sq_piece(g2, 5) == 0), set_at(g2, 3, 5), g2)
+        let g4 = select((count_sq_piece(g3, 13) == 0), set_at(g3, 59, 13), g3)
+        let g5 = select((count_sq_piece(g4, 4) < 2), set_at(set_at(g4, 0, 4), 7, 4), g4)
+        let g6 = select((count_sq_piece(g5, 12) < 2), set_at(set_at(g5, 56, 12), 63, 12), g5)
+        return ChessBoard(g6, board.white, 15, -1, board.half, board.full)
+
+dec train_chess_games:
+    () -> [[int]]:
+        let g0 = parse_uci_game(b"e2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5a4 g8f6 e1g1 f8e7 f1e1 b7b5 a4b3 d7d6 c2c3 e8g8 h2h3 c6a5 b3c2 c7c5 d2d4 d8c7 b1d2 c5d4 c3d4 c8d7 d2f1 a8c8 c2d3 a5c6 d4e5 c6e5 f3e5 d6e5 f1e3 f8d8 d1e2 d7e6 e3f5 e6f5 e4f5 e7d6 c1g5 c7e7 g5f6 e7f6 d3e4 c8c4 b2b3 c4d4 a1d1 d6b4 d1d4 d8d4 e1d1 f6d6 d1d4 d6d4 e2d3 d4d3 e4d3 g8f8 g1f1 f8e7 f1e2 e7d6 e2e3 d6d5 d3e4 d5c5")
+        let g1 = parse_uci_game(b"e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 c2c3 g8f6 d2d3 d7d6 e1g1 e8g8 f1e1 a7a6 c4b3 c5a7 b1d2 h7h6 h2h3 f8e8 d2f1 c8e6 f1g3 d8d7 c1e3 a7e3 e1e3 d6d5 e4d5 f6d5 e3e1 f7f6 d3d4 e5d4 f3d4 c6d4 d1d4 e6f7 a1d1 e8e1 d1e1 a8d8 e1d1 c7c6 g3e4 d7e7 e4c5 d8e8 b3d5 f7d5 c3c4 d5f7 d4d7 e7c5 d7b7 c5c4 b2b3 c4b5 b7b5 a6b5 d1d7 g8f8 d7c7 e8e6 g1f1 f8e8 c7a7 e6e7 a7a8 e8d7")
+        let g2 = parse_uci_game(b"e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 b8c6 f1e2 e7e5 d4b3 f8e7 e1g1 e8g8 c1e3 c8e6 d1d2 a7a5 a2a4 c6b4 f2f4 d8c7 f4f5 e6c4 g1h1 f8d8 e2c4 c7c4 d2e2 c4e2 c3e2 d6d5 e4d5 b4d5 e3g5 h7h6 g5f6 e7f6 c2c3 d5e3 f1f3 e3c4 a1b1 e5e4 f3f4 c4d2 b3d2 d8d2 f4e4 a8d8 e2g1 d2d1 e4e1 d1e1 b1e1 d8d2 e1e2 d2e2 g1e2 g8f8 h1g1 f8e7 g1f2 e7d6 f2e3 d6c5 e3d3")
+        let g3 = parse_uci_game(b"d2d4 d7d5 c2c4 e7e6 b1c3 g8f6 c1g5 f8e7 e2e3 e8g8 g1f3 b8d7 a1c1 c7c6 f1d3 d5c4 d3c4 f6d5 g5e7 d8e7 e1g1 d5c3 c1c3 e6e5 d4e5 d7e5 f3e5 e7e5 f2f4 e5e7 e3e4 f8d8 d1f3 c8e6 c4e6 e7e6 b2b3 d8d4 e4e5 a8d8 c3e3 e6d5 f3d5 d8d5 g2g3 d4d2 f1f2 d2f2 g1f2 d5d2 e3e2 d2e2 f2e2 g8f8 e2e3 f8e7 e3d4 b7b6 f4f5 c6c5 d4d5")
+        let g4 = parse_uci_game(b"e2e4 e7e6 d2d4 d7d5 b1c3 g8f6 c1g5 f8e7 e4e5 f6d7 g5e7 d8e7 f2f4 e8g8 g1f3 c7c5 d4c5 b8c6 d1d2 d7c5 e1c1 a7a6 f1d3 b7b5 c1b1 b5b4 c3e2 a6a5 e2d4 c6d4 f3d4 c5d3 d2d3 c8a6 d3e3 f8c8 g2g4 c8c4 f4f5 a8c8 h2h4 a5a4 g4g5 e7c5 f5e6 f7e6 d1d2 b4b3 a2b3 a4b3 c2c3 c5a5 d4b3 a5a4 b3c1 c8b8 e3a7 b8b2 d2b2 c4c3 a7a6 a4a6 b2b8 g8f7 b8b3 a6c4 b3c3 c4c3")
+        let g5 = parse_uci_game(b"e2e4 c7c6 d2d4 d7d5 b1c3 d5e4 c3e4 c8f5 e4g3 f5g6 h2h4 h7h6 g1f3 b8d7 h4h5 g6h7 f1d3 h7d3 d1d3 e7e6 c1f4 d8a5 f4d2 f8b4 c2c3 b4e7 c3c4 a5c7 e1c1 g8f6 g3e4 e8g8 c1b1 f6e4 d3e4 d7f6 e4e2 c6c5 d2c3 c5d4 f3d4 a8c8 b2b3 a7a6 g2g4 f6h7 f2f4 f8d8 h1f1 e7f6 e2e3 c7c5 d4c2 d8d1 f1d1 c5e3 c2e3 f6c3 b1c2 c3f6 d1d7 c8b8 c2d3 g8f8 d3e4 f8e8 d7c7 f6d8 c7c5 d8b6")
+        let g6 = parse_uci_game(b"e2e4 d7d5 e4d5 d8d5 b1c3 d5d8 d2d4 g8f6 g1f3 c8g4 h2h3 g4f3 d1f3 c7c6 c1e3 e7e6 f1d3 b8d7 e1g1 f8e7 f1e1 e8g8 a1d1 d8a5 f3g3 a5h5 d3e2 h5g6 g3g6 h7g6 e2f3 f8d8 c3e4 f6e4 f3e4 d7f6 e4f3 a8c8 c2c4 c6c5 d4d5 e6d5 c4d5 e7d6 e3g5 d8e8 g1f1 f6d7 e1e8 c8e8 d1e1 e8e1 f1e1 g8f8 e1d2 f8e8")
+        let g7 = parse_uci_game(b"d2d4 d7d5 c2c4 e7e6 b1c3 d5c4 e2e3 c7c5 d4c5 d8d1 e1d1 f8c5 f1c4 g8f6 g1f3 e8g8 d1e2 b8c6 h1d1 b7b6 c1d2 c8b7 a1c1 a8c8 c4b5 a7a6 b5a4 f8d8 a2a3 h7h6 b2b4 c5e7 a4b3 f6d7 c3e4 c6e5 f3e5 d7e5 f2f3 b7e4 f3e4")
+        return [g0, g1, g2, g3, g4, g5, g6, g7]
+
+dec heldout_chess_games:
+    () -> [[int]]:
+        let h0 = parse_uci_game(b"d2d4 d7d5 c2c4 c7c6 g1f3 g8f6 b1c3 d5c4 a2a4 c8f5 e2e3 e7e6 f1c4 f8b4 e1g1 e8g8 d1e2 b8d7 e3e4 f5g6 c4d3 g6h5 c1f4 f8e8 f1d1 d8e7 e4e5 f6d5 c3d5 c6d5 a1c1 a8c8 d3b5 c8c1 d1c1 a7a6 b5d7 e7d7 e2c2 h5f3 g2f3 b4a5 c2b3 e8c8 c1c8 d7c8 g1g2 c8c4 b3c4 d5c4 g2f1 g8f8 f1e2 f8e7 f4d2 a5d2 e2d2 b7b5 a4b5 a6b5 d2c3 e7d7 c3b4 d7c6")
+        let h1 = parse_uci_game(b"e2e4 e7e5 g1f3 b8c6 f1b5 g8f6 e1g1 f6e4 d2d4 e4d6 b5c6 d7c6 d4e5 d6f5 d1d8 e8d8 b1c3 d8e8 h2h3 h7h5 c1f4 f8e7 a1d1 c8e6 f1e1 a8d8 d1d8 e7d8 f3g5 d8g5 f4g5 f5d4 e1d1 c6c5 c3e4 b7b6 c2c3 d4c6 b2b4 c5b4 c3b4 e8f8 b4b5 c6e7 d1d8")
+        let h2 = parse_uci_game(b"d2d4 g8f6 c2c4 g7g6 b1c3 f8g7 e2e4 d7d6 g1f3 e8g8 f1e2 e7e5 e1g1 b8c6 d4d5 c6e7 f3e1 f6d7 c1e3 f7f5 f2f3 f5f4 e3f2 g6g5 a1c1 e7g6 c4c5 d7c5 b2b4 c5a6 c3b5 c8d7 b5a7 h7h5 a7b5 f8f7 a2a4 g7f8 c1c3 f7g7 d1c2 g6h4 b5c7 a6c7 c3c7 d7a4 c7g7 f8g7 c2b2 g7f6 e1d3 a4d7 f1c1 g5g4 f3g4 h5g4 e2f1 g4g3 h2g3 f4g3 f2g3 d8b6 g3f2 b6d8 b2e2 a8c8 c1c8 d7c8 e2h5")
+        let h3 = parse_uci_game(b"d2d4 d7d5 c1f4 g8f6 e2e3 c7c5 c2c3 b8c6 b1d2 e7e6 g1f3 f8d6 f4g3 e8g8 f1d3 b7b6 e3e4 d6e7 e4e5 f6d7 e1g1 c5d4 c3d4 c6b4 d3b1 c8a6 f1e1 b4d3 b1d3 a6d3 d2f1 d3g6 a1c1 a8c8 f1e3 c8c1 d1c1 d8c8 c1d2 c8b7 e1c1 f8c8 c1c8 b7c8 h2h4 h7h6 e3g4 c8c4 b2b3 c4c2 d2c2 g6c2 g4e3 c2e4 f3d2 e4d3 f2f4 g8f8 g1f2 f8e8 e3d1 d7b8 d1b2 d3a6 f2e3 b8c6")
+        return [h0, h1, h2, h3]
+
+dec main:
+    () -> int:
+        let tr = train_chess_games()
+        let ho = heldout_chess_games()
+        let b_berlin = chess_replay_game(ho[1])
+        let b_kid = chess_replay_game(ho[2])
+        assert (classify_phase_oracle(b_berlin[16]) == PHASE_ENDGAME)
+        assert (classify_phase_oracle(b_kid[56]) == PHASE_MIDDLEGAME)
+        emit [len(tr), len(ho), len(b_berlin), len(b_kid)]
+        return 0

@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+*.elf
+/build/
+/dist/
+/.pytest_cache/
+/target/

@@ -1,0 +1,771 @@
+# Self-Hosted Pure-`num` Universal DN02 OperativeNet Kernel Daemon (`stage2_num/dn02_kernel_daemon.dec`)
+# Compiled directly to a standalone static libc-free Linux x86-64 ELF64 binary by canonical `rpoyau/aod` self-hosted `dec`
+# (ZERO Rust runtime, ZERO LLVM, ZERO lower numeric primitives; uses `aod::sys` framed streams + TCO + arena reclamation).
+
+use aod::sys:
+    accept_stream, arena_mark, arena_reset, cli_args, read_stream_frame, u16_le_nums, write_stream_frame
+
+# ============================================================================
+# Section 1: Pure-`num` Helpers & Balanced-Ternary DN02 Binary Codec
+# ============================================================================
+
+struct UnpackWord:
+    ok: num
+    val: num
+
+struct UnpackInds:
+    ok: num
+    vals: [num]
+
+struct DuonicPulse:
+    channel: num
+    sigma: num
+    c3_cap: num
+    rd_unclipped: num
+    win_len: num
+    lag: num
+
+struct DuonicCurrent:
+    channel: num
+    sigma: num
+    rho_clipped: num
+    pressure: num
+    overhang: num
+    sadar_flux: num
+
+struct DuonicInitSpec:
+    ok: num
+    motor_count: num
+    c3_cap: num
+    win_len: num
+    max_relations: num
+    mindful_reflex: num
+
+struct DuonicBoundaryFrame:
+    ok: num
+    outer_close: num
+    action_echo_id: num
+    return_traversals: num
+    admissible: [num]
+    pulses: [DuonicPulse]
+
+struct DuonicMotorFrame:
+    status_ok: num
+    cut: num
+    action_id: num
+    command_u: num
+    selected_motor: num
+    removed_motor: num
+    restored_motor: num
+    changed_by_carriage: num
+    op_sources: [num]
+    actuated_sigma: num
+    actuated_current: num
+    shed_excess: num
+
+dec num_abs(x: num) -> num:
+    select(x < 0, -x, x)
+
+dec num_min(a: num, b: num) -> num:
+    select(a <= b, a, b)
+
+dec num_max(a: num, b: num) -> num:
+    select(a >= b, a, b)
+
+dec num_signum(x: num) -> num:
+    select(x > 0, 1, select(x < 0, -1, 0))
+
+dec join_seq_range(xs: [[num]], lo: num, hi: num) -> [num]:
+    let n = hi - lo
+    select(
+        n <= 0,
+        "",
+        select(n == 1, xs[lo], join_seq_split(xs, lo, hi)),
+    )
+
+dec join_seq_split(xs: [[num]], lo: num, hi: num) -> [num]:
+    let mid = lo + ((hi - lo) // 2)
+    concat(join_seq_range(xs, lo, mid), join_seq_range(xs, mid, hi))
+
+dec join_seq(xs: [[num]]) -> [num]:
+    join_seq_range(xs, 0, len(xs))
+
+dec contains_num_loop(xs: [num], target: num, idx: num, n: num) -> num:
+    select(
+        idx >= n,
+        0,
+        select(xs[idx] == target, 1, contains_num_loop(xs, target, idx + 1, n)),
+    )
+
+dec contains_num(xs: [num], target: num) -> num:
+    contains_num_loop(xs, target, 0, len(xs))
+
+dec num_list_eq_loop(a: [num], b: [num], idx: num, n: num) -> num:
+    select(
+        idx >= n,
+        1,
+        select(a[idx] == b[idx], num_list_eq_loop(a, b, idx + 1, n), 0),
+    )
+
+dec num_list_eq(a: [num], b: [num]) -> num:
+    select(len(a) != len(b), 0, num_list_eq_loop(a, b, 0, len(a)))
+
+dec u16_le_at(raw: [num], off: num) -> num:
+    raw[off] + raw[off + 1] * 256
+
+dec polar_to_lane(t: num) -> num:
+    select(t == -1, 2, select(t == 1, 1, 0))
+
+dec lane_to_polar_checked(lane: num) -> UnpackWord:
+    select(
+        lane == 0,
+        UnpackWord(1, 0),
+        select(
+            lane == 1,
+            UnpackWord(1, 1),
+            select(lane == 2, UnpackWord(1, -1), UnpackWord(0, 0)),
+        ),
+    )
+
+dec pack_word64_loop(rem_n: num, byte_idx: num, acc: [num]) -> [num]:
+    select(
+        byte_idx >= 8,
+        acc,
+        pack_word64_byte(rem_n, byte_idx, acc),
+    )
+
+dec pack_word64_byte(n0: num, byte_idx: num, acc: [num]) -> [num]:
+    let d0 = ((n0 + 1) % 3) - 1
+    let n1 = (n0 + 1) // 3
+    let d1 = ((n1 + 1) % 3) - 1
+    let n2 = (n1 + 1) // 3
+    let d2 = ((n2 + 1) % 3) - 1
+    let n3 = (n2 + 1) // 3
+    let d3 = ((n3 + 1) % 3) - 1
+    let n4 = (n3 + 1) // 3
+    let bv = polar_to_lane(d0) + polar_to_lane(d1) * 4 + polar_to_lane(d2) * 16 + polar_to_lane(d3) * 64
+    pack_word64_loop(n4, byte_idx + 1, push(acc, bv))
+
+dec pack_word64(v: num) -> [num]:
+    pack_word64_loop(v, 0, "")
+
+dec unpack_word64_loop(raw: [num], off: num, byte_idx: num, acc: num) -> UnpackWord:
+    select(
+        byte_idx < 0,
+        UnpackWord(1, acc),
+        unpack_word64_byte(raw, off, byte_idx, acc),
+    )
+
+dec unpack_word64_byte(raw: [num], off: num, byte_idx: num, acc: num) -> UnpackWord:
+    let bv = raw[off + byte_idx]
+    let l0 = bv % 4
+    let l1 = (bv // 4) % 4
+    let l2 = (bv // 16) % 4
+    let l3 = (bv // 64) % 4
+    let ok = l0 != 3 and l1 != 3 and l2 != 3 and l3 != 3
+    let tr3 = select(l3 == 2, -1, l3)
+    let tr2 = select(l2 == 2, -1, l2)
+    let tr1 = select(l1 == 2, -1, l1)
+    let tr0 = select(l0 == 2, -1, l0)
+    let a1 = acc * 3 + tr3
+    let a2 = a1 * 3 + tr2
+    let a3 = a2 * 3 + tr1
+    let a4 = a3 * 3 + tr0
+    select(ok, unpack_word64_loop(raw, off, byte_idx - 1, a4), UnpackWord(0, 0))
+
+dec unpack_word64(raw: [num], off: num) -> UnpackWord:
+    unpack_word64_loop(raw, off, 7, 0)
+
+dec pow4_small(k: num) -> num:
+    select(k == 0, 1, select(k == 1, 4, select(k == 2, 16, 64)))
+
+dec unpack_adm_loop(raw: [num], base: num, idx: num, count: num, acc: [num]) -> UnpackInds:
+    select(
+        idx >= count,
+        UnpackInds(1, acc),
+        unpack_adm_step(raw, base, idx, count, acc),
+    )
+
+dec unpack_adm_step(raw: [num], base: num, idx: num, count: num, acc: [num]) -> UnpackInds:
+    let bv = raw[base + (idx // 4)]
+    let lane = (bv // pow4_small(idx % 4)) % 4
+    select(
+        lane == 0 or lane == 1,
+        unpack_adm_loop(raw, base, idx + 1, count, push(acc, lane == 1)),
+        UnpackInds(0, acc),
+    )
+
+dec check_adm_pad(raw: [num], base: num, count: num) -> num:
+    let rem = count % 4
+    select(
+        rem == 0,
+        1,
+        (raw[base + (count // 4)] // pow4_small(rem)) == 0,
+    )
+
+dec zeros_7_at(raw: [num], off: num) -> num:
+    raw[off + 1] == 0 and raw[off + 2] == 0 and raw[off + 3] == 0 and raw[off + 4] == 0 and raw[off + 5] == 0 and raw[off + 6] == 0 and raw[off + 7] == 0
+
+struct UnpackPulses:
+    ok: num
+    pulses: [DuonicPulse]
+
+dec unpack_pulses_loop(raw: [num], off: num, rem: num, acc: [DuonicPulse]) -> UnpackPulses:
+    select(
+        rem <= 0,
+        UnpackPulses(1, acc),
+        unpack_pulse_step(raw, off, rem, acc),
+    )
+
+dec unpack_pulse_step(raw: [num], off: num, rem: num, acc: [DuonicPulse]) -> UnpackPulses:
+    let sg = lane_to_polar_checked(raw[off])
+    let z_ok = zeros_7_at(raw, off)
+    let ch = unpack_word64(raw, off + 8)
+    let c3 = unpack_word64(raw, off + 16)
+    let rd = unpack_word64(raw, off + 24)
+    let wl = unpack_word64(raw, off + 32)
+    let ln = unpack_word64(raw, off + 40)
+    let ld = unpack_word64(raw, off + 48)
+    let ok = sg.ok and z_ok and ch.ok and c3.ok and rd.ok and wl.ok and ln.ok and ld.ok and ld.val > 0
+    select(
+        ok,
+        unpack_pulses_loop(
+            raw,
+            off + 56,
+            rem - 1,
+            push(acc, DuonicPulse(ch.val, sg.val, c3.val, rd.val, wl.val, ln.val / ld.val)),
+        ),
+        UnpackPulses(0, acc),
+    )
+
+dec decode_init_spec(raw: [num]) -> DuonicInitSpec:
+    let ok_hdr = len(raw) == 16 and slice(raw, 0, 4) == "DN02" and raw[4] == 0
+    let ok_mr = ok_hdr and (raw[5] == 0 or raw[5] == 1)
+    let mc = select(ok_mr, u16_le_at(raw, 6), 0)
+    let c3 = select(ok_mr, u16_le_at(raw, 8), 0)
+    let wl = select(ok_mr, u16_le_at(raw, 10), 0)
+    let mr = select(ok_mr, u16_le_at(raw, 12), 0)
+    let res = select(ok_mr, u16_le_at(raw, 14), 1)
+    let ok = ok_mr and mc >= 1 and c3 >= 1 and wl >= 1 and mr >= 1 and res == 0
+    DuonicInitSpec(ok, mc, c3, wl, mr, select(ok_mr, raw[5] == 1, 1))
+
+dec empty_boundary_frame() -> DuonicBoundaryFrame:
+    let ea: [num] = []
+    let ep: [DuonicPulse] = []
+    DuonicBoundaryFrame(0, 0, 0, 0, ea, ep)
+
+dec decode_boundary_frame(raw: [num]) -> DuonicBoundaryFrame:
+    let ok_hdr = len(raw) >= 26 and slice(raw, 0, 4) == "DN02" and raw[4] == 1
+    select(ok_hdr, decode_boundary_body(raw), empty_boundary_frame())
+
+dec decode_boundary_body(raw: [num]) -> DuonicBoundaryFrame:
+    let oc = lane_to_polar_checked(raw[5])
+    let p_cnt = u16_le_at(raw, 6)
+    let a_cnt = u16_le_at(raw, 8)
+    let a_bytes = (a_cnt + 3) // 4
+    let expected = 26 + a_bytes + p_cnt * 56
+    let ok_sz = oc.ok and p_cnt <= 4096 and a_cnt <= 4096 and len(raw) == expected
+    select(
+        ok_sz,
+        decode_boundary_payload(raw, oc.val, p_cnt, a_cnt, a_bytes),
+        empty_boundary_frame(),
+    )
+
+dec decode_boundary_payload(raw: [num], oc: num, p_cnt: num, a_cnt: num, a_bytes: num) -> DuonicBoundaryFrame:
+    let echo = unpack_word64(raw, 10)
+    let trav = unpack_word64(raw, 18)
+    let empty_b: [num] = []
+    let adm = unpack_adm_loop(raw, 26, 0, a_cnt, empty_b)
+    let pad_ok = check_adm_pad(raw, 26, a_cnt)
+    let empty_p: [DuonicPulse] = []
+    let ps = unpack_pulses_loop(raw, 26 + a_bytes, p_cnt, empty_p)
+    let ok = echo.ok and trav.ok and echo.val >= 0 and trav.val >= 0 and adm.ok and pad_ok and ps.ok
+    DuonicBoundaryFrame(ok, oc, echo.val, trav.val, adm.vals, ps.pulses)
+
+dec encode_op_sources_loop(ops: [num], idx: num, n: num, acc: [[num]]) -> [[num]]:
+    select(
+        idx >= n,
+        acc,
+        encode_op_sources_loop(ops, idx + 1, n, push(acc, pack_word64(ops[idx]))),
+    )
+
+dec encode_motor_frame(mf: DuonicMotorFrame) -> [num]:
+    let h0 = push("DN02", 2)
+    let h1 = push(h0, polar_to_lane(mf.actuated_sigma))
+    let h2 = push(h1, select(mf.changed_by_carriage, 1, 0))
+    let h3 = push(h2, select(mf.status_ok, 1, 0))
+    let hdr = concat(h3, u16_le_nums(len(mf.op_sources)))
+    let base_parts = [
+        hdr,
+        pack_word64(mf.cut),
+        pack_word64(mf.action_id),
+        pack_word64(mf.command_u),
+        pack_word64(mf.selected_motor),
+        pack_word64(mf.removed_motor),
+        pack_word64(mf.restored_motor),
+        pack_word64(num_part(mf.actuated_current)),
+        pack_word64(den_part(mf.actuated_current)),
+        pack_word64(num_part(mf.shed_excess)),
+        pack_word64(den_part(mf.shed_excess)),
+    ]
+    join_seq(encode_op_sources_loop(mf.op_sources, 0, len(mf.op_sources), base_parts))
+
+dec empty_motor_frame() -> DuonicMotorFrame:
+    let eo: [num] = []
+    DuonicMotorFrame(0, 0, 0, 0, -1, -1, -1, 0, eo, 0, 0, 0)
+
+dec ack_motor_frame(cut: num) -> DuonicMotorFrame:
+    let eo: [num] = []
+    DuonicMotorFrame(1, cut, 0, 0, -1, -1, -1, 0, eo, 0, 0, 0)
+
+# ============================================================================
+# Section 2: Pure-`num` OperativeNet Domain-Blind Engine
+# ============================================================================
+
+struct RetainedRelation:
+    key: num
+    event_id: num
+    source_i: num
+    target_j: num
+    motor_slot: num
+    commit_cut: num
+    action_id: num
+    residual_r: num
+    closures_n: num
+
+struct IssuedAction:
+    action_id: num
+    actor_j: num
+    issue_cut: num
+    command_u: num
+    motor_slot: num
+    bound_sources: [num]
+    overhang_sum: num
+
+struct PresentCoords:
+    self_id: num
+    cut: num
+    motor_count: num
+    c3_cap: num
+    win_len: num
+    max_relations: num
+    pressure: num
+    gain: num
+    mindful_reflex: num
+    currents: [num]
+    sources: [num]
+    admissible: [num]
+    cycle_count: num
+    shedding_count: num
+    flux_accum: num
+
+struct ClosureMemory:
+    next_action_id: num
+    next_event_id: num
+    has_pending: num
+    pending_action: IssuedAction
+    window_actions: [IssuedAction]
+
+struct OperativeNet:
+    x: PresentCoords
+    mc: ClosureMemory
+    rels: [RetainedRelation]
+
+struct MotorDecision:
+    selected_slot: num
+    removed_slot: num
+    restored_slot: num
+    changed_by_carriage: num
+
+struct UpsertOut:
+    rels: [RetainedRelation]
+    next_event_id: num
+    shed_added: num
+
+struct StepOut:
+    ok: num
+    net: OperativeNet
+    motor: DuonicMotorFrame
+
+dec superpose_cancel_num(a: num, b: num) -> num:
+    select(a == 0, b, select(b == 0, a, select(a == b, a, 0)))
+
+dec cross_return_deficit(mark: num, pulse: num) -> num:
+    let iso_m = superpose_cancel_num(mark, 0)
+    let iso_p = superpose_cancel_num(0, pulse)
+    let joint = superpose_cancel_num(mark, pulse)
+    let residual = joint - (iso_m + iso_p)
+    -residual
+
+dec admit_sensor_pulse(p: DuonicPulse) -> DuonicCurrent:
+    let rho = num_min(p.rd_unclipped, p.win_len)
+    let pd = p.c3_cap * rho
+    let qd = p.c3_cap * num_max(0, p.rd_unclipped - p.win_len)
+    let att = p.lag * p.sigma
+    let fwd = pd * att
+    DuonicCurrent(p.channel, p.sigma, rho, pd, qd, fwd)
+
+dec repeat_num_loop(n: num, v: num, acc: [num]) -> [num]:
+    select(n <= 0, acc, repeat_num_loop(n - 1, v, push(acc, v)))
+
+dec repeat_ind_loop(n: num, v: num, acc: [num]) -> [num]:
+    select(n <= 0, acc, repeat_ind_loop(n - 1, v, push(acc, v)))
+
+dec empty_issued_action() -> IssuedAction:
+    let es: [num] = []
+    IssuedAction(0, 0, 0, 0, -1, es, 0)
+
+dec operative_net_init(self_id: num, motor_count: num, c3_cap: num, win_len: num, max_relations: num, mindful_reflex: num) -> OperativeNet:
+    let en: [num] = []
+    let eb: [num] = []
+    let ew: [IssuedAction] = []
+    let er: [RetainedRelation] = []
+    let curs = repeat_num_loop(motor_count, 0, en)
+    let adms = repeat_ind_loop(motor_count, 1, eb)
+    let x0 = PresentCoords(self_id, 0, motor_count, c3_cap, win_len, max_relations, 1, 1, mindful_reflex, curs, en, adms, 0, 0, 0)
+    let mc0 = ClosureMemory(1, 1, 0, empty_issued_action(), ew)
+    OperativeNet(x0, mc0, er)
+
+dec edge_lineage_key(source_i: num, motor_slot: num, motor_count: num) -> num:
+    source_i * motor_count + motor_slot
+
+dec find_rel_by_key_loop(rels: [RetainedRelation], key: num, idx: num, n: num) -> num:
+    select(
+        idx >= n,
+        -1,
+        select(rels[idx].key == key, idx, find_rel_by_key_loop(rels, key, idx + 1, n)),
+    )
+
+dec find_oldest_rel_idx_loop(rels: [RetainedRelation], idx: num, n: num, best_idx: num, best_ev: num) -> num:
+    select(
+        idx >= n,
+        best_idx,
+        find_oldest_rel_idx_loop(
+            rels,
+            idx + 1,
+            n,
+            select(rels[idx].event_id < best_ev, idx, best_idx),
+            select(rels[idx].event_id < best_ev, rels[idx].event_id, best_ev),
+        ),
+    )
+
+dec remove_rel_at(rels: [RetainedRelation], dead: num) -> [RetainedRelation]:
+    let last = len(rels) - 1
+    let trunc = slice(rels, 0, last)
+    select(dead < last, set_at(trunc, dead, rels[last]), trunc)
+
+dec upsert_retained_relation(rels: [RetainedRelation], max_rels: num, next_ev: num, src_i: num, tgt_j: num, m_slot: num, m_cnt: num, cut: num, act_id: num, delta_r: num) -> UpsertOut:
+    let k = edge_lineage_key(src_i, m_slot, m_cnt)
+    let pos = find_rel_by_key_loop(rels, k, 0, len(rels))
+    select(
+        pos >= 0,
+        upsert_existing_rel(rels, pos, next_ev, src_i, tgt_j, m_slot, cut, act_id, delta_r),
+        upsert_fresh_rel(rels, max_rels, next_ev, k, src_i, tgt_j, m_slot, cut, act_id, delta_r),
+    )
+
+dec upsert_existing_rel(rels: [RetainedRelation], pos: num, next_ev: num, src_i: num, tgt_j: num, m_slot: num, cut: num, act_id: num, delta_r: num) -> UpsertOut:
+    let prev = rels[pos]
+    let upd = RetainedRelation(prev.key, prev.event_id, src_i, tgt_j, m_slot, cut, act_id, prev.residual_r + delta_r, prev.closures_n + 1)
+    UpsertOut(set_at(rels, pos, upd), next_ev, 0)
+
+dec upsert_fresh_rel(rels: [RetainedRelation], max_rels: num, next_ev: num, k: num, src_i: num, tgt_j: num, m_slot: num, cut: num, act_id: num, delta_r: num) -> UpsertOut:
+    let need_evict = len(rels) >= max_rels and len(rels) > 0
+    let dead = select(need_evict, find_oldest_rel_idx_loop(rels, 1, len(rels), 0, rels[0].event_id), -1)
+    let trimmed = select(need_evict, remove_rel_at(rels, dead), rels)
+    let fresh = RetainedRelation(k, next_ev, src_i, tgt_j, m_slot, cut, act_id, delta_r, 1)
+    UpsertOut(push(trimmed, fresh), next_ev + 1, select(need_evict, 1, 0))
+
+dec commit_sources_loop(rels: [RetainedRelation], max_rels: num, next_ev: num, shed: num, srcs: [num], idx: num, tgt_j: num, act: IssuedAction, m_cnt: num, cut: num, delta_r: num) -> UpsertOut:
+    select(
+        idx >= len(srcs),
+        UpsertOut(rels, next_ev, shed),
+        commit_sources_step(rels, max_rels, next_ev, shed, srcs, idx, tgt_j, act, m_cnt, cut, delta_r),
+    )
+
+dec commit_sources_step(rels: [RetainedRelation], max_rels: num, next_ev: num, shed: num, srcs: [num], idx: num, tgt_j: num, act: IssuedAction, m_cnt: num, cut: num, delta_r: num) -> UpsertOut:
+    let u = upsert_retained_relation(rels, max_rels, next_ev, srcs[idx], tgt_j, act.motor_slot, m_cnt, cut, act.action_id, delta_r)
+    commit_sources_loop(u.rels, max_rels, u.next_event_id, shed + u.shed_added, srcs, idx + 1, tgt_j, act, m_cnt, cut, delta_r)
+
+dec commit_window_loop(rels: [RetainedRelation], max_rels: num, next_ev: num, shed: num, win: [IssuedAction], idx: num, tgt_j: num, m_cnt: num, cut: num, delta_r: num) -> UpsertOut:
+    select(
+        idx >= len(win),
+        UpsertOut(rels, next_ev, shed),
+        commit_window_step(rels, max_rels, next_ev, shed, win, idx, tgt_j, m_cnt, cut, delta_r),
+    )
+
+dec commit_window_step(rels: [RetainedRelation], max_rels: num, next_ev: num, shed: num, win: [IssuedAction], idx: num, tgt_j: num, m_cnt: num, cut: num, delta_r: num) -> UpsertOut:
+    let act = win[idx]
+    let u = commit_sources_loop(rels, max_rels, next_ev, 0, act.bound_sources, 0, tgt_j, act, m_cnt, cut, delta_r)
+    commit_window_loop(u.rels, max_rels, u.next_event_id, shed + u.shed_added, win, idx + 1, tgt_j, m_cnt, cut, delta_r)
+
+dec sum_retained_for_motor(rels: [RetainedRelation], srcs: [num], m_slot: num, m_cnt: num, skip_src: num, idx: num, acc: num) -> num:
+    select(
+        idx >= len(srcs),
+        acc,
+        sum_retained_for_motor_step(rels, srcs, m_slot, m_cnt, skip_src, idx, acc),
+    )
+
+dec sum_retained_for_motor_step(rels: [RetainedRelation], srcs: [num], m_slot: num, m_cnt: num, skip_src: num, idx: num, acc: num) -> num:
+    let s = srcs[idx]
+    let k = edge_lineage_key(s, m_slot, m_cnt)
+    let pos = select(s == skip_src, -1, find_rel_by_key_loop(rels, k, 0, len(rels)))
+    let contrib = select(pos >= 0, rels[pos].residual_r, 0)
+    sum_retained_for_motor(rels, srcs, m_slot, m_cnt, skip_src, idx + 1, acc + contrib)
+
+dec eval_currents_loop(x: PresentCoords, rels: [RetainedRelation], srcs: [num], skip_src: num, m: num, acc: [num]) -> [num]:
+    select(
+        m >= x.motor_count,
+        acc,
+        eval_currents_step(x, rels, srcs, skip_src, m, acc),
+    )
+
+dec eval_currents_step(x: PresentCoords, rels: [RetainedRelation], srcs: [num], skip_src: num, m: num, acc: [num]) -> [num]:
+    let ret_sum = sum_retained_for_motor(rels, srcs, m, x.motor_count, skip_src, 0, 0)
+    let prev_j = x.currents[m]
+    let q_m = select(x.mindful_reflex, -prev_j, 0)
+    let next_cur = prev_j + (q_m + x.gain * ret_sum) / x.pressure
+    eval_currents_loop(x, rels, srcs, skip_src, m + 1, push(acc, next_cur))
+
+dec eval_currents(x: PresentCoords, rels: [RetainedRelation], srcs: [num], skip_src: num) -> [num]:
+    let empty_c: [num] = []
+    eval_currents_loop(x, rels, srcs, skip_src, 0, empty_c)
+
+dec pick_motor_arm_loop(curs: [num], adm: [num], gate_open: num, idx: num, has_w: num, w_slot: num, w_ret: num) -> num:
+    select(
+        idx >= len(curs),
+        w_slot,
+        pick_motor_arm_step(curs, adm, gate_open, idx, has_w, w_slot, w_ret),
+    )
+
+dec pick_motor_arm_step(curs: [num], adm: [num], gate_open: num, idx: num, has_w: num, w_slot: num, w_ret: num) -> num:
+    let is_adm = adm[idx]
+    let c = curs[idx]
+    let leads = is_adm and ((not has_w) or (gate_open * (c - w_ret) > 0))
+    pick_motor_arm_loop(
+        curs,
+        adm,
+        gate_open,
+        idx + 1,
+        has_w or is_adm,
+        select(leads, idx, w_slot),
+        select(leads, c, w_ret),
+    )
+
+dec pick_motor(curs: [num], adm: [num]) -> MotorDecision:
+    let act_s = pick_motor_arm_loop(curs, adm, 1, 0, 0, -1, 0)
+    let rem_s = pick_motor_arm_loop(curs, adm, 0, 0, 0, -1, 0)
+    MotorDecision(act_s, rem_s, act_s, act_s != rem_s)
+
+dec scan_op_sources_loop(x: PresentCoords, rels: [RetainedRelation], srcs: [num], adm: [num], actual_curs: [num], actual_m: num, idx: num, acc: [num]) -> [num]:
+    select(
+        idx >= len(srcs),
+        acc,
+        scan_op_sources_step(x, rels, srcs, adm, actual_curs, actual_m, idx, acc),
+    )
+
+dec scan_op_sources_step(x: PresentCoords, rels: [RetainedRelation], srcs: [num], adm: [num], actual_curs: [num], actual_m: num, idx: num, acc: [num]) -> [num]:
+    let s = srcs[idx]
+    let c_minus = eval_currents(x, rels, srcs, s)
+    let d_minus = pick_motor(c_minus, adm)
+    let is_op = (not num_list_eq(c_minus, actual_curs)) or (d_minus.selected_slot != actual_m)
+    scan_op_sources_loop(x, rels, srcs, adm, actual_curs, actual_m, idx + 1, select(is_op, push(acc, s), acc))
+
+struct PulseCheckOut:
+    ok: num
+    sources: [num]
+    overhang_sum: num
+    flux_sum: num
+
+dec check_pulses_loop(ps: [DuonicPulse], idx: num, ok: num, srcs: [num], oh: num, fl: num) -> PulseCheckOut:
+    select(
+        (not ok) or idx >= len(ps),
+        PulseCheckOut(ok, srcs, oh, fl),
+        check_pulse_step(ps, idx, srcs, oh, fl),
+    )
+
+dec check_pulse_step(ps: [DuonicPulse], idx: num, srcs: [num], oh: num, fl: num) -> PulseCheckOut:
+    let p = ps[idx]
+    let valid = p.channel >= 0 and p.c3_cap > 0 and p.rd_unclipped >= 0 and p.win_len >= 0 and num_abs(p.lag) <= 1
+    let cur = select(valid, admit_sensor_pulse(p), DuonicCurrent(0, 0, 0, 0, 0, 0))
+    let next_srcs = select(valid and not contains_num(srcs, p.channel), push(srcs, p.channel), srcs)
+    check_pulses_loop(ps, idx + 1, valid, next_srcs, oh + cur.overhang, fl + cur.sadar_flux)
+
+dec push_bounded_window(win: [IssuedAction], act: IssuedAction, cap: num) -> [IssuedAction]:
+    let trimmed = select(len(win) >= cap, slice(win, 1, len(win)), win)
+    push(trimmed, act)
+
+dec try_step_operative_net(net: OperativeNet, frame: DuonicBoundaryFrame) -> StepOut:
+    let adm_ok = len(frame.admissible) == net.x.motor_count
+    let trav_ok = frame.return_traversals >= 0
+    let echo_ok = select(
+        frame.action_echo_id == 0,
+        1,
+        net.mc.has_pending and frame.action_echo_id == net.mc.pending_action.action_id and net.mc.pending_action.issue_cut < net.x.cut,
+    )
+    let es: [num] = []
+    let pc = check_pulses_loop(frame.pulses, 0, frame.ok and adm_ok and trav_ok and echo_ok, es, 0, 0)
+    select(
+        pc.ok,
+        apply_valid_operative_step(net, frame, pc),
+        StepOut(0, net, empty_motor_frame()),
+    )
+
+dec apply_valid_operative_step(net: OperativeNet, frame: DuonicBoundaryFrame, pc: PulseCheckOut) -> StepOut:
+    let has_echo = frame.action_echo_id > 0
+    let act = net.mc.pending_action
+    let r_prop = select(has_echo, frame.return_traversals - act.command_u, 0)
+    let prop_u = select(
+        has_echo and r_prop != 0,
+        commit_sources_loop(net.rels, net.x.max_relations, net.mc.next_event_id, 0, act.bound_sources, 0, net.x.self_id, act, net.x.motor_count, net.x.cut, r_prop),
+        UpsertOut(net.rels, net.mc.next_event_id, 0),
+    )
+    let local_hazard = has_echo and r_prop < 0 and frame.outer_close == 0
+    let empty_win: [IssuedAction] = []
+    let win_with_act = select(
+        local_hazard,
+        empty_win,
+        select(has_echo, push_bounded_window(net.mc.window_actions, act, 32), net.mc.window_actions),
+    )
+    let has_outer = frame.outer_close != 0
+    let outer_delta = cross_return_deficit(frame.outer_close, frame.outer_close)
+    let outer_u = select(
+        has_outer,
+        commit_window_loop(prop_u.rels, net.x.max_relations, prop_u.next_event_id, 0, win_with_act, 0, net.x.self_id, net.x.motor_count, net.x.cut, outer_delta),
+        UpsertOut(prop_u.rels, prop_u.next_event_id, 0),
+    )
+    let win_after = select(has_outer, empty_win, win_with_act)
+    let rels_after = outer_u.rels
+    let empty_rels: [RetainedRelation] = []
+    let cur_actual = eval_currents(net.x, rels_after, pc.sources, -1)
+    let cur_removed = eval_currents(net.x, empty_rels, pc.sources, -1)
+    let dec_actual = pick_motor(cur_actual, frame.admissible)
+    let dec_removed = pick_motor(cur_removed, frame.admissible)
+    let empty_ops: [num] = []
+    let op_srcs = scan_op_sources_loop(net.x, rels_after, pc.sources, frame.admissible, cur_actual, dec_actual.selected_slot, 0, empty_ops)
+    let sel_m = dec_actual.selected_slot
+    let can_issue = sel_m >= 0
+    let issued_id = select(can_issue, net.mc.next_action_id, 0)
+    let issued_u = select(can_issue, 1, 0)
+    let next_act = select(
+        can_issue,
+        IssuedAction(issued_id, net.x.self_id, net.x.cut, issued_u, sel_m, pc.sources, pc.overhang_sum),
+        empty_issued_action(),
+    )
+    let sel_cur = select(can_issue, cur_actual[sel_m], 0)
+    let cap_r = net.x.c3_cap * net.x.win_len
+    let shed_exc = num_max(0, (cap_r + sel_cur + pc.overhang_sum) - cap_r)
+    let shed_inc = prop_u.shed_added + outer_u.shed_added + select(pc.overhang_sum > 0, 1, 0)
+    let next_x = PresentCoords(
+        net.x.self_id,
+        net.x.cut + 1,
+        net.x.motor_count,
+        net.x.c3_cap,
+        net.x.win_len,
+        net.x.max_relations,
+        net.x.pressure,
+        net.x.gain,
+        net.x.mindful_reflex,
+        cur_actual,
+        pc.sources,
+        frame.admissible,
+        net.x.cycle_count + select(has_outer, 1, 0),
+        net.x.shedding_count + shed_inc,
+        net.x.flux_accum + pc.flux_sum,
+    )
+    let next_mc = ClosureMemory(
+        net.mc.next_action_id + select(can_issue, 1, 0),
+        outer_u.next_event_id,
+        can_issue,
+        next_act,
+        win_after,
+    )
+    let changed = (sel_m != dec_removed.selected_slot) or (not num_list_eq(cur_actual, cur_removed))
+    let mf = DuonicMotorFrame(
+        1,
+        net.x.cut,
+        issued_id,
+        issued_u,
+        sel_m,
+        dec_removed.selected_slot,
+        dec_actual.selected_slot,
+        changed,
+        op_srcs,
+        num_signum(sel_cur),
+        sel_cur,
+        shed_exc,
+    )
+    StepOut(1, OperativeNet(next_x, next_mc, rels_after), mf)
+
+# ============================================================================
+# Section 3: TCO Framed Stream Server Loop (with Wire-Scratch Arena Reclamation)
+# ============================================================================
+
+dec send_frame_reclaimed(bus: [num], mf: DuonicMotorFrame) -> num:
+    let mk = arena_mark()
+    let enc = encode_motor_frame(mf)
+    let _w = write_stream_frame(bus, enc)
+    let _rec = arena_reset(mk)
+    0
+
+dec serve_dn02_loop(bus: [num], net: OperativeNet, turns: num) -> num:
+    let raw = read_stream_frame(bus, 16384)
+    select(
+        len(raw) == 0,
+        turns,
+        dispatch_dn02_frame(bus, net, turns, raw),
+    )
+
+dec dispatch_dn02_frame(bus: [num], net: OperativeNet, turns: num, raw: [num]) -> num:
+    let is_dn02 = len(raw) >= 5 and slice(raw, 0, 4) == "DN02"
+    select(
+        not is_dn02,
+        reject_and_continue(bus, net, turns),
+        dispatch_dn02_kind(bus, net, turns, raw[4], raw),
+    )
+
+dec reject_and_continue(bus: [num], net: OperativeNet, turns: num) -> num:
+    let _s = send_frame_reclaimed(bus, empty_motor_frame())
+    serve_dn02_loop(bus, net, turns + 1)
+
+dec dispatch_dn02_kind(bus: [num], net: OperativeNet, turns: num, kind: num, raw: [num]) -> num:
+    select(
+        kind == 0,
+        handle_init_frame(bus, net, turns, raw),
+        select(
+            kind == 1,
+            handle_boundary_frame(bus, net, turns, raw),
+            select(
+                kind == 255 and len(raw) == 5,
+                handle_shutdown_frame(bus, net, turns),
+                reject_and_continue(bus, net, turns),
+            ),
+        ),
+    )
+
+dec handle_init_frame(bus: [num], net: OperativeNet, turns: num, raw: [num]) -> num:
+    let spec = decode_init_spec(raw)
+    let next_net = select(
+        spec.ok,
+        operative_net_init(0, spec.motor_count, spec.c3_cap, spec.win_len, spec.max_relations, spec.mindful_reflex),
+        net,
+    )
+    let _s = send_frame_reclaimed(bus, select(spec.ok, ack_motor_frame(0), empty_motor_frame()))
+    serve_dn02_loop(bus, next_net, turns + 1)
+
+dec handle_boundary_frame(bus: [num], net: OperativeNet, turns: num, raw: [num]) -> num:
+    let bf = decode_boundary_frame(raw)
+    let res = select(bf.ok, try_step_operative_net(net, bf), StepOut(0, net, empty_motor_frame()))
+    let _s = send_frame_reclaimed(bus, res.motor)
+    serve_dn02_loop(bus, select(res.ok, res.net, net), turns + 1)
+
+dec handle_shutdown_frame(bus: [num], net: OperativeNet, turns: num) -> num:
+    let _s = send_frame_reclaimed(bus, ack_motor_frame(net.x.cut))
+    turns + 1
+
+dec main() -> num:
+    let args = cli_args()
+    let bus = select(len(args) >= 2, args[1], "/net/bus")
+    assert accept_stream(bus)
+    let init_net = operative_net_init(0, 4, 3, 5, 128, 1)
+    let _turns = serve_dn02_loop(bus, init_net, 0)
+    0

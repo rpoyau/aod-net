@@ -1,0 +1,687 @@
+use aod::core:
+    contains, fold, int, len, max, push, range_seq, ratio, select, set_at, slice
+
+use stdlib::aod::net:
+    KeyIndex, empty_key_index, key_insert_new, key_lookup_slot, key_remove_swap, measure_cross_return
+
+use stdlib::aod::sectors::awareness_current_update
+
+const MAX_PHRASE_WORDS: int = 3
+
+const MAX_VOCAB_WORDS: int = 32
+
+const TOK_END: int = 0
+
+const TOK_SILENCE: int = -1
+
+const BIND_ADDITIVE_BAG: int = 0
+
+const BIND_PROMPT_SCOPED: int = 1
+
+const LATTICE_DEN: int = 25200
+
+struct PhraseScene:
+    efference_matched: bool
+    col: int
+    pixels: [int]
+
+struct PhraseEntry:
+    tag_key: int
+    event_id: int
+    c_m2: int
+    c_m1: int
+    c_0: int
+    c_p1: int
+    c_p2: int
+
+struct PhraseCortex:
+    bind_mode: int
+    max_relations: int
+    modulo_slots: int
+    next_event_id: int
+    observations: int
+    sheds: int
+    index: KeyIndex
+    rows: [PhraseEntry]
+    empty_row: PhraseEntry
+
+struct WordElection:
+    pos: int
+    token_id: int
+    best_units: int
+    second_units: int
+
+struct UtteranceReply:
+    end_kind: int
+    tokens: [int]
+    elections: [WordElection]
+
+dec empty_phrase_scene:
+    () -> PhraseScene:
+        let empty_px: [int] = []
+        return PhraseScene(false, 0, empty_px)
+
+dec empty_phrase_entry:
+    () -> PhraseEntry:
+        return PhraseEntry(-1, 0, 0, 0, 0, 0, 0)
+
+dec phrase_cortex_init:
+    (bind_mode: int, max_relations: int, modulo_slots: int) -> PhraseCortex:
+        assert (((bind_mode == BIND_ADDITIVE_BAG) or (bind_mode == BIND_PROMPT_SCOPED)) and (max_relations >= 0))
+        assert (modulo_slots >= 0)
+        let er: [PhraseEntry] = []
+        return PhraseCortex(bind_mode, max_relations, modulo_slots, 1, 0, 0, empty_key_index(), er, empty_phrase_entry())
+
+dec entry_lane_get:
+    (e: PhraseEntry, 0: int) -> int:
+        return e.c_m2
+    (e: PhraseEntry, 1: int) -> int:
+        return e.c_m1
+    (e: PhraseEntry, 2: int) -> int:
+        return e.c_0
+    (e: PhraseEntry, 3: int) -> int:
+        return e.c_p1
+    (e: PhraseEntry, _: int) -> int:
+        return e.c_p2
+
+dec entry_sum5:
+    (e: PhraseEntry) -> int:
+        return ((((e.c_m2 + e.c_m1) + e.c_0) + e.c_p1) + e.c_p2)
+
+dec entry_add_label:
+    (e: PhraseEntry, tag_key: int, eid: int, -2: int, delta: int) -> PhraseEntry:
+        return PhraseEntry(tag_key, eid, (e.c_m2 + delta), e.c_m1, e.c_0, e.c_p1, e.c_p2)
+    (e: PhraseEntry, tag_key: int, eid: int, -1: int, delta: int) -> PhraseEntry:
+        return PhraseEntry(tag_key, eid, e.c_m2, (e.c_m1 + delta), e.c_0, e.c_p1, e.c_p2)
+    (e: PhraseEntry, tag_key: int, eid: int, 0: int, delta: int) -> PhraseEntry:
+        return PhraseEntry(tag_key, eid, e.c_m2, e.c_m1, (e.c_0 + delta), e.c_p1, e.c_p2)
+    (e: PhraseEntry, tag_key: int, eid: int, 1: int, delta: int) -> PhraseEntry:
+        return PhraseEntry(tag_key, eid, e.c_m2, e.c_m1, e.c_0, (e.c_p1 + delta), e.c_p2)
+    (e: PhraseEntry, tag_key: int, eid: int, _: int, delta: int) -> PhraseEntry:
+        return PhraseEntry(tag_key, eid, e.c_m2, e.c_m1, e.c_0, e.c_p1, (e.c_p2 + delta))
+
+dec stronger_ratio:
+    (left: ratio, right: ratio) -> bool:
+        let held = [left, -right]
+        let upd = awareness_current_update(0/1r, 1/1r, 0/1r, 0/1r, 1/1r, held, 0/1r)
+        return (upd.selected_slot == 0)
+
+dec entry_at_slot_or_empty:
+    (false: bool, fallback: PhraseEntry, _: [PhraseEntry], _: int) -> PhraseEntry:
+        return fallback
+    (true: bool, _: PhraseEntry, rows: [PhraseEntry], slot: int) -> PhraseEntry:
+        return rows[slot]
+
+dec put_phrase_row:
+    (true: bool, idx: KeyIndex, rows: [PhraseEntry], _: int, slot: int, row: PhraseEntry) -> (KeyIndex, [PhraseEntry]):
+        return (idx, set_at(rows, slot, row))
+    (false: bool, idx: KeyIndex, rows: [PhraseEntry], key: int, _: int, row: PhraseEntry) -> (KeyIndex, [PhraseEntry]):
+        let new_slot = len(rows)
+        return (key_insert_new(idx, key, new_slot), push(rows, row))
+
+dec remove_phrase_key_swap:
+    (idx: KeyIndex, rows: [PhraseEntry], key: int) -> (KeyIndex, [PhraseEntry]):
+        let (hit, next_idx, dead_slot, last_slot) = key_remove_swap(idx, key)
+        return apply_phrase_swap(hit, idx, rows, next_idx, dead_slot, last_slot)
+
+dec apply_phrase_swap:
+    (false: bool, idx: KeyIndex, rows: [PhraseEntry], _: KeyIndex, _: int, _: int) -> (KeyIndex, [PhraseEntry]):
+        return (idx, rows)
+    (true: bool, _: KeyIndex, rows: [PhraseEntry], next_idx: KeyIndex, dead_slot: int, last_slot: int) -> (KeyIndex, [PhraseEntry]):
+        let moved = rows[last_slot]
+        let trunc = slice(rows, 0, last_slot)
+        let next_rows = select((dead_slot < last_slot), set_at(trunc, dead_slot, moved), trunc)
+        return (next_idx, next_rows)
+
+struct OldestPhraseAcc:
+    has_min: bool
+    min_key: int
+    min_eid: int
+
+dec find_oldest_phrase_step:
+    (acc: OldestPhraseAcc, e: PhraseEntry) -> OldestPhraseAcc:
+        let take = (not acc.has_min or (e.event_id < acc.min_eid))
+        return OldestPhraseAcc(true, select(take, e.tag_key, acc.min_key), select(take, e.event_id, acc.min_eid))
+
+dec write_relation_modulo:
+    (c: PhraseCortex, tag_key: int, label: int, delta: int) -> PhraseCortex:
+        let safe_slots = max(1, c.modulo_slots)
+        let addr = (tag_key % safe_slots)
+        let slot = key_lookup_slot(c.index, addr)
+        let has_slot = (slot >= 0)
+        let old = entry_at_slot_or_empty(has_slot, c.empty_row, c.rows, slot)
+        let same = (old.tag_key == tag_key)
+        let base = select(same, old, c.empty_row)
+        let eid = select(same, old.event_id, c.next_event_id)
+        let next_eid = select(same, c.next_event_id, (c.next_event_id + 1))
+        let updated = entry_add_label(base, tag_key, eid, label, delta)
+        let evicted = select(((old.tag_key >= 0) and not same), 1, 0)
+        let (next_idx, next_rows) = put_phrase_row(has_slot, c.index, c.rows, addr, slot, updated)
+        return PhraseCortex(c.bind_mode, c.max_relations, c.modulo_slots, next_eid, c.observations, (c.sheds + evicted), next_idx, next_rows, c.empty_row)
+
+dec write_relation_bounded:
+    (c: PhraseCortex, _: int, _: int, _: int) where (c.max_relations == 0) -> PhraseCortex:
+        return c
+    (c: PhraseCortex, tag_key: int, label: int, delta: int) -> PhraseCortex:
+        let slot = key_lookup_slot(c.index, tag_key)
+        return upsert_bounded_phrase_row((slot >= 0), c, tag_key, slot, label, delta)
+
+dec upsert_bounded_phrase_row:
+    (true: bool, c: PhraseCortex, tag_key: int, slot: int, label: int, delta: int) -> PhraseCortex:
+        let prev = c.rows[slot]
+        let updated = entry_add_label(prev, tag_key, prev.event_id, label, delta)
+        return PhraseCortex(c.bind_mode, c.max_relations, c.modulo_slots, c.next_event_id, c.observations, c.sheds, c.index, set_at(c.rows, slot, updated), c.empty_row)
+    (false: bool, c: PhraseCortex, tag_key: int, _: int, label: int, delta: int) where (len(c.rows) < c.max_relations) -> PhraseCortex:
+        let eid = c.next_event_id
+        let fresh = entry_add_label(c.empty_row, tag_key, eid, label, delta)
+        let (next_idx, next_rows) = put_phrase_row(false, c.index, c.rows, tag_key, -1, fresh)
+        return PhraseCortex(c.bind_mode, c.max_relations, c.modulo_slots, (eid + 1), c.observations, c.sheds, next_idx, next_rows, c.empty_row)
+    (false: bool, c: PhraseCortex, tag_key: int, _: int, label: int, delta: int) -> PhraseCortex:
+        let oldest = fold(c.rows, OldestPhraseAcc(false, 0, 0), find_oldest_phrase_step)
+        let (trim_idx, trim_rows) = select(oldest.has_min, remove_phrase_key_swap(c.index, c.rows, oldest.min_key), (c.index, c.rows))
+        let shed_inc = select(oldest.has_min, 1, 0)
+        let eid = c.next_event_id
+        let fresh = entry_add_label(c.empty_row, tag_key, eid, label, delta)
+        let (next_idx, next_rows) = put_phrase_row(false, trim_idx, trim_rows, tag_key, -1, fresh)
+        return PhraseCortex(c.bind_mode, c.max_relations, c.modulo_slots, (eid + 1), c.observations, (c.sheds + shed_inc), next_idx, next_rows, c.empty_row)
+
+dec record_phrase_contact:
+    (c: PhraseCortex, tag_key: int, label: int, delta: int) where (c.modulo_slots > 0) -> PhraseCortex:
+        return write_relation_modulo(c, tag_key, label, delta)
+    (c: PhraseCortex, tag_key: int, label: int, delta: int) -> PhraseCortex:
+        return write_relation_bounded(c, tag_key, label, delta)
+
+dec read_phrase_entry:
+    (c: PhraseCortex, tag_key: int) where (c.modulo_slots > 0) -> PhraseEntry:
+        let safe_slots = max(1, c.modulo_slots)
+        let slot = key_lookup_slot(c.index, (tag_key % safe_slots))
+        let e = entry_at_slot_or_empty((slot >= 0), c.empty_row, c.rows, slot)
+        return select((e.tag_key == tag_key), e, c.empty_row)
+    (c: PhraseCortex, tag_key: int) -> PhraseEntry:
+        let slot = key_lookup_slot(c.index, tag_key)
+        return entry_at_slot_or_empty((slot >= 0), c.empty_row, c.rows, slot)
+
+dec bag_key:
+    (cue: int, cell: int, modulo_slots: int) -> int:
+        let stride = select((modulo_slots > 0), 100, 1000)
+        return ((cue * stride) + cell)
+
+dec scoped_key:
+    (cue: int, prompt_word: int, slot: int) -> int:
+        return ((((cue * 1024) + prompt_word) * 32) + slot)
+
+struct ContactPair:
+    cell: int
+    label: int
+
+struct PixelPairAcc:
+    pixels: [int]
+    pairs: [ContactPair]
+
+dec append_pixel_pair:
+    (acc: PixelPairAcc, idx: int) -> PixelPairAcc:
+        return PixelPairAcc(acc.pixels, push(acc.pairs, ContactPair((2 + idx), acc.pixels[idx])))
+
+dec append_prompt_pair:
+    (pairs: [ContactPair], w: int) -> [ContactPair]:
+        return push(pairs, ContactPair(w, 1))
+
+dec build_bag_contacts:
+    (scene: PhraseScene, prompt_words: [int]) -> [ContactPair]:
+        let ag_val = select(scene.efference_matched, 1, 0)
+        let base = [ContactPair(0, ag_val), ContactPair(1, scene.col)]
+        let with_px = fold(range_seq(0, len(scene.pixels)), PixelPairAcc(scene.pixels, base), append_pixel_pair).pairs
+        return fold(prompt_words, with_px, append_prompt_pair)
+
+struct BagTeachCueAcc:
+    cortex: PhraseCortex
+    cue: int
+    witness: int
+
+dec teach_bag_pair_step:
+    (acc: BagTeachCueAcc, p: ContactPair) -> BagTeachCueAcc:
+        let k = bag_key(acc.cue, p.cell, acc.cortex.modulo_slots)
+        let next_c = record_phrase_contact(acc.cortex, k, p.label, acc.witness)
+        return BagTeachCueAcc(next_c, acc.cue, acc.witness)
+
+struct ScopedSensorTeachAcc:
+    cortex: PhraseCortex
+    cue: int
+    prompt_word: int
+    pixels: [int]
+    witness: int
+
+dec teach_scoped_pixel_step:
+    (acc: ScopedSensorTeachAcc, idx: int) -> ScopedSensorTeachAcc:
+        let k = scoped_key(acc.cue, acc.prompt_word, (4 + idx))
+        let next_c = record_phrase_contact(acc.cortex, k, acc.pixels[idx], acc.witness)
+        return ScopedSensorTeachAcc(next_c, acc.cue, acc.prompt_word, acc.pixels, acc.witness)
+
+struct ScopedPromptTeachAcc:
+    cortex: PhraseCortex
+    cue: int
+    word_id: int
+    scene: PhraseScene
+    witness: int
+
+dec teach_scoped_prompt_step:
+    (acc: ScopedPromptTeachAcc, w: int) where (acc.word_id == TOK_END) -> ScopedPromptTeachAcc:
+        let c1 = record_phrase_contact(acc.cortex, scoped_key(acc.cue, w, 1), 1, acc.witness)
+        return ScopedPromptTeachAcc(c1, acc.cue, acc.word_id, acc.scene, acc.witness)
+    (acc: ScopedPromptTeachAcc, w: int) -> ScopedPromptTeachAcc:
+        let c1 = record_phrase_contact(acc.cortex, scoped_key(acc.cue, w, 1), 1, acc.witness)
+        return teach_scoped_sensors_for_word(c1, acc.cue, acc.word_id, w, acc.scene, acc.witness)
+
+dec teach_scoped_sensors_for_word:
+    (c: PhraseCortex, cue: int, word_id: int, w: int, scene: PhraseScene, witness: int) -> ScopedPromptTeachAcc:
+        let ag = select(scene.efference_matched, 1, -1)
+        let c_ag = record_phrase_contact(c, scoped_key(cue, w, 2), ag, witness)
+        let c_col = record_phrase_contact(c_ag, scoped_key(cue, w, 3), scene.col, witness)
+        let px_fin = fold(range_seq(0, len(scene.pixels)), ScopedSensorTeachAcc(c_col, cue, w, scene.pixels, witness), teach_scoped_pixel_step)
+        return ScopedPromptTeachAcc(px_fin.cortex, cue, word_id, scene, witness)
+
+struct TeachPosAcc:
+    cortex: PhraseCortex
+    scene: PhraseScene
+    prompt_words: [int]
+    bag_contacts: [ContactPair]
+    seq_tokens: [int]
+    witness: int
+
+dec teach_pos_step:
+    (acc: TeachPosAcc, pos: int) where (acc.cortex.bind_mode == BIND_ADDITIVE_BAG) -> TeachPosAcc:
+        let word_id = acc.seq_tokens[pos]
+        let cue = ((32 * pos) + word_id)
+        let next_c = teach_cue_bag(acc.cortex, cue, acc.bag_contacts, acc.witness)
+        return TeachPosAcc(next_c, acc.scene, acc.prompt_words, acc.bag_contacts, acc.seq_tokens, acc.witness)
+    (acc: TeachPosAcc, pos: int) -> TeachPosAcc:
+        let word_id = acc.seq_tokens[pos]
+        let cue = ((32 * pos) + word_id)
+        let next_c = teach_cue_scoped(acc.cortex, cue, word_id, acc.scene, acc.prompt_words, acc.witness)
+        return TeachPosAcc(next_c, acc.scene, acc.prompt_words, acc.bag_contacts, acc.seq_tokens, acc.witness)
+
+dec teach_cue_bag:
+    (c: PhraseCortex, cue: int, contacts: [ContactPair], witness: int) -> PhraseCortex:
+        let fin = fold(contacts, BagTeachCueAcc(c, cue, witness), teach_bag_pair_step)
+        let fc = fin.cortex
+        return PhraseCortex(fc.bind_mode, fc.max_relations, fc.modulo_slots, fc.next_event_id, (fc.observations + len(contacts)), fc.sheds, fc.index, fc.rows, fc.empty_row)
+
+dec teach_cue_scoped:
+    (c: PhraseCortex, cue: int, word_id: int, scene: PhraseScene, prompt_words: [int], witness: int) -> PhraseCortex:
+        let c0 = record_phrase_contact(c, scoped_key(cue, 0, 0), 1, witness)
+        let fin = fold(prompt_words, ScopedPromptTeachAcc(c0, cue, word_id, scene, witness), teach_scoped_prompt_step)
+        let fc = fin.cortex
+        return PhraseCortex(fc.bind_mode, fc.max_relations, fc.modulo_slots, fc.next_event_id, (fc.observations + 1), fc.sheds, fc.index, fc.rows, fc.empty_row)
+
+dec check_pixel_trits:
+    (ok: bool, px: int) -> bool:
+        return (ok and ((px == -1) or (px == 1)))
+
+dec check_prompt_word_bounds:
+    (ok: bool, w: int) -> bool:
+        return ((ok and (w >= 0)) and (w < 1024))
+
+dec check_utterance_word_bounds:
+    (ok: bool, tok: int) -> bool:
+        return ((ok and (tok > 0)) and (tok < MAX_VOCAB_WORDS))
+
+dec dedup_int_step:
+    (acc: [int], x: int) -> [int]:
+        return select(contains(acc, x), acc, push(acc, x))
+
+dec dedup_ints:
+    (items: [int]) -> [int]:
+        let empty_i: [int] = []
+        return fold(items, empty_i, dedup_int_step)
+
+dec phrase_try_teach:
+    (c: PhraseCortex, scene: PhraseScene, prompt_words: [int], utterance_words: [int]) -> (bool, PhraseCortex):
+        let col_ok = ((scene.col >= -2) and (scene.col <= 2))
+        let px_len_ok = ((len(scene.pixels) == 0) or (len(scene.pixels) == 9))
+        let px_ok = fold(scene.pixels, px_len_ok, check_pixel_trits)
+        let pw_ok = fold(prompt_words, true, check_prompt_word_bounds)
+        let uw_len_ok = ((len(utterance_words) > 0) and (len(utterance_words) <= MAX_PHRASE_WORDS))
+        let uw_ok = fold(utterance_words, uw_len_ok, check_utterance_word_bounds)
+        let valid = (((col_ok and px_ok) and pw_ok) and uw_ok)
+        return dispatch_phrase_teach(valid, c, scene, prompt_words, utterance_words)
+
+dec dispatch_phrase_teach:
+    (false: bool, c: PhraseCortex, _: PhraseScene, _: [int], _: [int]) -> (bool, PhraseCortex):
+        return (false, c)
+    (true: bool, c: PhraseCortex, scene: PhraseScene, prompt_words: [int], utterance_words: [int]) -> (bool, PhraseCortex):
+        let witness = measure_cross_return(1t, 1t).deficit
+        assert (measure_cross_return(1t, 0t).deficit == 0)
+        let uniq_prompts = dedup_ints(prompt_words)
+        let seq_tokens = push(utterance_words, TOK_END)
+        let bag_contacts = build_bag_contacts(scene, uniq_prompts)
+        let fin = fold(range_seq(0, len(seq_tokens)), TeachPosAcc(c, scene, uniq_prompts, bag_contacts, seq_tokens, witness), teach_pos_step)
+        return (true, fin.cortex)
+
+dec dominant_label_entry:
+    (e: PhraseEntry) where (e.tag_key < 0) -> int:
+        return 9
+    (e: PhraseEntry) -> int:
+        let v0 = e.c_m2
+        let v1 = e.c_m1
+        let v2 = e.c_0
+        let v3 = e.c_p1
+        let v4 = e.c_p2
+        let b1 = select((v0 > 0), v0, 0)
+        let id1 = select((v0 > 0), -2, 9)
+        let s1 = 0
+        let l2 = (v1 > b1)
+        let id2 = select(l2, -1, id1)
+        let s2 = select(l2, b1, max(s1, v1))
+        let b2 = select(l2, v1, b1)
+        let l3 = (v2 > b2)
+        let id3 = select(l3, 0, id2)
+        let s3 = select(l3, b2, max(s2, v2))
+        let b3 = select(l3, v2, b2)
+        let l4 = (v3 > b3)
+        let id4 = select(l4, 1, id3)
+        let s4 = select(l4, b3, max(s3, v3))
+        let b4 = select(l4, v3, b3)
+        let l5 = (v4 > b4)
+        let id5 = select(l5, 2, id4)
+        let s5 = select(l5, b4, max(s4, v4))
+        let b5 = select(l5, v4, b4)
+        return select((b5 > s5), id5, 9)
+
+struct BagScoreAcc:
+    cortex: PhraseCortex
+    cue: int
+    score: int
+
+dec score_bag_pair_step:
+    (acc: BagScoreAcc, p: ContactPair) -> BagScoreAcc:
+        let e = read_phrase_entry(acc.cortex, bag_key(acc.cue, p.cell, acc.cortex.modulo_slots))
+        let dom = dominant_label_entry(e)
+        let delta = select((dom == 9), 0, select((dom == p.label), LATTICE_DEN, -LATTICE_DEN))
+        return BagScoreAcc(acc.cortex, acc.cue, (acc.score + delta))
+
+dec score_cue_bag_units:
+    (c: PhraseCortex, cue: int, contacts: [ContactPair]) -> int:
+        return fold(contacts, BagScoreAcc(c, cue, 0), score_bag_pair_step).score
+
+struct PromptTotalsAcc:
+    cortex: PhraseCortex
+    pos: int
+    prompt_word: int
+    n_total: int
+    per_cand: [int]
+
+dec scan_prompt_total_step:
+    (acc: PromptTotalsAcc, cand_c: int) -> PromptTotalsAcc:
+        let cue = ((32 * acc.pos) + cand_c)
+        let cnt = read_phrase_entry(acc.cortex, scoped_key(cue, acc.prompt_word, 1)).c_p1
+        return PromptTotalsAcc(acc.cortex, acc.pos, acc.prompt_word, (acc.n_total + cnt), push(acc.per_cand, cnt))
+
+struct SensorSummary:
+    contrastive: bool
+    n_all: int
+    obs_val_total: int
+
+struct SensorSummaryAcc:
+    cortex: PhraseCortex
+    pos: int
+    prompt_word: int
+    slot: int
+    obs_idx: int
+    t0: int
+    t1_c: int
+    t2: int
+    t3: int
+    t4: int
+    n_all: int
+    distinct_words: int
+
+dec scan_sensor_summary_step:
+    (acc: SensorSummaryAcc, cand_c: int) -> SensorSummaryAcc:
+        let cue = ((32 * acc.pos) + cand_c)
+        let e = read_phrase_entry(acc.cortex, scoped_key(cue, acc.prompt_word, acc.slot))
+        let w_sum = entry_sum5(e)
+        let dw_inc = select((w_sum > 0), 1, 0)
+        return SensorSummaryAcc(acc.cortex, acc.pos, acc.prompt_word, acc.slot, acc.obs_idx, (acc.t0 + e.c_m2), (acc.t1_c + e.c_m1), (acc.t2 + e.c_0), (acc.t3 + e.c_p1), (acc.t4 + e.c_p2), (acc.n_all + w_sum), (acc.distinct_words + dw_inc))
+
+dec pick_obs_total:
+    (s: SensorSummaryAcc, 0: int) -> int:
+        return s.t0
+    (s: SensorSummaryAcc, 1: int) -> int:
+        return s.t1_c
+    (s: SensorSummaryAcc, 2: int) -> int:
+        return s.t2
+    (s: SensorSummaryAcc, 3: int) -> int:
+        return s.t3
+    (s: SensorSummaryAcc, _: int) -> int:
+        return s.t4
+
+dec summarize_sensor_slot:
+    (c: PhraseCortex, pos: int, vocab_size: int, prompt_word: int, slot: int, obs_val: int) -> SensorSummary:
+        let obs_idx = (obs_val + 2)
+        let init = SensorSummaryAcc(c, pos, prompt_word, slot, obs_idx, 0, 0, 0, 0, 0, 0, 0)
+        let fin = fold(range_seq(1, vocab_size), init, scan_sensor_summary_step)
+        let dv = ((((select((fin.t0 > 0), 1, 0) + select((fin.t1_c > 0), 1, 0)) + select((fin.t2 > 0), 1, 0)) + select((fin.t3 > 0), 1, 0)) + select((fin.t4 > 0), 1, 0))
+        let contr = (((fin.distinct_words >= 2) and (dv >= 2)) and (fin.n_all > 0))
+        return SensorSummary(contr, fin.n_all, pick_obs_total(fin, obs_idx))
+
+struct BuildPixelSummariesAcc:
+    cortex: PhraseCortex
+    pos: int
+    vocab_size: int
+    prompt_word: int
+    pixels: [int]
+    items: [SensorSummary]
+
+dec build_pixel_summary_step:
+    (acc: BuildPixelSummariesAcc, idx: int) -> BuildPixelSummariesAcc:
+        let s = summarize_sensor_slot(acc.cortex, acc.pos, acc.vocab_size, acc.prompt_word, (4 + idx), acc.pixels[idx])
+        return BuildPixelSummariesAcc(acc.cortex, acc.pos, acc.vocab_size, acc.prompt_word, acc.pixels, push(acc.items, s))
+
+dec eval_one_sensor_rebalance:
+    (_: PhraseCortex, _: int, _: int, _: int, s: SensorSummary) where not s.contrastive -> int:
+        return 0
+    (c: PhraseCortex, cue: int, w: int, slot_and_idx: int, s: SensorSummary) -> int:
+        let slot = (slot_and_idx // 8)
+        let obs_idx = (slot_and_idx % 8)
+        let e = read_phrase_entry(c, scoped_key(cue, w, slot))
+        let w_cnt = entry_sum5(e)
+        let obs_cnt = entry_lane_get(e, obs_idx)
+        let safe_den = max(1, (s.n_all * s.n_all))
+        let num = ((obs_cnt * s.n_all) - (w_cnt * s.obs_val_total))
+        return select((w_cnt > 0), ((LATTICE_DEN * num) // safe_den), 0)
+
+struct CandPixelRebalAcc:
+    cortex: PhraseCortex
+    cue: int
+    prompt_word: int
+    pixels: [int]
+    px_summaries: [SensorSummary]
+    units: int
+
+dec cand_pixel_rebal_step:
+    (acc: CandPixelRebalAcc, idx: int) -> CandPixelRebalAcc:
+        let slot_idx = (((4 + idx) * 8) + (acc.pixels[idx] + 2))
+        let du = eval_one_sensor_rebalance(acc.cortex, acc.cue, acc.prompt_word, slot_idx, acc.px_summaries[idx])
+        return CandPixelRebalAcc(acc.cortex, acc.cue, acc.prompt_word, acc.pixels, acc.px_summaries, (acc.units + du))
+
+struct AddWordToScoresAcc:
+    cortex: PhraseCortex
+    pos: int
+    prompt_word: int
+    n_prompt_w: int
+    per_cand: [int]
+    occs: [int]
+    ag_obs: int
+    col_obs: int
+    pixels: [int]
+    s_ag: SensorSummary
+    s_col: SensorSummary
+    px_summaries: [SensorSummary]
+    scores: [int]
+    out_scores: [int]
+
+dec add_word_cand_score_step:
+    (acc: AddWordToScoresAcc, cand_c: int) -> AddWordToScoresAcc:
+        let n_cw = acc.per_cand[cand_c]
+        let prev_u = acc.scores[cand_c]
+        let delta_u = compute_cand_word_delta((n_cw > 0), acc, cand_c, n_cw)
+        return AddWordToScoresAcc(acc.cortex, acc.pos, acc.prompt_word, acc.n_prompt_w, acc.per_cand, acc.occs, acc.ag_obs, acc.col_obs, acc.pixels, acc.s_ag, acc.s_col, acc.px_summaries, acc.scores, push(acc.out_scores, (prev_u + delta_u)))
+
+dec compute_cand_word_delta:
+    (false: bool, _: AddWordToScoresAcc, _: int, _: int) -> int:
+        return 0
+    (true: bool, acc: AddWordToScoresAcc, 0: int, n_cw: int) -> int:
+        let safe_occ = max(n_cw, acc.occs[0])
+        let safe_den = max(1, (safe_occ * acc.n_prompt_w))
+        return (LATTICE_DEN + ((LATTICE_DEN * n_cw) // safe_den))
+    (true: bool, acc: AddWordToScoresAcc, cand_c: int, n_cw: int) -> int:
+        let safe_occ = max(n_cw, acc.occs[cand_c])
+        let safe_den = max(1, (safe_occ * acc.n_prompt_w))
+        let lex_u = (LATTICE_DEN + ((LATTICE_DEN * n_cw) // safe_den))
+        let cue = ((32 * acc.pos) + cand_c)
+        let u_ag = eval_one_sensor_rebalance(acc.cortex, cue, acc.prompt_word, ((2 * 8) + (acc.ag_obs + 2)), acc.s_ag)
+        let u_col = eval_one_sensor_rebalance(acc.cortex, cue, acc.prompt_word, ((3 * 8) + (acc.col_obs + 2)), acc.s_col)
+        let px_u = fold(range_seq(0, len(acc.pixels)), CandPixelRebalAcc(acc.cortex, cue, acc.prompt_word, acc.pixels, acc.px_summaries, 0), cand_pixel_rebal_step).units
+        return (((lex_u + u_ag) + u_col) + px_u)
+
+struct ScopedPosScoreAcc:
+    cortex: PhraseCortex
+    pos: int
+    vocab_size: int
+    scene: PhraseScene
+    occs: [int]
+    scores: [int]
+
+dec accum_scoped_pos_word_step:
+    (acc: ScopedPosScoreAcc, w: int) -> ScopedPosScoreAcc:
+        let empty_pc: [int] = []
+        let pt = fold(range_seq(0, acc.vocab_size), PromptTotalsAcc(acc.cortex, acc.pos, w, 0, empty_pc), scan_prompt_total_step)
+        return apply_word_if_seen((pt.n_total > 0), acc, w, pt.n_total, pt.per_cand)
+
+dec apply_word_if_seen:
+    (false: bool, acc: ScopedPosScoreAcc, _: int, _: int, _: [int]) -> ScopedPosScoreAcc:
+        return acc
+    (true: bool, acc: ScopedPosScoreAcc, w: int, n_prompt_w: int, per_cand: [int]) -> ScopedPosScoreAcc:
+        let ag_obs = select(acc.scene.efference_matched, 1, -1)
+        let col_obs = acc.scene.col
+        let s_ag = summarize_sensor_slot(acc.cortex, acc.pos, acc.vocab_size, w, 2, ag_obs)
+        let s_col = summarize_sensor_slot(acc.cortex, acc.pos, acc.vocab_size, w, 3, col_obs)
+        let empty_ps: [SensorSummary] = []
+        let px_s = fold(range_seq(0, len(acc.scene.pixels)), BuildPixelSummariesAcc(acc.cortex, acc.pos, acc.vocab_size, w, acc.scene.pixels, empty_ps), build_pixel_summary_step).items
+        let empty_out: [int] = []
+        let step_in = AddWordToScoresAcc(acc.cortex, acc.pos, w, n_prompt_w, per_cand, acc.occs, ag_obs, col_obs, acc.scene.pixels, s_ag, s_col, px_s, acc.scores, empty_out)
+        let fin = fold(range_seq(0, acc.vocab_size), step_in, add_word_cand_score_step)
+        return ScopedPosScoreAcc(acc.cortex, acc.pos, acc.vocab_size, acc.scene, acc.occs, fin.out_scores)
+
+struct OccScanAcc:
+    cortex: PhraseCortex
+    pos: int
+    occs: [int]
+    zeros: [int]
+
+dec scan_occ_step:
+    (acc: OccScanAcc, cand_c: int) -> OccScanAcc:
+        let cue = ((32 * acc.pos) + cand_c)
+        let occ = max(1, read_phrase_entry(acc.cortex, scoped_key(cue, 0, 0)).c_p1)
+        return OccScanAcc(acc.cortex, acc.pos, push(acc.occs, occ), push(acc.zeros, 0))
+
+struct RankScoresAcc:
+    scores: [int]
+    best_id: int
+    best_units: int
+    second_units: int
+
+dec rank_score_step:
+    (acc: RankScoresAcc, cand_c: int) -> RankScoresAcc:
+        let u = acc.scores[cand_c]
+        let leads = (u > acc.best_units)
+        let sec = select(leads, acc.best_units, max(acc.second_units, u))
+        return RankScoresAcc(acc.scores, select(leads, cand_c, acc.best_id), select(leads, u, acc.best_units), sec)
+
+struct BagScoresBuildAcc:
+    cortex: PhraseCortex
+    pos: int
+    bag_contacts: [ContactPair]
+    scores: [int]
+
+dec build_bag_score_step:
+    (acc: BagScoresBuildAcc, cand_c: int) -> BagScoresBuildAcc:
+        let u = score_cue_bag_units(acc.cortex, ((32 * acc.pos) + cand_c), acc.bag_contacts)
+        return BagScoresBuildAcc(acc.cortex, acc.pos, acc.bag_contacts, push(acc.scores, u))
+
+dec compute_pos_scores:
+    (c: PhraseCortex, pos: int, vocab_size: int, _: PhraseScene, _: [int], bag_contacts: [ContactPair]) where (c.bind_mode == BIND_ADDITIVE_BAG) -> [int]:
+        let empty_s: [int] = []
+        return fold(range_seq(0, vocab_size), BagScoresBuildAcc(c, pos, bag_contacts, empty_s), build_bag_score_step).scores
+    (c: PhraseCortex, pos: int, vocab_size: int, scene: PhraseScene, uniq_prompts: [int], _: [ContactPair]) -> [int]:
+        let empty_o: [int] = []
+        let empty_z: [int] = []
+        let occ_st = fold(range_seq(0, vocab_size), OccScanAcc(c, pos, empty_o, empty_z), scan_occ_step)
+        let fin = fold(uniq_prompts, ScopedPosScoreAcc(c, pos, vocab_size, scene, occ_st.occs, occ_st.zeros), accum_scoped_pos_word_step)
+        return fin.scores
+
+dec elect_at_pos:
+    (c: PhraseCortex, pos: int, vocab_size: int, scene: PhraseScene, uniq_prompts: [int], bag_contacts: [ContactPair]) -> WordElection:
+        let scores = compute_pos_scores(c, pos, vocab_size, scene, uniq_prompts, bag_contacts)
+        let rk = fold(range_seq(0, vocab_size), RankScoresAcc(scores, TOK_SILENCE, 0, 0), rank_score_step)
+        let strict_win = stronger_ratio(ratio(rk.best_units, LATTICE_DEN), ratio(rk.second_units, LATTICE_DEN))
+        return WordElection(pos, select(strict_win, rk.best_id, TOK_SILENCE), rk.best_units, rk.second_units)
+
+struct SpeakLoopAcc:
+    cortex: PhraseCortex
+    vocab_size: int
+    scene: PhraseScene
+    uniq_prompts: [int]
+    bag_contacts: [ContactPair]
+    done: bool
+    end_kind: int
+    tokens: [int]
+    elections: [WordElection]
+
+dec speak_pos_step:
+    (acc: SpeakLoopAcc, _: int) where acc.done -> SpeakLoopAcc:
+        return acc
+    (acc: SpeakLoopAcc, pos: int) -> SpeakLoopAcc:
+        let el = elect_at_pos(acc.cortex, pos, acc.vocab_size, acc.scene, acc.uniq_prompts, acc.bag_contacts)
+        let next_el = push(acc.elections, el)
+        let is_silence = (el.token_id == TOK_SILENCE)
+        let is_stop = (el.token_id == TOK_END)
+        let next_done = (is_silence or is_stop)
+        let next_kind = select(is_silence, 0, select(is_stop, 1, 2))
+        let next_toks = select(next_done, acc.tokens, push(acc.tokens, el.token_id))
+        return SpeakLoopAcc(acc.cortex, acc.vocab_size, acc.scene, acc.uniq_prompts, acc.bag_contacts, next_done, next_kind, next_toks, next_el)
+
+dec phrase_try_speak:
+    (c: PhraseCortex, vocab_size: int, scene: PhraseScene, prompt_words: [int]) -> (bool, UtteranceReply):
+        let v_ok = ((vocab_size >= 1) and (vocab_size <= MAX_VOCAB_WORDS))
+        let col_ok = ((scene.col >= -2) and (scene.col <= 2))
+        let px_len_ok = ((len(scene.pixels) == 0) or (len(scene.pixels) == 9))
+        let px_ok = fold(scene.pixels, px_len_ok, check_pixel_trits)
+        let pw_ok = fold(prompt_words, true, check_prompt_word_bounds)
+        let valid = (((v_ok and col_ok) and px_ok) and pw_ok)
+        return dispatch_phrase_speak(valid, c, vocab_size, scene, prompt_words)
+
+dec dispatch_phrase_speak:
+    (false: bool, _: PhraseCortex, _: int, _: PhraseScene, _: [int]) -> (bool, UtteranceReply):
+        let empty_t: [int] = []
+        let empty_e: [WordElection] = []
+        return (false, UtteranceReply(0, empty_t, empty_e))
+    (true: bool, c: PhraseCortex, vocab_size: int, scene: PhraseScene, prompt_words: [int]) -> (bool, UtteranceReply):
+        let uniq_prompts = dedup_ints(prompt_words)
+        let bag_contacts = build_bag_contacts(scene, uniq_prompts)
+        let empty_t: [int] = []
+        let empty_e: [WordElection] = []
+        let init = SpeakLoopAcc(c, vocab_size, scene, uniq_prompts, bag_contacts, false, 2, empty_t, empty_e)
+        let fin = fold(range_seq(0, (MAX_PHRASE_WORDS + 1)), init, speak_pos_step)
+        return (true, UtteranceReply(fin.end_kind, fin.tokens, fin.elections))
+
+dec phrase_stats:
+    (c: PhraseCortex) -> [int]:
+        let cap = select((c.modulo_slots > 0), c.modulo_slots, c.max_relations)
+        return [c.observations, cap, len(c.rows), c.sheds]
+
+dec main:
+    () -> int:
+        let c0 = phrase_cortex_init(BIND_PROMPT_SCOPED, 256, 0)
+        emit phrase_stats(c0)
+        return 0

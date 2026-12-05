@@ -1,0 +1,108 @@
+use aod::core:
+    fold, range_seq, select
+
+use stdlib::aod::net:
+    DuonicBoundaryFrame, DuonicPulse, OperativeNet, operative_net_init, step_operative_net
+
+dec corridor_admissible:
+    (0: int) -> [bool]:
+        return [false, true, true, false]
+    (1: int) -> [bool]:
+        return [false, false, false, true]
+    (3: int) -> [bool]:
+        return [false, true, true, false]
+    (5: int) -> [bool]:
+        return [false, true, true, false]
+    (_: int) -> [bool]:
+        return [false, false, false, false]
+
+dec next_junction:
+    (0: int, 1: int) -> int:
+        return 1
+    (0: int, 2: int) -> int:
+        return 3
+    (1: int, 3: int) -> int:
+        return 2
+    (3: int, 1: int) -> int:
+        return 4
+    (3: int, 2: int) -> int:
+        return 5
+    (5: int, 1: int) -> int:
+        return 6
+    (5: int, 2: int) -> int:
+        return 7
+    (cell: int, _: int) -> int:
+        return cell
+
+dec is_hazard:
+    (cell: int) -> bool:
+        return ((cell == 4) or (cell == 6))
+
+dec is_dead_end:
+    (cell: int) -> bool:
+        return (cell == 2)
+
+dec is_exit:
+    (cell: int) -> bool:
+        return (cell == 7)
+
+struct WalkState:
+    active: bool
+    net: OperativeNet
+    cell: int
+    pending_echo: int
+    hit_hazard: bool
+    reached_exit: bool
+    changed_steps: int
+
+dec step_corridor:
+    (st: WalkState, _: int) where not st.active -> WalkState:
+        return st
+    (st: WalkState, _: int) -> WalkState:
+        let adm = corridor_admissible(st.cell)
+        let pulse = DuonicPulse(st.cell, 1t, 3, 1, 4, 1/2r)
+        let y_prev = select((st.pending_echo == 0), 0, 1)
+        let (net_act, mf) = step_operative_net(st.net, DuonicBoundaryFrame([pulse], adm, st.pending_echo, y_prev, 0t))
+        let dst = next_junction(st.cell, mf.selected_motor)
+        let haz = is_hazard(dst)
+        let dead = is_dead_end(dst)
+        let goal = is_exit(dst)
+        let terminal = ((haz or dead) or goal)
+        let fin_net = close_terminal_junction(terminal, net_act, dst, mf.action_id, haz, dead, goal)
+        return WalkState(not terminal, fin_net, dst, select(terminal, 0, mf.action_id), haz, goal, (st.changed_steps + select(mf.changed_by_carriage, 1, 0)))
+
+dec close_terminal_junction:
+    (false: bool, net: OperativeNet, _: int, _: int, _: bool, _: bool, _: bool) -> OperativeNet:
+        return net
+    (true: bool, net: OperativeNet, dst: int, echo_id: int, haz: bool, dead: bool, goal: bool) -> OperativeNet:
+        let y_end = select(goal, 2, select(haz, 0, 1))
+        let oc = select(goal, 1t, select(dead, -1t, 0t))
+        let rd_end = select(haz, 9, 1)
+        let sig = select(goal, 1t, -1t)
+        let p_end = DuonicPulse(dst, sig, 3, rd_end, 4, 1/2r)
+        let (after, _) = step_operative_net(net, DuonicBoundaryFrame([p_end], [false, false, false, false], echo_id, y_end, oc))
+        return after
+
+struct MazeAcc:
+    net: OperativeNet
+    hazards: int
+    exits: int
+    changed_steps: int
+
+dec run_maze_episode:
+    (acc: MazeAcc, _: int) -> MazeAcc:
+        let fin = fold(range_seq(0, 6), WalkState(true, acc.net, 0, 0, false, false, 0), step_corridor)
+        return MazeAcc(fin.net, (acc.hazards + select(fin.hit_hazard, 1, 0)), (acc.exits + select(fin.reached_exit, 1, 0)), (acc.changed_steps + fin.changed_steps))
+
+dec main:
+    () -> int:
+        let init_net = operative_net_init(0, 4, 3, 4, 64, true)
+        let fin = fold(range_seq(0, 10), MazeAcc(init_net, 0, 0, 0), run_maze_episode)
+        assert (fin.hazards == 2)
+        assert (fin.exits == 7)
+        assert (fin.changed_steps > 0)
+        emit 10
+        emit fin.hazards
+        emit fin.exits
+        emit fin.changed_steps
+        return 0

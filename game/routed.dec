@@ -1,0 +1,706 @@
+use aod::core:
+    fold, int, len, push, range_seq, ratio, select, set_at, t1
+
+use board::board_admissible_mask
+
+use net:
+    ContactLearner, Net, learner_decide, motor, motor_decision, net_init, net_status, net_try_input, net_try_next
+
+use stdlib::aod::net:
+    MotorDecision, ShardIntTable, empty_shard_int_table, shard_int_add, shard_int_contains, shard_int_get, shard_int_get_or, shard_int_len, shard_int_put, shard_int_sorted_entries
+
+use stdlib::aod::sectors::awareness_mindfulness_eval
+
+const MODE_FLAT: int = 0
+
+const MODE_PAIR: int = 1
+
+const MODE_RECURSIVE: int = 2
+
+const POLICY_COMPAT: int = 0
+
+const POLICY_HOMEOSTATIC: int = 1
+
+const SEAT_O_KEY_OFFSET: int = 10000000000
+
+const INSPECT_SCHEMA_VERSION: int = 2
+
+struct SeatHomeostasis:
+    balance: int
+    burden: int
+    mindful_j: ratio
+    wins: int
+    losses: int
+    draws: int
+    win_streak: int
+    loss_streak: int
+    rest_count: int
+    last_drive: int
+
+struct RoutedNet:
+    mode: int
+    span: int
+    cap: int
+    policy: int
+    board: Net
+    edges: ShardIntTable
+    previous: ShardIntTable
+    contexts: [int]
+    path: [int]
+    accepted_inserts: int
+    refused_inserts: int
+    evictions: int
+    nonzero_count: int
+    length_allocated: [int]
+    length_nonzero: [int]
+    x_totals: [int]
+    o_totals: [int]
+    x_homeo: SeatHomeostasis
+    o_homeo: SeatHomeostasis
+
+dec zeros9:
+    () -> [int]:
+        return [0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+dec zeros10:
+    () -> [int]:
+        return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+dec init_seat_homeostasis:
+    () -> SeatHomeostasis:
+        return SeatHomeostasis(0, 0, 1/1r, 0, 0, 0, 0, 0, 0, 0)
+
+dec clamp_int:
+    (v: int, lo: int, hi: int) -> int:
+        return select((v < lo), lo, select((v > hi), hi, v))
+
+dec max_int:
+    (a: int, b: int) -> int:
+        return select((a >= b), a, b)
+
+dec div_trunc_2:
+    (v: int) -> int:
+        return select((v >= 0), (v // 2), -((-v // 2)))
+
+dec bool_to_int:
+    (flag: bool) -> int:
+        return select(flag, 1, 0)
+
+dec valid_config:
+    (mode: int, span: int, cap: int, policy: int) -> bool:
+        let p_ok = ((policy == POLICY_COMPAT) or (policy == POLICY_HOMEOSTATIC))
+        let cap_ok = (cap >= 0)
+        let flat_ok = ((mode == MODE_FLAT) and (span == 1))
+        let pair_ok = ((mode == MODE_PAIR) and (span == 2))
+        let rec_ok = (((mode == MODE_RECURSIVE) and (span >= 2)) and (span <= 9))
+        return ((p_ok and cap_ok) and ((flat_ok or pair_ok) or rec_ok))
+
+dec routed_init_flat:
+    () -> RoutedNet:
+        return routed_init(MODE_FLAT, 1, 0, POLICY_COMPAT)
+
+dec routed_init:
+    (mode: int, span: int, cap: int, policy: int) -> RoutedNet:
+        assert valid_config(mode, span, cap, policy)
+        let empty = empty_shard_int_table(16)
+        return RoutedNet(mode, span, cap, policy, net_init(), empty, empty, zeros9(), zeros9(), 0, 0, 0, 0, zeros10(), zeros10(), zeros9(), zeros9(), init_seat_homeostasis(), init_seat_homeostasis())
+
+dec routed_try_configure:
+    (mode: int, span: int, cap: int, policy: int) -> (bool, RoutedNet):
+        let ok = valid_config(mode, span, cap, policy)
+        return exec_routed_configure(ok, mode, span, cap, policy)
+
+dec exec_routed_configure:
+    (false: bool, _: int, _: int, _: int, _: int) -> (bool, RoutedNet):
+        return (false, routed_init_flat())
+    (true: bool, mode: int, span: int, cap: int, policy: int) -> (bool, RoutedNet):
+        return (true, routed_init(mode, span, cap, policy))
+
+dec route_key_length:
+    (raw_key: int) where (raw_key < 100) -> int:
+        return 2
+    (raw_key: int) where (raw_key < 1000) -> int:
+        return 3
+    (raw_key: int) where (raw_key < 10000) -> int:
+        return 4
+    (raw_key: int) where (raw_key < 100000) -> int:
+        return 5
+    (raw_key: int) where (raw_key < 1000000) -> int:
+        return 6
+    (raw_key: int) where (raw_key < 10000000) -> int:
+        return 7
+    (raw_key: int) where (raw_key < 100000000) -> int:
+        return 8
+    (_: int) -> int:
+        return 9
+
+dec seat_key_offset:
+    (policy: int, side: t1) -> int:
+        return select(((policy == POLICY_HOMEOSTATIC) and (side == -1t)), SEAT_O_KEY_OFFSET, 0)
+
+dec replace_board_totals:
+    (n: Net, totals: [int]) -> Net:
+        return Net(n.completed, n.ply, n.side, n.outcome, n.last, n.board, n.cut, ContactLearner(n.self_net.receipt, totals))
+
+dec read_route_weight:
+    (_: ShardIntTable, 0: int, _: int, _: int) -> int:
+        return 0
+    (edges: ShardIntTable, prefix: int, dst: int, key_off: int) -> int:
+        let key = ((((10 * prefix) + dst) + 1) + key_off)
+        return shard_int_get_or(edges, key, 0)
+
+struct ExtendAcc:
+    prior: ShardIntTable
+    policy: int
+    old: [int]
+    next: [int]
+    dst: int
+
+dec extend_context_step:
+    (acc: ExtendAcc, d: int) where (acc.old[d] == 0) -> ExtendAcc:
+        return acc
+    (acc: ExtendAcc, d: int) -> ExtendAcc:
+        let prefix = acc.old[d]
+        let raw_key = (((10 * prefix) + acc.dst) + 1)
+        let active_x = (shard_int_get_or(acc.prior, raw_key, 0) != 0)
+        let active_o = select((acc.policy == POLICY_HOMEOSTATIC), (shard_int_get_or(acc.prior, (raw_key + SEAT_O_KEY_OFFSET), 0) != 0), false)
+        let enabled = select((active_x or active_o), raw_key, 0)
+        return ExtendAcc(acc.prior, acc.policy, acc.old, set_at(acc.next, (d + 1), enabled), acc.dst)
+
+dec next_contexts:
+    (prior: ShardIntTable, policy: int, old: [int], dst: int, span: int) where (span <= 1) -> [int]:
+        return zeros9()
+    (prior: ShardIntTable, policy: int, old: [int], dst: int, span: int) -> [int]:
+        let seed = set_at(zeros9(), 0, (dst + 1))
+        return fold(range_seq(0, (span - 2)), ExtendAcc(prior, policy, old, seed, dst), extend_context_step).next
+
+dec seat_homeo_for:
+    (s: RoutedNet, side: t1) -> SeatHomeostasis:
+        return select((side == 1t), s.x_homeo, s.o_homeo)
+
+dec seat_flat_totals:
+    (s: RoutedNet) -> [int]:
+        return select((s.policy == POLICY_COMPAT), s.board.self_net.totals, select((s.board.side == 1t), s.x_totals, s.o_totals))
+
+struct EdgeSumAcc:
+    edges: ShardIntTable
+    contexts: [int]
+    dst: int
+    key_off: int
+    total: int
+
+dec include_edge_step:
+    (acc: EdgeSumAcc, d: int) where (acc.contexts[d] == 0) -> EdgeSumAcc:
+        return acc
+    (acc: EdgeSumAcc, d: int) -> EdgeSumAcc:
+        let w = read_route_weight(acc.edges, acc.contexts[d], acc.dst, acc.key_off)
+        return select((w == 0), acc, EdgeSumAcc(acc.edges, acc.contexts, acc.dst, acc.key_off, (acc.total + w)))
+
+dec effective_score_for_cell:
+    (s: RoutedNet, base_v: [int], dst: int, include_routes: bool) -> int:
+        let flat_w = base_v[dst]
+        let key_off = seat_key_offset(s.policy, s.board.side)
+        let h = seat_homeo_for(s, s.board.side)
+        let active_span = select(((s.policy == POLICY_HOMEOSTATIC) and (h.burden >= 14)), select((s.span >= 2), 2, s.span), s.span)
+        let route_sum = select(((include_routes and (active_span > 1)) and (s.edges.total_keys > 0)), fold(range_seq(0, (active_span - 1)), EdgeSumAcc(s.edges, s.contexts, dst, key_off, 0), include_edge_step).total, 0)
+        let gated_route = select(((s.policy == POLICY_HOMEOSTATIC) and (h.burden >= 10)), div_trunc_2(route_sum), route_sum)
+        let gated_flat = select(((s.policy == POLICY_HOMEOSTATIC) and (h.burden >= 14)), div_trunc_2(flat_w), flat_w)
+        return (gated_flat + gated_route)
+
+struct ScoreAcc:
+    s: RoutedNet
+    include_routes: bool
+    base_v: [int]
+    out_v: [int]
+
+dec score_cell_step:
+    (acc: ScoreAcc, i: int) where (acc.s.board.board[i] != 0t) -> ScoreAcc:
+        return acc
+    (acc: ScoreAcc, i: int) -> ScoreAcc:
+        let sc = effective_score_for_cell(acc.s, acc.base_v, i, acc.include_routes)
+        return select((sc == acc.out_v[i]), acc, ScoreAcc(acc.s, acc.include_routes, acc.base_v, set_at(acc.out_v, i, sc)))
+
+dec routed_effective_totals:
+    (s: RoutedNet, false: bool) where (s.policy == POLICY_COMPAT) -> [int]:
+        return s.board.self_net.totals
+    (s: RoutedNet, include_routes: bool) -> [int]:
+        let base_v = seat_flat_totals(s)
+        return fold(range_seq(0, 9), ScoreAcc(s, include_routes, base_v, base_v), score_cell_step).out_v
+
+dec routed_board_view:
+    (s: RoutedNet, include_routes: bool) -> Net:
+        return replace_board_totals(s.board, routed_effective_totals(s, include_routes))
+
+dec routed_motor_decision:
+    (s: RoutedNet) -> MotorDecision:
+        let view = routed_board_view(s, (s.mode != MODE_FLAT))
+        return motor_decision(view)
+
+dec routed_flat_decision:
+    (s: RoutedNet) -> MotorDecision:
+        let view = routed_board_view(s, false)
+        return motor_decision(view)
+
+dec routed_choose_move:
+    (s: RoutedNet) where (s.board.outcome != 2) -> int:
+        return -1
+    (s: RoutedNet) -> int:
+        return routed_motor_decision(s).selected_slot
+
+struct RouteWriteState:
+    edges: ShardIntTable
+    cap: int
+    accepted_inserts: int
+    refused_inserts: int
+    nonzero_count: int
+    length_allocated: [int]
+    length_nonzero: [int]
+
+dec write_single_route:
+    (ws: RouteWriteState, _: int, _: int, 0: int) -> RouteWriteState:
+        return ws
+    (ws: RouteWriteState, raw_key: int, key_off: int, amount: int) -> RouteWriteState:
+        let key = (raw_key + key_off)
+        let present = shard_int_contains(ws.edges, key)
+        let allowed = (present or (shard_int_len(ws.edges) < ws.cap))
+        return apply_write_single_route(allowed, present, ws, raw_key, key, amount)
+
+dec apply_write_single_route:
+    (false: bool, _: bool, ws: RouteWriteState, _: int, _: int, _: int) -> RouteWriteState:
+        return RouteWriteState(ws.edges, ws.cap, ws.accepted_inserts, (ws.refused_inserts + 1), ws.nonzero_count, ws.length_allocated, ws.length_nonzero)
+    (true: bool, present: bool, ws: RouteWriteState, raw_key: int, key: int, amount: int) -> RouteWriteState:
+        let (is_new, old_v, next_edges) = shard_int_add(ws.edges, key, amount)
+        let new_v = (old_v + amount)
+        let klen = route_key_length(raw_key)
+        let acc_inc = select(is_new, 1, 0)
+        let nz_delta = select(is_new, 1, select(((old_v == 0) and (new_v != 0)), 1, select(((old_v != 0) and (new_v == 0)), -1, 0)))
+        let next_la = select(is_new, set_at(ws.length_allocated, klen, (ws.length_allocated[klen] + 1)), ws.length_allocated)
+        let next_ln = select((nz_delta != 0), set_at(ws.length_nonzero, klen, (ws.length_nonzero[klen] + nz_delta)), ws.length_nonzero)
+        return RouteWriteState(next_edges, ws.cap, (ws.accepted_inserts + acc_inc), ws.refused_inserts, (ws.nonzero_count + nz_delta), next_la, next_ln)
+
+struct DepthWriteAcc:
+    ws: RouteWriteState
+    context: [int]
+    dst: int
+    key_off: int
+    amount: int
+
+dec write_depth_step:
+    (acc: DepthWriteAcc, d: int) where ((acc.context[d] == 0) or (acc.amount == 0)) -> DepthWriteAcc:
+        return acc
+    (acc: DepthWriteAcc, d: int) -> DepthWriteAcc:
+        let raw_key = (((10 * acc.context[d]) + acc.dst) + 1)
+        let next_ws = write_single_route(acc.ws, raw_key, acc.key_off, acc.amount)
+        return DepthWriteAcc(next_ws, acc.context, acc.dst, acc.key_off, acc.amount)
+
+dec seat_win_drive:
+    (h: SeatHomeostasis) -> int:
+        let deficit = max_int(0, -h.balance)
+        let surplus = max_int(0, h.balance)
+        return clamp_int(((3 + (deficit // 3)) - (surplus // 3)), 1, 6)
+
+dec seat_loss_drive:
+    (h: SeatHomeostasis) -> int:
+        let deficit = max_int(0, -h.balance)
+        return -((2 + (deficit // 3)))
+
+dec homeo_ply_route_amount:
+    (outcome: int, ply_count: int, idx: int, side: t1, h: SeatHomeostasis) where (outcome == 0) -> int:
+        return select(((idx >= (ply_count - 2)) and (h.balance <= -3)), 1, 0)
+    (outcome: int, ply_count: int, idx: int, side: t1, h: SeatHomeostasis) where (int(side) == outcome) -> int:
+        let wd = seat_win_drive(h)
+        return select((idx == (ply_count - 1)), wd, max_int(1, (wd // 2)))
+    (_: int, ply_count: int, idx: int, _: t1, h: SeatHomeostasis) -> int:
+        let ld = seat_loss_drive(h)
+        return select((idx == (ply_count - 2)), ld, -1)
+
+dec homeo_ply_flat_amount:
+    (outcome: int, ply_count: int, idx: int, side: t1, h: SeatHomeostasis) where (outcome == 0) -> int:
+        return select(((idx >= (ply_count - 2)) and (h.balance <= -4)), 1, 0)
+    (outcome: int, _: int, _: int, side: t1, _: SeatHomeostasis) where (int(side) == outcome) -> int:
+        return 1
+    (_: int, ply_count: int, idx: int, _: t1, _: SeatHomeostasis) -> int:
+        return select((idx == (ply_count - 2)), -1, 0)
+
+struct LearnWalkAcc:
+    s: RoutedNet
+    prior: ShardIntTable
+    ws: RouteWriteState
+    context: [int]
+    x_totals: [int]
+    o_totals: [int]
+
+dec learn_ply_compat:
+    (acc: LearnWalkAcc, idx: int) -> LearnWalkAcc:
+        let dst = acc.s.path[idx]
+        let r = acc.s.board.self_net.receipt.contacts[dst].residual
+        let next_ws = select(((acc.s.span > 1) and (r != 0)), fold(range_seq(0, (acc.s.span - 1)), DepthWriteAcc(acc.ws, acc.context, dst, 0, r), write_depth_step).ws, acc.ws)
+        let next_ctx = next_contexts(acc.prior, acc.s.policy, acc.context, dst, acc.s.span)
+        return LearnWalkAcc(acc.s, acc.prior, next_ws, next_ctx, acc.x_totals, acc.o_totals)
+
+dec learn_ply_homeo:
+    (acc: LearnWalkAcc, idx: int) -> LearnWalkAcc:
+        let dst = acc.s.path[idx]
+        let move_side = select(((idx % 2) == 0), 1t, -1t)
+        let h = seat_homeo_for(acc.s, move_side)
+        let r_amt = homeo_ply_route_amount(acc.s.board.outcome, acc.s.board.ply, idx, move_side, h)
+        let f_amt = homeo_ply_flat_amount(acc.s.board.outcome, acc.s.board.ply, idx, move_side, h)
+        let key_off = seat_key_offset(POLICY_HOMEOSTATIC, move_side)
+        let next_ws = select(((acc.s.span > 1) and (r_amt != 0)), fold(range_seq(0, (acc.s.span - 1)), DepthWriteAcc(acc.ws, acc.context, dst, key_off, r_amt), write_depth_step).ws, acc.ws)
+        let next_xt = select(((move_side == 1t) and (f_amt != 0)), set_at(acc.x_totals, dst, (acc.x_totals[dst] + f_amt)), acc.x_totals)
+        let next_ot = select(((move_side == -1t) and (f_amt != 0)), set_at(acc.o_totals, dst, (acc.o_totals[dst] + f_amt)), acc.o_totals)
+        let next_ctx = next_contexts(acc.prior, POLICY_HOMEOSTATIC, acc.context, dst, acc.s.span)
+        return LearnWalkAcc(acc.s, acc.prior, next_ws, next_ctx, next_xt, next_ot)
+
+dec learn_ply_step:
+    (acc: LearnWalkAcc, idx: int) where (acc.s.policy == POLICY_COMPAT) -> LearnWalkAcc:
+        return learn_ply_compat(acc, idx)
+    (acc: LearnWalkAcc, idx: int) -> LearnWalkAcc:
+        return learn_ply_homeo(acc, idx)
+
+dec settle_balance_toward_zero:
+    (bal: int, step: int) where (bal > 0) -> int:
+        return max_int(0, (bal - step))
+    (bal: int, step: int) where (bal < 0) -> int:
+        return select(((bal + step) > 0), 0, (bal + step))
+    (_: int, _: int) -> int:
+        return 0
+
+dec update_seat_homeostasis:
+    (h: SeatHomeostasis, seat_int: int, outcome: int) where (outcome == 0) -> SeatHomeostasis:
+        let next_bal = settle_balance_toward_zero(h.balance, 1)
+        let next_bur = clamp_int((h.burden + 1), 0, 16)
+        let p = ratio(max_int(2, next_bur), 2)
+        let mf = awareness_mindfulness_eval(p, h.mindful_j, 1/1r, h.mindful_j, 1)
+        let drv = select((h.balance <= -3), 1, 0)
+        return SeatHomeostasis(next_bal, next_bur, mf.final_no_delay, h.wins, h.losses, (h.draws + 1), 0, 0, h.rest_count, drv)
+    (h: SeatHomeostasis, seat_int: int, outcome: int) where (seat_int == outcome) -> SeatHomeostasis:
+        let drv = seat_win_drive(h)
+        let next_bal = clamp_int((h.balance + 2), -12, 12)
+        let next_bur = clamp_int((h.burden + 1), 0, 16)
+        let p = ratio(max_int(2, next_bur), 2)
+        let mf = awareness_mindfulness_eval(p, h.mindful_j, 1/1r, h.mindful_j, 1)
+        return SeatHomeostasis(next_bal, next_bur, mf.final_no_delay, (h.wins + 1), h.losses, h.draws, (h.win_streak + 1), 0, h.rest_count, drv)
+    (h: SeatHomeostasis, _: int, _: int) -> SeatHomeostasis:
+        let drv = seat_loss_drive(h)
+        let next_bal = clamp_int((h.balance - 3), -12, 12)
+        let next_bur = clamp_int((h.burden + 3), 0, 16)
+        let p = ratio(max_int(2, next_bur), 2)
+        let mf = awareness_mindfulness_eval(p, h.mindful_j, 0/1r, h.mindful_j, 1)
+        return SeatHomeostasis(next_bal, next_bur, mf.final_no_delay, h.wins, (h.losses + 1), h.draws, 0, (h.loss_streak + 1), h.rest_count, drv)
+
+dec rest_seat_homeostasis:
+    (h: SeatHomeostasis) -> SeatHomeostasis:
+        let next_bal = settle_balance_toward_zero(h.balance, 4)
+        let next_bur = max_int(0, (h.burden - 6))
+        let mf = awareness_mindfulness_eval(2/1r, h.mindful_j, 1/1r, h.mindful_j, 3)
+        return SeatHomeostasis(next_bal, next_bur, mf.final_no_delay, h.wins, h.losses, h.draws, h.win_streak, h.loss_streak, (h.rest_count + 1), 0)
+
+dec learn_edges_from_initial:
+    (s: RoutedNet, initial: ShardIntTable) -> LearnWalkAcc:
+        let ws0 = RouteWriteState(initial, s.cap, s.accepted_inserts, s.refused_inserts, s.nonzero_count, s.length_allocated, s.length_nonzero)
+        return fold(range_seq(0, s.board.ply), LearnWalkAcc(s, initial, ws0, zeros9(), s.x_totals, s.o_totals), learn_ply_step)
+
+dec commit_terminal_if_done:
+    (s: RoutedNet) where (s.board.outcome == 2) -> RoutedNet:
+        return s
+    (s: RoutedNet) -> RoutedNet:
+        let walked = learn_edges_from_initial(s, s.edges)
+        let ws = walked.ws
+        let next_xh = select((s.policy == POLICY_HOMEOSTATIC), update_seat_homeostasis(s.x_homeo, 1, s.board.outcome), s.x_homeo)
+        let next_oh = select((s.policy == POLICY_HOMEOSTATIC), update_seat_homeostasis(s.o_homeo, -1, s.board.outcome), s.o_homeo)
+        return RoutedNet(s.mode, s.span, s.cap, s.policy, s.board, ws.edges, s.edges, s.contexts, s.path, ws.accepted_inserts, ws.refused_inserts, s.evictions, ws.nonzero_count, ws.length_allocated, ws.length_nonzero, walked.x_totals, walked.o_totals, next_xh, next_oh)
+
+dec routed_try_input:
+    (s: RoutedNet, cell: int) -> (bool, RoutedNet):
+        let (ok, next_board) = net_try_input(s.board, cell)
+        return finish_routed_input(ok, s, next_board, cell)
+
+dec finish_routed_input:
+    (false: bool, s: RoutedNet, _: Net, _: int) -> (bool, RoutedNet):
+        return (false, s)
+    (true: bool, s: RoutedNet, next_board: Net, cell: int) -> (bool, RoutedNet):
+        let next_ctx = next_contexts(s.edges, s.policy, s.contexts, cell, s.span)
+        let next_path = set_at(s.path, s.board.ply, cell)
+        let pre = RoutedNet(s.mode, s.span, s.cap, s.policy, next_board, s.edges, s.previous, next_ctx, next_path, s.accepted_inserts, s.refused_inserts, s.evictions, s.nonzero_count, s.length_allocated, s.length_nonzero, s.x_totals, s.o_totals, s.x_homeo, s.o_homeo)
+        return (true, commit_terminal_if_done(pre))
+
+dec routed_try_move:
+    (s: RoutedNet) where (s.board.outcome != 2) -> (bool, RoutedNet):
+        return (false, s)
+    (s: RoutedNet) -> (bool, RoutedNet):
+        return routed_try_input(s, routed_choose_move(s))
+
+dec routed_try_next:
+    (s: RoutedNet) -> (bool, RoutedNet):
+        let (ok, next_board) = net_try_next(s.board)
+        return select(ok, (true, RoutedNet(s.mode, s.span, s.cap, s.policy, next_board, s.edges, s.previous, zeros9(), zeros9(), s.accepted_inserts, s.refused_inserts, s.evictions, s.nonzero_count, s.length_allocated, s.length_nonzero, s.x_totals, s.o_totals, s.x_homeo, s.o_homeo)), (false, s))
+
+dec routed_rest_probe:
+    (s: RoutedNet, seat_int: int) -> (bool, [int]):
+        let seat_ok = (((seat_int == 1) or (seat_int == -1)) or (seat_int == 0))
+        let eff_side = select((seat_int == 0), s.board.side, select((seat_int == 1), 1t, -1t))
+        let h = seat_homeo_for(s, eff_side)
+        let rest_pressure = (max_int(0, (h.burden - 6)) + max_int(0, (-h.balance - 3)))
+        let play_drive = ((4 + max_int(0, (6 - h.burden))) + select((h.balance >= 0), 2, 0))
+        let wants_rest = ((s.policy == POLICY_HOMEOSTATIC) and (rest_pressure > play_drive))
+        return (seat_ok, [bool_to_int(wants_rest), rest_pressure, play_drive, h.balance, h.burden, h.rest_count, h.wins, h.losses, h.draws, h.last_drive])
+
+dec routed_try_rest:
+    (s: RoutedNet, seat_int: int) -> (bool, RoutedNet):
+        let admissible = ((((s.board.outcome == 2) and (s.board.ply == 0)) and (s.policy == POLICY_HOMEOSTATIC)) and (((seat_int == 1) or (seat_int == -1)) or (seat_int == 0)))
+        return apply_routed_rest(admissible, s, seat_int)
+
+dec apply_routed_rest:
+    (false: bool, s: RoutedNet, _: int) -> (bool, RoutedNet):
+        return (false, s)
+    (true: bool, s: RoutedNet, seat_int: int) -> (bool, RoutedNet):
+        let next_xh = select(((seat_int == 1) or (seat_int == 0)), rest_seat_homeostasis(s.x_homeo), s.x_homeo)
+        let next_oh = select(((seat_int == -1) or (seat_int == 0)), rest_seat_homeostasis(s.o_homeo), s.o_homeo)
+        let b = s.board
+        let next_board = Net(b.completed, b.ply, b.side, b.outcome, b.last, b.board, (b.cut + 1), b.self_net)
+        return (true, RoutedNet(s.mode, s.span, s.cap, s.policy, next_board, s.edges, s.previous, s.contexts, s.path, s.accepted_inserts, s.refused_inserts, s.evictions, s.nonzero_count, s.length_allocated, s.length_nonzero, s.x_totals, s.o_totals, next_xh, next_oh))
+
+dec routed_status:
+    (s: RoutedNet) where ((s.mode == MODE_FLAT) and (s.policy == POLICY_COMPAT)) -> [int]:
+        return net_status(s.board)
+    (s: RoutedNet) -> [int]:
+        let base = net_status(s.board)
+        let dec_m = routed_motor_decision(s)
+        assert (dec_m.selected_slot == dec_m.restored_slot)
+        let s1 = set_at(base, 5, dec_m.selected_slot)
+        let s2 = set_at(s1, 6, dec_m.removed_slot)
+        return set_at(s2, 7, dec_m.restored_slot)
+
+dec routed_inspect:
+    (s: RoutedNet) -> [int]:
+        let b = s.board
+        let la = s.length_allocated
+        let ln = s.length_nonzero
+        let c = s.contexts
+        let xh = s.x_homeo
+        let oh = s.o_homeo
+        return [INSPECT_SCHEMA_VERSION, s.mode, s.span, s.cap, s.policy, b.completed, b.ply, int(b.side), b.outcome, b.last, b.self_net.receipt.cut, b.cut, shard_int_len(s.edges), s.nonzero_count, s.accepted_inserts, s.refused_inserts, s.evictions, la[2], la[3], la[4], la[5], la[6], la[7], la[8], la[9], ln[2], ln[3], ln[4], ln[5], ln[6], ln[7], ln[8], ln[9], c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], xh.balance, xh.burden, xh.wins, xh.losses, xh.draws, xh.rest_count, xh.last_drive, oh.balance, oh.burden, oh.wins, oh.losses, oh.draws, oh.rest_count, oh.last_drive]
+
+dec routed_get_key:
+    (s: RoutedNet, key: int) -> [int]:
+        let (present, val) = shard_int_get(s.edges, key)
+        return [bool_to_int(present), val]
+
+struct GraphPageAcc:
+    keys: [int]
+    vals: [int]
+    out: [int]
+
+dec append_graph_pair_step:
+    (acc: GraphPageAcc, idx: int) -> GraphPageAcc:
+        return GraphPageAcc(acc.keys, acc.vals, push(push(acc.out, acc.keys[idx]), acc.vals[idx]))
+
+dec routed_graph_page:
+    (s: RoutedNet, offset: int, limit: int) -> (bool, [int]):
+        let ok = ((offset >= 0) and (limit >= 0))
+        return build_graph_page(ok, s, offset, limit)
+
+dec build_graph_page:
+    (false: bool, _: RoutedNet, _: int, _: int) -> (bool, [int]):
+        return (false, [])
+    (true: bool, s: RoutedNet, offset: int, limit: int) -> (bool, [int]):
+        let (ks, vs) = shard_int_sorted_entries(s.edges)
+        let total = len(ks)
+        let start = select((offset > total), total, offset)
+        let raw_end = (start + limit)
+        let stop = select(((limit == 0) or (raw_end > total)), total, raw_end)
+        let count = (stop - start)
+        let fin = fold(range_seq(start, stop), GraphPageAcc(ks, vs, [total, start, count]), append_graph_pair_step)
+        return (true, fin.out)
+
+dec routed_probe_route:
+    (s: RoutedNet, depth: int, dst: int) -> (bool, [int]):
+        let valid = (((((s.board.outcome == 2) and (s.span > 1)) and (depth >= 0)) and (depth < (s.span - 1))) and (((dst >= 0) and (dst < 9)) and (s.board.board[dst] == 0t)))
+        return exec_probe_route(valid, s, depth, dst)
+
+dec exec_probe_route:
+    (false: bool, _: RoutedNet, _: int, _: int) -> (bool, [int]):
+        return (false, [])
+    (true: bool, s: RoutedNet, depth: int, dst: int) -> (bool, [int]):
+        let view = routed_board_view(s, true)
+        let prefix = s.contexts[depth]
+        let key_off = seat_key_offset(s.policy, s.board.side)
+        let raw_key = select((prefix == 0), 0, (((10 * prefix) + dst) + 1))
+        let stored_key = select((raw_key == 0), 0, (raw_key + key_off))
+        let raw_w = read_route_weight(s.edges, prefix, dst, key_off)
+        let active = ((stored_key != 0) and (raw_w != 0))
+        let eff_edges_without = select(active, put_edge_val(s.edges, stored_key, 0), s.edges)
+        let s_without = RoutedNet(s.mode, s.span, s.cap, s.policy, s.board, eff_edges_without, s.previous, s.contexts, s.path, s.accepted_inserts, s.refused_inserts, s.evictions, s.nonzero_count, s.length_allocated, s.length_nonzero, s.x_totals, s.o_totals, s.x_homeo, s.o_homeo)
+        let view_without = routed_board_view(s_without, true)
+        let eff_edges_back = select(active, put_edge_val(eff_edges_without, stored_key, raw_w), s.edges)
+        let s_back = RoutedNet(s.mode, s.span, s.cap, s.policy, s.board, eff_edges_back, s.previous, s.contexts, s.path, s.accepted_inserts, s.refused_inserts, s.evictions, s.nonzero_count, s.length_allocated, s.length_nonzero, s.x_totals, s.o_totals, s.x_homeo, s.o_homeo)
+        let view_back = routed_board_view(s_back, true)
+        assert (view_back.self_net.totals == view.self_net.totals)
+        let chosen = motor(view, 1)
+        let removed_m = motor(view_without, 1)
+        let restored_m = motor(view_back, 1)
+        assert (restored_m == chosen)
+        let cur_changed = (view_without.self_net.totals != view.self_net.totals)
+        let mv_changed = (removed_m != chosen)
+        return (true, [prefix, stored_key, raw_w, chosen, removed_m, restored_m, bool_to_int(cur_changed), bool_to_int(mv_changed)])
+
+dec put_edge_val:
+    (edges: ShardIntTable, key: int, val: int) -> ShardIntTable:
+        let (_, next_e) = shard_int_put(edges, key, val)
+        return next_e
+
+dec routed_probe_contact:
+    (s: RoutedNet, cell: int) -> (bool, [int]):
+        let valid = (((s.board.outcome == 2) and (cell >= 0)) and (cell < 9))
+        return exec_probe_contact(valid, s, cell)
+
+dec exec_probe_contact:
+    (false: bool, _: RoutedNet, _: int) -> (bool, [int]):
+        return (false, [])
+    (true: bool, s: RoutedNet, cell: int) -> (bool, [int]):
+        let base_t = seat_flat_totals(s)
+        let orig_w = base_t[cell]
+        let view = routed_board_view(s, (s.mode != MODE_FLAT))
+        let zeroed_t = set_at(base_t, cell, 0)
+        let s_without = replace_active_flat_totals(s, zeroed_t)
+        let view_without = routed_board_view(s_without, (s.mode != MODE_FLAT))
+        let s_back = replace_active_flat_totals(s_without, set_at(zeroed_t, cell, orig_w))
+        let view_back = routed_board_view(s_back, (s.mode != MODE_FLAT))
+        assert (view_back.self_net.totals == view.self_net.totals)
+        let chosen = motor(view, 1)
+        let removed_m = motor(view_without, 1)
+        let restored_m = motor(view_back, 1)
+        assert (restored_m == chosen)
+        let cur_changed = (view_without.self_net.totals != view.self_net.totals)
+        let mv_changed = (removed_m != chosen)
+        return (true, [cell, orig_w, chosen, removed_m, restored_m, bool_to_int(cur_changed), bool_to_int(mv_changed)])
+
+dec replace_active_flat_totals:
+    (s: RoutedNet, new_t: [int]) where (s.policy == POLICY_COMPAT) -> RoutedNet:
+        return RoutedNet(s.mode, s.span, s.cap, s.policy, replace_board_totals(s.board, new_t), s.edges, s.previous, s.contexts, s.path, s.accepted_inserts, s.refused_inserts, s.evictions, s.nonzero_count, s.length_allocated, s.length_nonzero, s.x_totals, s.o_totals, s.x_homeo, s.o_homeo)
+    (s: RoutedNet, new_t: [int]) where (s.board.side == 1t) -> RoutedNet:
+        return RoutedNet(s.mode, s.span, s.cap, s.policy, s.board, s.edges, s.previous, s.contexts, s.path, s.accepted_inserts, s.refused_inserts, s.evictions, s.nonzero_count, s.length_allocated, s.length_nonzero, new_t, s.o_totals, s.x_homeo, s.o_homeo)
+    (s: RoutedNet, new_t: [int]) -> RoutedNet:
+        return RoutedNet(s.mode, s.span, s.cap, s.policy, s.board, s.edges, s.previous, s.contexts, s.path, s.accepted_inserts, s.refused_inserts, s.evictions, s.nonzero_count, s.length_allocated, s.length_nonzero, s.x_totals, new_t, s.x_homeo, s.o_homeo)
+
+struct HorizonSimAcc:
+    s: RoutedNet
+    moves: [int]
+
+dec horizon_sim_step:
+    (acc: HorizonSimAcc, _: int) where (acc.s.board.outcome != 2) -> HorizonSimAcc:
+        return acc
+    (acc: HorizonSimAcc, _: int) -> HorizonSimAcc:
+        let mv = routed_choose_move(acc.s)
+        let (ok, nxt) = routed_try_input(acc.s, mv)
+        assert ok
+        return HorizonSimAcc(nxt, push(acc.moves, mv))
+
+dec simulate_horizon_moves:
+    (s: RoutedNet, steps: int) -> [int]:
+        let empty_m: [int] = []
+        return fold(range_seq(0, steps), HorizonSimAcc(s, empty_m), horizon_sim_step).moves
+
+dec append_int_step:
+    (acc: [int], v: int) -> [int]:
+        return push(acc, v)
+
+dec routed_probe_contact_horizon:
+    (s: RoutedNet, cell: int, steps: int) -> (bool, [int]):
+        let valid = (((((s.board.outcome == 2) and (cell >= 0)) and (cell < 9)) and (steps >= 1)) and (steps <= 9))
+        return exec_probe_contact_horizon(valid, s, cell, steps)
+
+dec exec_probe_contact_horizon:
+    (false: bool, _: RoutedNet, _: int, _: int) -> (bool, [int]):
+        return (false, [])
+    (true: bool, s: RoutedNet, cell: int, steps: int) -> (bool, [int]):
+        let base_t = seat_flat_totals(s)
+        let orig_w = base_t[cell]
+        let zeroed_t = set_at(base_t, cell, 0)
+        let s_without = replace_active_flat_totals(s, zeroed_t)
+        let s_back = replace_active_flat_totals(s_without, set_at(zeroed_t, cell, orig_w))
+        let base_m = simulate_horizon_moves(s, steps)
+        let rem_m = simulate_horizon_moves(s_without, steps)
+        let rst_m = simulate_horizon_moves(s_back, steps)
+        assert (rst_m == base_m)
+        let p0 = [cell, orig_w, len(base_m)]
+        let p1 = fold(base_m, p0, append_int_step)
+        let p2 = fold(rem_m, p1, append_int_step)
+        let p3 = fold(rst_m, p2, append_int_step)
+        return (true, p3)
+
+dec routed_probe_bank:
+    (s: RoutedNet) -> (bool, [int]):
+        let valid = (s.board.outcome == 2)
+        return exec_probe_bank(valid, s)
+
+dec exec_probe_bank:
+    (false: bool, _: RoutedNet) -> (bool, [int]):
+        return (false, [])
+    (true: bool, s: RoutedNet) -> (bool, [int]):
+        let view_r = routed_board_view(s, (s.mode != MODE_FLAT))
+        let view_f = routed_board_view(s, false)
+        let chosen = motor(view_r, 1)
+        let flat_m = motor(view_f, 1)
+        let restored_m = motor(view_r, 1)
+        assert (restored_m == chosen)
+        let cur_changed = (view_r.self_net.totals != view_f.self_net.totals)
+        let mv_changed = (chosen != flat_m)
+        return (true, [chosen, flat_m, restored_m, bool_to_int(cur_changed), bool_to_int(mv_changed)])
+
+dec routed_probe_eligibility:
+    (s: RoutedNet, key: int) -> (bool, [int]):
+        let valid = (s.board.outcome != 2)
+        return exec_probe_eligibility(valid, s, key)
+
+dec exec_probe_eligibility:
+    (false: bool, _: RoutedNet, _: int) -> (bool, [int]):
+        return (false, [])
+    (true: bool, s: RoutedNet, key: int) -> (bool, [int]):
+        let prior_w = shard_int_get_or(s.previous, key, 0)
+        let cur_w = shard_int_get_or(s.edges, key, 0)
+        let actual_delta = (cur_w - prior_w)
+        let again = learn_edges_from_initial(s, s.previous).ws.edges
+        assert select((s.policy == POLICY_COMPAT), (shard_int_get_or(again, key, 0) == cur_w), true)
+        let blank_tbl = learn_edges_from_initial(s, empty_shard_int_table(16)).ws.edges
+        let blank_delta = shard_int_get_or(blank_tbl, key, 0)
+        return (true, [key, actual_delta, blank_delta, prior_w, cur_w])
+
+struct PathEvalAcc:
+    ok: bool
+    s: RoutedNet
+
+dec eval_path_step:
+    (acc: PathEvalAcc, _: int) where not acc.ok -> PathEvalAcc:
+        return acc
+    (acc: PathEvalAcc, cell: int) -> PathEvalAcc:
+        let (ok, nxt) = routed_try_input(acc.s, cell)
+        return PathEvalAcc(ok, nxt)
+
+dec finish_eval_path:
+    (false: bool, _: RoutedNet) -> (bool, [int]):
+        return (false, [])
+    (true: bool, probe: RoutedNet) -> (bool, [int]):
+        return (true, [routed_choose_move(probe), routed_flat_decision(probe).selected_slot])
+
+dec routed_eval_path:
+    (s: RoutedNet, moves: [int]) -> (bool, [int]):
+        let fresh_board = Net(s.board.completed, 0, 1t, 2, -1, board_blank(), (s.board.cut + 1), s.board.self_net)
+        let probe0 = RoutedNet(s.mode, s.span, s.cap, s.policy, fresh_board, s.edges, s.previous, zeros9(), zeros9(), s.accepted_inserts, s.refused_inserts, s.evictions, s.nonzero_count, s.length_allocated, s.length_nonzero, s.x_totals, s.o_totals, s.x_homeo, s.o_homeo)
+        let fin = fold(moves, PathEvalAcc(true, probe0), eval_path_step)
+        return finish_eval_path((fin.ok and (fin.s.board.outcome == 2)), fin.s)
+
+dec board_blank:
+    () -> [t1]:
+        return [0t, 0t, 0t, 0t, 0t, 0t, 0t, 0t, 0t]
+
+dec routed_play_sequence:
+    (s: RoutedNet, moves: [int]) -> (bool, RoutedNet):
+        let fin = fold(moves, PathEvalAcc(true, s), eval_path_step)
+        return select(fin.ok, (true, fin.s), (false, s))
+
+dec main:
+    () -> int:
+        emit routed_inspect(routed_init_flat())
+        return 0

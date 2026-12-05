@@ -1,0 +1,668 @@
+namespace aod_net_session:
+    bind /marie/net -> /marie_net
+    bind /game/board -> /board
+    bind /game/net -> /net
+    bind /game/net -> /ttt_net
+    bind /game/routed -> /ttt_routed
+    bind /boards/frame -> /frame
+    bind /lcx/stream -> /lcx_stream
+
+use /marie_net
+
+use /ttt_routed
+
+use /lcx_stream
+
+use aod::core:
+    fold, int, len, push, select, settle
+
+use aod::sys:
+    accept_stream, read_stream_line, write_stream_bytes
+
+use boards::frame:
+    BoardFrame, empty_frame, try_load_board, try_load_rank, try_set_word
+
+use boards::motor:
+    MoveMemory, move_memory_init, move_stats, try_choose_move, try_watch_move
+
+use lcx::phrase:
+    BIND_ADDITIVE_BAG, BIND_PROMPT_SCOPED, PhraseCortex, PhraseScene, WordElection, check_pixel_trits, empty_phrase_scene, phrase_cortex_init, phrase_stats, phrase_try_speak, phrase_try_teach
+
+use stdlib::aod::net:
+    format_ok_ints, parse_i64_bytes, parse_i64_csv, split_ascii_words
+
+struct SessionState:
+    active: bool
+    turns: int
+    self_id: int
+    cut: int
+    next_action_id: int
+    has_staged: bool
+    staged_action_id: int
+    staged_locus: int
+    field: marie_net::Net
+    ttt: ttt_routed::RoutedNet
+    phrase: PhraseCortex
+    scene: PhraseScene
+    moves: MoveMemory
+    frame: BoardFrame
+    stream: lcx_stream::TokenStreamNet
+
+dec bool_flag:
+    (flag: bool) -> int:
+        return select(flag, 1, 0)
+
+dec marie_door_priority:
+    (9: int) -> int:
+        return 1
+    (2: int) -> int:
+        return 0
+    (label: int) -> int:
+        assert ((label >= -2) and (label < 2))
+        return 2
+
+dec marie_eval_door_pair:
+    (left: int, right: int, left_reading: [int], right_reading: [int]) -> (bool, [int]):
+        let a = left_reading[0]
+        let b = right_reading[0]
+        let pick_left = (marie_door_priority(a) >= marie_door_priority(b))
+        let chosen = select(pick_left, left, right)
+        return (true, [chosen, a, b])
+
+dec marie_try_door:
+    (n: marie_net::Net, cue: int, left: int, right: int, mode: int) -> (bool, [int]):
+        let distinct = (left != right)
+        let (ok_l, left_reading) = select(distinct, marie_net::net_try_query(n, cue, left, mode), (false, [0]))
+        let (ok_r, right_reading) = select(ok_l, marie_net::net_try_query(n, cue, right, mode), (false, [0]))
+        let fallback: [int] = []
+        return select(ok_r, marie_eval_door_pair(left, right, left_reading, right_reading), (false, fallback))
+
+dec init_session_state:
+    (accepted: bool, self_id: int, speech_cap: int, bind_mode: int, modulo_slots: int, scope_kin: bool, cue_gain: int) -> SessionState:
+        let f0 = marie_net::net_init(100, 100)
+        let t0 = ttt_routed::routed_init_flat()
+        let p0 = phrase_cortex_init(bind_mode, speech_cap, modulo_slots)
+        let m0 = move_memory_init(scope_kin, cue_gain)
+        let s0 = lcx_stream::make_stream_net(4, 16384, 32, lcx_stream::STREAM_POLICY_HOMEOSTATIC)
+        return SessionState(accepted, 0, self_id, 0, 1, false, 0, -1, f0, t0, p0, empty_phrase_scene(), m0, empty_frame(), s0)
+
+dec reply_err:
+    (st: SessionState) -> SessionState:
+        let _w = write_stream_bytes(b"/net/bus", b"ERR\n")
+        return SessionState(true, (st.turns + 1), st.self_id, st.cut, st.next_action_id, st.has_staged, st.staged_action_id, st.staged_locus, st.field, st.ttt, st.phrase, st.scene, st.moves, st.frame, st.stream)
+
+dec reply_ok:
+    (st: SessionState, fields: [int]) -> SessionState:
+        let _w = write_stream_bytes(b"/net/bus", format_ok_ints(fields))
+        return SessionState(true, (st.turns + 1), st.self_id, st.cut, st.next_action_id, st.has_staged, st.staged_action_id, st.staged_locus, st.field, st.ttt, st.phrase, st.scene, st.moves, st.frame, st.stream)
+
+dec with_stream:
+    (st: SessionState, next_stream: lcx_stream::TokenStreamNet, bump_cut: bool) -> SessionState:
+        let next_cut = select(bump_cut, (st.cut + 1), st.cut)
+        return SessionState(true, st.turns, st.self_id, next_cut, st.next_action_id, st.has_staged, st.staged_action_id, st.staged_locus, st.field, st.ttt, st.phrase, st.scene, st.moves, st.frame, next_stream)
+
+dec push_int_step:
+    (acc: [int], x: int) -> [int]:
+        return push(acc, x)
+
+dec append_int_list:
+    (acc: [int], xs: [int]) -> [int]:
+        return fold(xs, acc, push_int_step)
+
+dec summary_fields:
+    (st: SessionState) -> [int]:
+        let ps = phrase_stats(st.phrase)
+        let ms = move_stats(st.moves)
+        return append_int_list(append_int_list([st.self_id, st.cut], ps), ms)
+
+dec ttt_fields:
+    (t: ttt_routed::RoutedNet) -> [int]:
+        let b = t.board
+        return [b.completed, b.ply, b.outcome, b.last, ttt_routed::routed_choose_move(t)]
+
+dec parse_opt_csv:
+    (w: bytes) where ((w == b"-") or (len(w) == 0)) -> (bool, [int]):
+        return (true, [])
+    (w: bytes) -> (bool, [int]):
+        return parse_i64_csv(w, 128)
+
+dec parse_stream_policy:
+    (w: bytes) where ((w == b"compat") or (w == b"0")) -> (bool, int):
+        return (true, lcx_stream::STREAM_POLICY_COMPAT)
+    (w: bytes) where ((w == b"homeostatic") or (w == b"1")) -> (bool, int):
+        return (true, lcx_stream::STREAM_POLICY_HOMEOSTATIC)
+    (_: bytes) -> (bool, int):
+        return (false, 0)
+
+dec cmd_reset:
+    (st: SessionState, words: [bytes]) -> SessionState:
+        let (ok1, sid) = parse_i64_bytes(words[1])
+        let (ok2, scap) = parse_i64_bytes(words[2])
+        let (ok3, bmode) = parse_i64_bytes(words[3])
+        let (ok4, mslots) = parse_i64_bytes(words[4])
+        let (ok5, skin) = parse_i64_bytes(words[5])
+        let (ok6, cgain) = parse_i64_bytes(words[6])
+        let valid = (((((((((((ok1 and ok2) and ok3) and ok4) and ok5) and ok6) and (sid >= 0)) and (scap >= 0)) and ((bmode == BIND_ADDITIVE_BAG) or (bmode == BIND_PROMPT_SCOPED))) and (mslots >= 0)) and ((skin == 0) or (skin == 1))) and (cgain >= 0))
+        return exec_reset_if_valid(valid, st, sid, scap, bmode, mslots, (skin == 1), cgain)
+
+dec exec_reset_if_valid:
+    (false: bool, st: SessionState, _: int, _: int, _: int, _: int, _: bool, _: int) -> SessionState:
+        return reply_err(st)
+    (true: bool, st: SessionState, sid: int, scap: int, bmode: int, mslots: int, skin: bool, cgain: int) -> SessionState:
+        let fresh = init_session_state(true, sid, scap, bmode, mslots, skin, cgain)
+        let next_st = SessionState(true, st.turns, fresh.self_id, 0, 1, false, 0, -1, fresh.field, fresh.ttt, fresh.phrase, fresh.scene, fresh.moves, fresh.frame, fresh.stream)
+        return reply_ok(next_st, summary_fields(next_st))
+
+dec cmd_marie_self_choose:
+    (st: SessionState, w_left: bytes, w_right: bytes) -> SessionState:
+        let (ok1, left_c) = parse_i64_bytes(w_left)
+        let (ok2, right_c) = parse_i64_bytes(w_right)
+        let valid = ((((((ok1 and ok2) and (left_c >= 0)) and (left_c < 100)) and (right_c >= 0)) and (right_c < 100)) and (left_c != right_c))
+        return exec_marie_choose(valid, st, left_c, right_c)
+
+dec exec_marie_choose:
+    (false: bool, st: SessionState, _: int, _: int) -> SessionState:
+        return reply_err(st)
+    (true: bool, st: SessionState, left_c: int, right_c: int) -> SessionState:
+        let (ok_d, res) = marie_try_door(st.field, 0, left_c, right_c, 1)
+        let (_, rem_res) = marie_try_door(st.field, 0, left_c, right_c, 3)
+        let (_, rst_res) = marie_try_door(st.field, 0, left_c, right_c, 1)
+        return finish_marie_choose(ok_d, st, res, rem_res, rst_res)
+
+dec finish_marie_choose:
+    (false: bool, st: SessionState, _: [int], _: [int], _: [int]) -> SessionState:
+        return reply_err(st)
+    (true: bool, st: SessionState, res: [int], rem_res: [int], rst_res: [int]) -> SessionState:
+        let act_id = st.next_action_id
+        let chosen = res[0]
+        let next_st = SessionState(true, st.turns, st.self_id, (st.cut + 1), (act_id + 1), true, act_id, chosen, st.field, st.ttt, st.phrase, st.scene, st.moves, st.frame, st.stream)
+        return reply_ok(next_st, [act_id, chosen, rem_res[0], rst_res[0]])
+
+dec cmd_marie_observe:
+    (st: SessionState, w_anc: bytes, w_cell: bytes, w_fb: bytes) -> SessionState:
+        let (ok1, anc_id) = parse_i64_bytes(w_anc)
+        let (ok2, cell) = parse_i64_bytes(w_cell)
+        let (ok3, fb) = parse_i64_bytes(w_fb)
+        let anc_ok = select((anc_id == 0), true, (st.has_staged and (anc_id == st.staged_action_id)))
+        let valid = (((((ok1 and ok2) and ok3) and (anc_id >= 0)) and anc_ok) and ((cell >= 0) and (cell < 100)))
+        return exec_marie_observe(valid, st, anc_id, cell, fb)
+
+dec exec_marie_observe:
+    (false: bool, st: SessionState, _: int, _: int, _: int) -> SessionState:
+        return reply_err(st)
+    (true: bool, st: SessionState, anc_id: int, cell: int, fb: int) -> SessionState:
+        let (ok_f, next_field) = marie_net::net_try_observe(st.field, 0, cell, fb)
+        let eff = (anc_id > 0)
+        let empty_px: [int] = []
+        let col = (cell % 10)
+        let col_ok = ((col >= -2) and (col <= 2))
+        let next_scene = select(col_ok, PhraseScene(eff, col, empty_px), st.scene)
+        let next_st = SessionState(true, st.turns, st.self_id, (st.cut + 1), st.next_action_id, false, 0, -1, next_field, st.ttt, st.phrase, next_scene, st.moves, st.frame, st.stream)
+        return select((ok_f and col_ok), reply_ok(next_st, [bool_flag(eff), col, next_field.observations]), reply_err(st))
+
+dec cmd_ttt_configure:
+    (st: SessionState, w_mode: bytes, w_span: bytes, w_cap: bytes, w_pol: bytes) -> SessionState:
+        let (ok1, mode) = parse_i64_bytes(w_mode)
+        let (ok2, span) = parse_i64_bytes(w_span)
+        let (ok3, cap) = parse_i64_bytes(w_cap)
+        let (ok4, pol) = parse_i64_bytes(w_pol)
+        let parsed = (((ok1 and ok2) and ok3) and ok4)
+        let (ok_cfg, fresh_t) = select(parsed, ttt_routed::routed_try_configure(mode, span, cap, pol), (false, st.ttt))
+        let next_st = SessionState(true, st.turns, st.self_id, (st.cut + 1), st.next_action_id, false, 0, -1, st.field, fresh_t, st.phrase, st.scene, st.moves, st.frame, st.stream)
+        return select(ok_cfg, reply_ok(next_st, ttt_routed::routed_inspect(fresh_t)), reply_err(st))
+
+dec cmd_ttt_next:
+    (st: SessionState) -> SessionState:
+        let (ok, next_t) = ttt_routed::routed_try_next(st.ttt)
+        let next_st = SessionState(true, st.turns, st.self_id, (st.cut + 1), st.next_action_id, false, 0, -1, st.field, next_t, st.phrase, st.scene, st.moves, st.frame, st.stream)
+        return select(ok, reply_ok(next_st, ttt_fields(next_t)), reply_err(st))
+
+dec cmd_ttt_self_move:
+    (st: SessionState) -> SessionState:
+        let (ok, next_t) = ttt_routed::routed_try_move(st.ttt)
+        return finish_ttt_self_move(ok, st, next_t)
+
+dec finish_ttt_self_move:
+    (false: bool, st: SessionState, _: ttt_routed::RoutedNet) -> SessionState:
+        return reply_err(st)
+    (true: bool, st: SessionState, next_t: ttt_routed::RoutedNet) -> SessionState:
+        let act_id = st.next_action_id
+        let empty_px: [int] = []
+        let next_scene = PhraseScene(true, (next_t.board.last % 3), empty_px)
+        let next_st = SessionState(true, st.turns, st.self_id, (st.cut + 1), (act_id + 1), false, 0, -1, st.field, next_t, st.phrase, next_scene, st.moves, st.frame, st.stream)
+        return reply_ok(next_st, append_int_list([act_id], ttt_fields(next_t)))
+
+dec cmd_ttt_partner_move:
+    (st: SessionState, w_cell: bytes) -> SessionState:
+        let (ok_c, cell) = parse_i64_bytes(w_cell)
+        let (ok_t, next_t) = select(ok_c, ttt_routed::routed_try_input(st.ttt, cell), (false, st.ttt))
+        return finish_ttt_partner_move(ok_t, st, next_t)
+
+dec finish_ttt_partner_move:
+    (false: bool, st: SessionState, _: ttt_routed::RoutedNet) -> SessionState:
+        return reply_err(st)
+    (true: bool, st: SessionState, next_t: ttt_routed::RoutedNet) -> SessionState:
+        let empty_px: [int] = []
+        let next_scene = PhraseScene(false, (next_t.board.last % 3), empty_px)
+        let next_st = SessionState(true, st.turns, st.self_id, (st.cut + 1), st.next_action_id, false, 0, -1, st.field, next_t, st.phrase, next_scene, st.moves, st.frame, st.stream)
+        return reply_ok(next_st, ttt_fields(next_t))
+
+dec cmd_ttt_peek:
+    (st: SessionState, w_cell: bytes) -> SessionState:
+        let (ok_c, cell) = parse_i64_bytes(w_cell)
+        let (ok_t, cand) = select(ok_c, ttt_routed::routed_try_input(st.ttt, cell), (false, st.ttt))
+        return select(ok_t, reply_ok(st, ttt_routed::routed_inspect(cand)), reply_err(st))
+
+dec cmd_ttt_route_get:
+    (st: SessionState, w_key: bytes) -> SessionState:
+        let (ok_k, key) = parse_i64_bytes(w_key)
+        return select(ok_k, reply_ok(st, ttt_routed::routed_get_key(st.ttt, key)), reply_err(st))
+
+dec cmd_ttt_graph_page:
+    (st: SessionState, w_off: bytes, w_lim: bytes) -> SessionState:
+        let (ok1, off) = parse_i64_bytes(w_off)
+        let (ok2, lim) = parse_i64_bytes(w_lim)
+        let (ok_p, res) = select((ok1 and ok2), ttt_routed::routed_graph_page(st.ttt, off, lim), (false, []))
+        return select(ok_p, reply_ok(st, res), reply_err(st))
+
+dec cmd_ttt_probe_route:
+    (st: SessionState, w_d: bytes, w_dst: bytes) -> SessionState:
+        let (ok1, d) = parse_i64_bytes(w_d)
+        let (ok2, dst) = parse_i64_bytes(w_dst)
+        let (ok_p, res) = select((ok1 and ok2), ttt_routed::routed_probe_route(st.ttt, d, dst), (false, []))
+        return select(ok_p, reply_ok(st, res), reply_err(st))
+
+dec cmd_ttt_probe_contact:
+    (st: SessionState, w_cell: bytes) -> SessionState:
+        let (ok1, cell) = parse_i64_bytes(w_cell)
+        let (ok_p, res) = select(ok1, ttt_routed::routed_probe_contact(st.ttt, cell), (false, []))
+        return select(ok_p, reply_ok(st, res), reply_err(st))
+
+dec cmd_ttt_rest_probe:
+    (st: SessionState, w_seat: bytes) -> SessionState:
+        let (ok1, seat) = parse_i64_bytes(w_seat)
+        let (ok_p, res) = select(ok1, ttt_routed::routed_rest_probe(st.ttt, seat), (false, []))
+        return select(ok_p, reply_ok(st, res), reply_err(st))
+
+dec cmd_ttt_rest:
+    (st: SessionState, w_seat: bytes) -> SessionState:
+        let (ok1, seat) = parse_i64_bytes(w_seat)
+        let (ok_r, next_t) = select(ok1, ttt_routed::routed_try_rest(st.ttt, seat), (false, st.ttt))
+        let next_st = SessionState(true, st.turns, st.self_id, (st.cut + 1), st.next_action_id, false, 0, -1, st.field, next_t, st.phrase, st.scene, st.moves, st.frame, st.stream)
+        return select(ok_r, reply_ok(next_st, ttt_routed::routed_inspect(next_t)), reply_err(st))
+
+dec cmd_stage_self_act:
+    (st: SessionState, w_loc: bytes) -> SessionState:
+        let (ok_l, loc) = parse_i64_bytes(w_loc)
+        let valid = (ok_l and (loc >= -2))
+        let act_id = st.next_action_id
+        let next_st = SessionState(true, st.turns, st.self_id, (st.cut + 1), (act_id + 1), true, act_id, loc, st.field, st.ttt, st.phrase, st.scene, st.moves, st.frame, st.stream)
+        return select(valid, reply_ok(next_st, [act_id, next_st.cut]), reply_err(st))
+
+dec cmd_scene_observe:
+    (st: SessionState, w_anc: bytes, w_col: bytes, w_px: bytes) -> SessionState:
+        let (ok1, anc_id) = parse_i64_bytes(w_anc)
+        let (ok2, col) = parse_i64_bytes(w_col)
+        let (ok3, px) = parse_i64_csv(w_px, 9)
+        let anc_ok = select((anc_id == 0), true, (st.has_staged and (anc_id == st.staged_action_id)))
+        let col_ok = ((col >= -2) and (col <= 2))
+        let px_len_ok = ((len(px) == 0) or (len(px) == 9))
+        let px_ok = fold(px, px_len_ok, check_pixel_trits)
+        let valid = ((((((ok1 and ok2) and ok3) and (anc_id >= 0)) and anc_ok) and col_ok) and px_ok)
+        let eff = (anc_id > 0)
+        let next_scene = PhraseScene(eff, col, px)
+        let next_st = SessionState(true, st.turns, st.self_id, (st.cut + 1), st.next_action_id, false, 0, -1, st.field, st.ttt, st.phrase, next_scene, st.moves, st.frame, st.stream)
+        return select(valid, reply_ok(next_st, [bool_flag(eff), col, len(px)]), reply_err(st))
+
+dec cmd_phrase_teach:
+    (st: SessionState, w_prompts: bytes, w_utts: bytes) -> SessionState:
+        let (ok1, p_words) = parse_i64_csv(w_prompts, 64)
+        let (ok2, u_words) = parse_i64_csv(w_utts, 3)
+        return exec_phrase_teach((ok1 and ok2), st, p_words, u_words)
+
+dec exec_phrase_teach:
+    (false: bool, st: SessionState, _: [int], _: [int]) -> SessionState:
+        return reply_err(st)
+    (true: bool, st: SessionState, p_words: [int], u_words: [int]) -> SessionState:
+        let (ok, next_p) = phrase_try_teach(st.phrase, st.scene, p_words, u_words)
+        let next_st = SessionState(true, st.turns, st.self_id, (st.cut + 1), st.next_action_id, st.has_staged, st.staged_action_id, st.staged_locus, st.field, st.ttt, next_p, st.scene, st.moves, st.frame, st.stream)
+        return select(ok, reply_ok(next_st, phrase_stats(next_p)), reply_err(st))
+
+dec append_election_triple:
+    (acc: [int], el: WordElection) -> [int]:
+        return push(push(push(acc, el.token_id), el.best_units), el.second_units)
+
+dec cmd_phrase_speak:
+    (st: SessionState, w_vocab: bytes, w_prompts: bytes) -> SessionState:
+        let (ok1, vsz) = parse_i64_bytes(w_vocab)
+        let (ok2, p_words) = parse_i64_csv(w_prompts, 64)
+        return exec_phrase_speak((ok1 and ok2), st, vsz, p_words)
+
+dec exec_phrase_speak:
+    (false: bool, st: SessionState, _: int, _: [int]) -> SessionState:
+        return reply_err(st)
+    (true: bool, st: SessionState, vsz: int, p_words: [int]) -> SessionState:
+        let (ok, rep) = phrase_try_speak(st.phrase, vsz, st.scene, p_words)
+        let base = append_int_list([rep.end_kind, len(rep.tokens)], rep.tokens)
+        let with_e = fold(rep.elections, push(base, len(rep.elections)), append_election_triple)
+        return select(ok, reply_ok(st, with_e), reply_err(st))
+
+dec cmd_board_frame:
+    (st: SessionState, w_ranks: bytes) -> SessionState:
+        let (ok_r, ranks) = parse_i64_csv(w_ranks, 8)
+        let (ok_f, next_f) = select(ok_r, try_load_board(st.frame, ranks), (false, st.frame))
+        let next_st = SessionState(true, st.turns, st.self_id, st.cut, st.next_action_id, st.has_staged, st.staged_action_id, st.staged_locus, st.field, st.ttt, st.phrase, st.scene, st.moves, next_f, st.stream)
+        return select(ok_f, reply_ok(next_st, [next_f.loaded, next_f.word]), reply_err(st))
+
+dec cmd_board_rank:
+    (st: SessionState, w_rank: bytes, w_packed: bytes) -> SessionState:
+        let (ok1, r_idx) = parse_i64_bytes(w_rank)
+        let (ok2, p_val) = parse_i64_bytes(w_packed)
+        let (ok_f, next_f) = select((ok1 and ok2), try_load_rank(st.frame, r_idx, p_val), (false, st.frame))
+        let next_st = SessionState(true, st.turns, st.self_id, st.cut, st.next_action_id, st.has_staged, st.staged_action_id, st.staged_locus, st.field, st.ttt, st.phrase, st.scene, st.moves, next_f, st.stream)
+        return select(ok_f, reply_ok(next_st, [next_f.loaded, next_f.word]), reply_err(st))
+
+dec cmd_board_caption:
+    (st: SessionState, w_tok: bytes) -> SessionState:
+        let (ok_t, tok) = parse_i64_bytes(w_tok)
+        let (ok_f, next_f) = select(ok_t, try_set_word(st.frame, tok), (false, st.frame))
+        let next_st = SessionState(true, st.turns, st.self_id, st.cut, st.next_action_id, st.has_staged, st.staged_action_id, st.staged_locus, st.field, st.ttt, st.phrase, st.scene, st.moves, next_f, st.stream)
+        return select(ok_f, reply_ok(next_st, [next_f.word]), reply_err(st))
+
+dec cmd_board_watch:
+    (st: SessionState, w_packed: bytes, w_sign: bytes) -> SessionState:
+        let (ok1, p_mv) = parse_i64_bytes(w_packed)
+        let (ok2, sgn) = parse_i64_bytes(w_sign)
+        return exec_board_watch((ok1 and ok2), st, p_mv, sgn)
+
+dec exec_board_watch:
+    (false: bool, st: SessionState, _: int, _: int) -> SessionState:
+        return reply_err(st)
+    (true: bool, st: SessionState, p_mv: int, sgn: int) -> SessionState:
+        let (ok_w, next_m) = try_watch_move(st.moves, st.frame, p_mv, sgn)
+        let next_st = SessionState(true, st.turns, st.self_id, (st.cut + 1), st.next_action_id, st.has_staged, st.staged_action_id, st.staged_locus, st.field, st.ttt, st.phrase, st.scene, next_m, st.frame, st.stream)
+        return select(ok_w, reply_ok(next_st, move_stats(next_m)), reply_err(st))
+
+dec cmd_board_choose:
+    (st: SessionState, w_cands: bytes) -> SessionState:
+        let (ok_c, cands) = parse_i64_csv(w_cands, 512)
+        return exec_board_choose(ok_c, st, cands)
+
+dec exec_board_choose:
+    (false: bool, st: SessionState, _: [int]) -> SessionState:
+        return reply_err(st)
+    (true: bool, st: SessionState, cands: [int]) -> SessionState:
+        let (ok_m, choice) = try_choose_move(st.moves, st.frame, cands)
+        return select(ok_m, reply_ok(st, choice), reply_err(st))
+
+dec cmd_stream_configure:
+    (st: SessionState, w_span: bytes, w_cap: bytes, w_bcap: bytes, w_pol: bytes) -> SessionState:
+        let (ok1, span) = parse_i64_bytes(w_span)
+        let (ok2, cap) = parse_i64_bytes(w_cap)
+        let (ok3, bcap) = parse_i64_bytes(w_bcap)
+        let (ok4, pol) = parse_stream_policy(w_pol)
+        let ok = ((((((ok1 and ok2) and ok3) and ok4) and ((span >= 1) and (span <= 8))) and (cap >= 1)) and (bcap >= 1))
+        let next_s = select(ok, lcx_stream::make_stream_net(span, cap, bcap, pol), st.stream)
+        return select(ok, reply_ok(with_stream(st, next_s, true), lcx_stream::stream_inspect(next_s)), reply_err(st))
+
+dec cmd_stream_predict:
+    (st: SessionState, w_ctx: bytes) -> SessionState:
+        let (ok, ctx) = parse_opt_csv(w_ctx)
+        return exec_stream_predict(ok, st, ctx)
+
+dec exec_stream_predict:
+    (false: bool, st: SessionState, _: [int]) -> SessionState:
+        return reply_err(st)
+    (true: bool, st: SessionState, ctx: [int]) -> SessionState:
+        let p = lcx_stream::stream_predict(st.stream, ctx)
+        return reply_ok(st, [p.chosen, p.best_score, p.second_score, p.cand_count, p.matched_depths])
+
+dec cmd_stream_observe:
+    (st: SessionState, w_sid: bytes, w_tok: bytes, w_ctx: bytes) -> SessionState:
+        let (ok1, sid) = parse_i64_bytes(w_sid)
+        let (ok2, tok) = parse_i64_bytes(w_tok)
+        let (ok3, ctx) = parse_opt_csv(w_ctx)
+        let ok = ((((ok1 and ok2) and ok3) and (sid >= 0)) and (tok >= 0))
+        return exec_stream_observe(ok, st, sid, tok, ctx)
+
+dec exec_stream_observe:
+    (false: bool, st: SessionState, _: int, _: int, _: [int]) -> SessionState:
+        return reply_err(st)
+    (true: bool, st: SessionState, sid: int, tok: int, ctx: [int]) -> SessionState:
+        let out = lcx_stream::stream_observe_step(st.stream, sid, ctx, tok)
+        let m_i = bool_flag(out.matched)
+        return reply_ok(with_stream(st, out.net, true), [out.pred.chosen, m_i, out.drive_used, out.net.allocated, out.net.homeo.balance, out.net.homeo.burden])
+
+dec cmd_stream_teach_contrast:
+    (st: SessionState, w_sid: bytes, w_tok: bytes, w_cons: bytes, w_ctx: bytes) -> SessionState:
+        let (ok1, sid) = parse_i64_bytes(w_sid)
+        let (ok2, tok) = parse_i64_bytes(w_tok)
+        let (ok3, cons) = parse_opt_csv(w_cons)
+        let (ok4, ctx) = parse_opt_csv(w_ctx)
+        let ok = (((((ok1 and ok2) and ok3) and ok4) and (sid >= 0)) and (tok >= 0))
+        return exec_stream_teach_contrast(ok, st, sid, tok, cons, ctx)
+
+dec exec_stream_teach_contrast:
+    (false: bool, st: SessionState, _: int, _: int, _: [int], _: [int]) -> SessionState:
+        return reply_err(st)
+    (true: bool, st: SessionState, sid: int, tok: int, cons: [int], ctx: [int]) -> SessionState:
+        let out = lcx_stream::stream_teach_contrast(st.stream, sid, ctx, tok, cons)
+        let m_i = bool_flag(out.matched)
+        return reply_ok(with_stream(st, out.net, true), [out.pred.chosen, m_i, out.drive_used, out.net.allocated, out.net.homeo.balance, out.net.homeo.burden])
+
+dec cmd_stream_ingest:
+    (st: SessionState, w_sid: bytes, w_seq: bytes) -> SessionState:
+        let (ok1, sid) = parse_i64_bytes(w_sid)
+        let (ok2, seq) = parse_i64_csv(w_seq, 2048)
+        let ok = ((ok1 and ok2) and (sid >= 0))
+        return exec_stream_ingest(ok, st, sid, seq)
+
+dec exec_stream_ingest:
+    (false: bool, st: SessionState, _: int, _: [int]) -> SessionState:
+        return reply_err(st)
+    (true: bool, st: SessionState, sid: int, seq: [int]) -> SessionState:
+        let (next_s, hits, misses, refusals) = lcx_stream::stream_ingest_seq(st.stream, sid, seq)
+        return reply_ok(with_stream(st, next_s, true), [hits, misses, refusals, next_s.allocated, next_s.homeo.balance, next_s.homeo.burden])
+
+dec cmd_stream_generate:
+    (st: SessionState, w_steps: bytes, w_eos: bytes, w_ctx: bytes) -> SessionState:
+        let (ok1, steps) = parse_i64_bytes(w_steps)
+        let (ok2, eos) = parse_i64_bytes(w_eos)
+        let (ok3, ctx) = parse_opt_csv(w_ctx)
+        let ok = ((ok1 and ok2) and ok3)
+        let out = select(ok, lcx_stream::stream_generate(st.stream, ctx, steps, eos), [])
+        return select(ok, reply_ok(st, out), reply_err(st))
+
+dec cmd_stream_toggle_source:
+    (st: SessionState, w_sid: bytes, is_remove: bool) -> SessionState:
+        let (ok1, sid) = parse_i64_bytes(w_sid)
+        return exec_stream_toggle(ok1, st, sid, is_remove)
+
+dec exec_stream_toggle:
+    (false: bool, st: SessionState, _: int, _: bool) -> SessionState:
+        return reply_err(st)
+    (true: bool, st: SessionState, sid: int, is_remove: bool) -> SessionState:
+        let (changed, next_s) = select(is_remove, lcx_stream::stream_remove_source(st.stream, sid), lcx_stream::stream_restore_source(st.stream, sid))
+        return reply_ok(with_stream(st, next_s, true), [sid, bool_flag(changed), next_s.allocated])
+
+dec cmd_stream_probe_source:
+    (st: SessionState, w_sid: bytes, w_ctx: bytes) -> SessionState:
+        let (ok1, sid) = parse_i64_bytes(w_sid)
+        let (ok2, ctx) = parse_opt_csv(w_ctx)
+        return exec_stream_probe_source((ok1 and ok2), st, sid, ctx)
+
+dec exec_stream_probe_source:
+    (false: bool, st: SessionState, _: int, _: [int]) -> SessionState:
+        return reply_err(st)
+    (true: bool, st: SessionState, sid: int, ctx: [int]) -> SessionState:
+        let p = lcx_stream::stream_probe_source(st.stream, sid, ctx)
+        return reply_ok(st, [p.source_id, p.actual_tok, p.actual_score, p.removed_tok, p.removed_score, p.restored_tok, p.score_changed, p.choice_changed])
+
+dec cmd_stream_probe_route:
+    (st: SessionState, w_d: bytes, w_tok: bytes, w_ctx: bytes) -> SessionState:
+        let (ok1, d) = parse_i64_bytes(w_d)
+        let (ok2, tok) = parse_i64_bytes(w_tok)
+        let (ok3, ctx) = parse_opt_csv(w_ctx)
+        return exec_stream_probe_route(((ok1 and ok2) and ok3), st, d, tok, ctx)
+
+dec exec_stream_probe_route:
+    (false: bool, st: SessionState, _: int, _: int, _: [int]) -> SessionState:
+        return reply_err(st)
+    (true: bool, st: SessionState, d: int, tok: int, ctx: [int]) -> SessionState:
+        let p = lcx_stream::stream_probe_route(st.stream, d, tok, ctx)
+        return reply_ok(st, [p.depth, p.ctx_hash, p.route_key, p.weight, p.actual_tok, p.removed_tok, p.restored_tok, p.score_changed, p.choice_changed])
+
+dec cmd_stream_graph_page:
+    (st: SessionState, w_off: bytes, w_lim: bytes) -> SessionState:
+        let (ok1, off) = parse_i64_bytes(w_off)
+        let (ok2, lim) = parse_i64_bytes(w_lim)
+        let (ok_p, vals) = select((ok1 and ok2), lcx_stream::stream_graph_page(st.stream, off, lim), (false, []))
+        return select(ok_p, reply_ok(st, vals), reply_err(st))
+
+dec cmd_stream_source_page:
+    (st: SessionState, w_sid: bytes, w_off: bytes, w_lim: bytes) -> SessionState:
+        let (ok1, sid) = parse_i64_bytes(w_sid)
+        let (ok2, off) = parse_i64_bytes(w_off)
+        let (ok3, lim) = parse_i64_bytes(w_lim)
+        let (ok_p, vals) = select(((ok1 and ok2) and ok3), lcx_stream::stream_source_page(st.stream, sid, off, lim), (false, []))
+        return select(ok_p, reply_ok(st, vals), reply_err(st))
+
+dec cmd_stream_import_route:
+    (st: SessionState, w_sid: bytes, w_tok: bytes, w_w: bytes, w_ctx: bytes) -> SessionState:
+        let (ok1, sid) = parse_i64_bytes(w_sid)
+        let (ok2, tok) = parse_i64_bytes(w_tok)
+        let (ok3, w) = parse_i64_bytes(w_w)
+        let (ok4, ctx) = parse_opt_csv(w_ctx)
+        let ok = ((((ok1 and ok2) and ok3) and ok4) and ((sid >= 0) and (tok >= 0)))
+        let next_s = select(ok, lcx_stream::stream_import_route(st.stream, sid, ctx, tok, w), st.stream)
+        return select(ok, reply_ok(with_stream(st, next_s, false), [next_s.allocated, next_s.accepted_inserts, next_s.refused_inserts]), reply_err(st))
+
+dec dispatch_words:
+    (st: SessionState, words: [bytes]) where (len(words) == 0) -> SessionState:
+        return reply_err(st)
+    (st: SessionState, words: [bytes]) where ((len(words) == 1) and (words[0] == b"quit")) -> SessionState:
+        let _w = write_stream_bytes(b"/net/bus", b"BYE\n")
+        return SessionState(false, (st.turns + 1), st.self_id, st.cut, st.next_action_id, st.has_staged, st.staged_action_id, st.staged_locus, st.field, st.ttt, st.phrase, st.scene, st.moves, st.frame, st.stream)
+    (st: SessionState, words: [bytes]) where ((len(words) == 1) and (words[0] == b"stats")) -> SessionState:
+        return reply_ok(st, summary_fields(st))
+    (st: SessionState, words: [bytes]) where ((len(words) == 1) and (words[0] == b"field_stats")) -> SessionState:
+        return reply_ok(st, marie_net::net_stats(st.field))
+    (st: SessionState, words: [bytes]) where ((len(words) == 1) and (words[0] == b"phrase_stats")) -> SessionState:
+        return reply_ok(st, phrase_stats(st.phrase))
+    (st: SessionState, words: [bytes]) where ((len(words) == 1) and (words[0] == b"board_stats")) -> SessionState:
+        return reply_ok(st, move_stats(st.moves))
+    (st: SessionState, words: [bytes]) where ((len(words) == 1) and (words[0] == b"ttt_status")) -> SessionState:
+        return reply_ok(st, ttt_fields(st.ttt))
+    (st: SessionState, words: [bytes]) where ((len(words) == 1) and (words[0] == b"ttt_inspect")) -> SessionState:
+        return reply_ok(st, ttt_routed::routed_inspect(st.ttt))
+    (st: SessionState, words: [bytes]) where ((len(words) == 1) and (words[0] == b"ttt_probe_bank")) -> SessionState:
+        let (ok_b, res) = ttt_routed::routed_probe_bank(st.ttt)
+        return select(ok_b, reply_ok(st, res), reply_err(st))
+    (st: SessionState, words: [bytes]) where ((len(words) == 1) and (words[0] == b"ttt_next")) -> SessionState:
+        return cmd_ttt_next(st)
+    (st: SessionState, words: [bytes]) where ((len(words) == 1) and (words[0] == b"ttt_self_move")) -> SessionState:
+        return cmd_ttt_self_move(st)
+    (st: SessionState, words: [bytes]) where ((len(words) == 5) and (words[0] == b"ttt_configure")) -> SessionState:
+        return cmd_ttt_configure(st, words[1], words[2], words[3], words[4])
+    (st: SessionState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"ttt_peek")) -> SessionState:
+        return cmd_ttt_peek(st, words[1])
+    (st: SessionState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"ttt_route_get")) -> SessionState:
+        return cmd_ttt_route_get(st, words[1])
+    (st: SessionState, words: [bytes]) where ((len(words) == 3) and (words[0] == b"ttt_graph_page")) -> SessionState:
+        return cmd_ttt_graph_page(st, words[1], words[2])
+    (st: SessionState, words: [bytes]) where ((len(words) == 3) and (words[0] == b"ttt_probe_route")) -> SessionState:
+        return cmd_ttt_probe_route(st, words[1], words[2])
+    (st: SessionState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"ttt_probe_contact")) -> SessionState:
+        return cmd_ttt_probe_contact(st, words[1])
+    (st: SessionState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"ttt_rest_probe")) -> SessionState:
+        return cmd_ttt_rest_probe(st, words[1])
+    (st: SessionState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"ttt_rest")) -> SessionState:
+        return cmd_ttt_rest(st, words[1])
+    (st: SessionState, words: [bytes]) where ((len(words) == 1) and (words[0] == b"stream_inspect")) -> SessionState:
+        return reply_ok(st, lcx_stream::stream_inspect(st.stream))
+    (st: SessionState, words: [bytes]) where ((len(words) == 1) and (words[0] == b"stream_source_ids")) -> SessionState:
+        return reply_ok(st, lcx_stream::stream_source_ids(st.stream))
+    (st: SessionState, words: [bytes]) where ((len(words) == 1) and (words[0] == b"stream_rest_probe")) -> SessionState:
+        return reply_ok(st, lcx_stream::stream_rest_probe(st.stream))
+    (st: SessionState, words: [bytes]) where ((len(words) == 1) and (words[0] == b"stream_rest")) -> SessionState:
+        let next_s = lcx_stream::stream_rest(st.stream, false)
+        return reply_ok(with_stream(st, next_s, true), lcx_stream::stream_inspect(next_s))
+    (st: SessionState, words: [bytes]) where ((len(words) == 1) and (words[0] == b"stream_rest_consolidate")) -> SessionState:
+        let next_s = lcx_stream::stream_rest(st.stream, true)
+        return reply_ok(with_stream(st, next_s, true), lcx_stream::stream_inspect(next_s))
+    (st: SessionState, words: [bytes]) where ((len(words) == 5) and (words[0] == b"stream_configure")) -> SessionState:
+        return cmd_stream_configure(st, words[1], words[2], words[3], words[4])
+    (st: SessionState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"stream_predict")) -> SessionState:
+        return cmd_stream_predict(st, words[1])
+    (st: SessionState, words: [bytes]) where ((len(words) == 4) and (words[0] == b"stream_observe")) -> SessionState:
+        return cmd_stream_observe(st, words[1], words[2], words[3])
+    (st: SessionState, words: [bytes]) where ((len(words) == 5) and (words[0] == b"stream_teach_contrast")) -> SessionState:
+        return cmd_stream_teach_contrast(st, words[1], words[2], words[3], words[4])
+    (st: SessionState, words: [bytes]) where ((len(words) == 3) and (words[0] == b"stream_ingest")) -> SessionState:
+        return cmd_stream_ingest(st, words[1], words[2])
+    (st: SessionState, words: [bytes]) where ((len(words) == 4) and (words[0] == b"stream_generate")) -> SessionState:
+        return cmd_stream_generate(st, words[1], words[2], words[3])
+    (st: SessionState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"stream_remove_source")) -> SessionState:
+        return cmd_stream_toggle_source(st, words[1], true)
+    (st: SessionState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"stream_restore_source")) -> SessionState:
+        return cmd_stream_toggle_source(st, words[1], false)
+    (st: SessionState, words: [bytes]) where ((len(words) == 3) and (words[0] == b"stream_probe_source")) -> SessionState:
+        return cmd_stream_probe_source(st, words[1], words[2])
+    (st: SessionState, words: [bytes]) where ((len(words) == 4) and (words[0] == b"stream_probe_route")) -> SessionState:
+        return cmd_stream_probe_route(st, words[1], words[2], words[3])
+    (st: SessionState, words: [bytes]) where ((len(words) == 3) and (words[0] == b"stream_graph_page")) -> SessionState:
+        return cmd_stream_graph_page(st, words[1], words[2])
+    (st: SessionState, words: [bytes]) where ((len(words) == 4) and (words[0] == b"stream_source_page")) -> SessionState:
+        return cmd_stream_source_page(st, words[1], words[2], words[3])
+    (st: SessionState, words: [bytes]) where ((len(words) == 5) and (words[0] == b"stream_import_route")) -> SessionState:
+        return cmd_stream_import_route(st, words[1], words[2], words[3], words[4])
+    (st: SessionState, words: [bytes]) where ((len(words) == 7) and (words[0] == b"reset")) -> SessionState:
+        return cmd_reset(st, words)
+    (st: SessionState, words: [bytes]) where ((len(words) == 3) and (words[0] == b"marie_self_choose")) -> SessionState:
+        return cmd_marie_self_choose(st, words[1], words[2])
+    (st: SessionState, words: [bytes]) where ((len(words) == 4) and (words[0] == b"marie_observe")) -> SessionState:
+        return cmd_marie_observe(st, words[1], words[2], words[3])
+    (st: SessionState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"ttt_partner_move")) -> SessionState:
+        return cmd_ttt_partner_move(st, words[1])
+    (st: SessionState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"stage_self_act")) -> SessionState:
+        return cmd_stage_self_act(st, words[1])
+    (st: SessionState, words: [bytes]) where ((len(words) == 4) and (words[0] == b"scene_observe")) -> SessionState:
+        return cmd_scene_observe(st, words[1], words[2], words[3])
+    (st: SessionState, words: [bytes]) where ((len(words) == 3) and (words[0] == b"phrase_teach")) -> SessionState:
+        return cmd_phrase_teach(st, words[1], words[2])
+    (st: SessionState, words: [bytes]) where ((len(words) == 3) and (words[0] == b"phrase_speak")) -> SessionState:
+        return cmd_phrase_speak(st, words[1], words[2])
+    (st: SessionState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"board_frame")) -> SessionState:
+        return cmd_board_frame(st, words[1])
+    (st: SessionState, words: [bytes]) where ((len(words) == 3) and (words[0] == b"board_rank")) -> SessionState:
+        return cmd_board_rank(st, words[1], words[2])
+    (st: SessionState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"board_caption")) -> SessionState:
+        return cmd_board_caption(st, words[1])
+    (st: SessionState, words: [bytes]) where ((len(words) == 3) and (words[0] == b"board_watch")) -> SessionState:
+        return cmd_board_watch(st, words[1], words[2])
+    (st: SessionState, words: [bytes]) where ((len(words) == 2) and (words[0] == b"board_choose")) -> SessionState:
+        return cmd_board_choose(st, words[1])
+    (st: SessionState, _: [bytes]) -> SessionState:
+        return reply_err(st)
+
+dec handle_read_status:
+    (0t, st: SessionState, _: bytes) -> SessionState:
+        return SessionState(false, st.turns, st.self_id, st.cut, st.next_action_id, st.has_staged, st.staged_action_id, st.staged_locus, st.field, st.ttt, st.phrase, st.scene, st.moves, st.frame, st.stream)
+    (-1t, st: SessionState, _: bytes) -> SessionState:
+        return reply_err(st)
+    (_: t1, st: SessionState, raw: bytes) -> SessionState:
+        return dispatch_words(st, split_ascii_words(raw))
+
+dec step_session:
+    (st: SessionState) where not st.active -> SessionState:
+        return st
+    (st: SessionState) -> SessionState:
+        let (status, raw) = read_stream_line(b"/net/bus", 32768)
+        return handle_read_status(status, st, raw)
+
+dec main:
+    () -> int:
+        let accepted = accept_stream(b"/net/bus")
+        let init_st = init_session_state(accepted, 42, 6400, BIND_PROMPT_SCOPED, 0, true, 8)
+        let _fin = settle(init_st, 5000000, step_session)
+        return 0
