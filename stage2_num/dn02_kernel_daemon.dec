@@ -1,5 +1,5 @@
 # Self-Hosted Pure-`num` Universal DN02 OperativeNet Kernel Daemon (`stage2_num/dn02_kernel_daemon.dec`)
-# Compiled directly to a standalone static libc-free Linux x86-64 ELF64 binary by `aod-dec` `stage2`
+# Compiled directly to a standalone static libc-free Linux x86-64 ELF64 binary by canonical `rpoyau/aod` self-hosted `dec`
 # (ZERO Rust runtime, ZERO LLVM, ZERO lower numeric primitives; uses `aod::sys` framed streams + TCO + arena reclamation).
 
 use aod::sys:

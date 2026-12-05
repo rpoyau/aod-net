@@ -1,4 +1,4 @@
-"""NOT-SELF inverted-chirality (-1) rotor plant driven over DN02 by kernel/daemon.dec."""
+"""NOT-SELF inverted-chirality (-1) rotor plant driven over DN02 by stage2_num/dn02_kernel_daemon.dec."""
 
 import json
 

@@ -1,4 +1,4 @@
-"""NOT-SELF chiral rotor plant (+1 chirality) driven over DN02 by kernel/daemon.dec."""
+"""NOT-SELF chiral rotor plant (+1 chirality) driven over DN02 by stage2_num/dn02_kernel_daemon.dec."""
 
 from fractions import Fraction
 import json

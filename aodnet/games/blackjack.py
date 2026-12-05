@@ -1,4 +1,4 @@
-"""NOT-SELF bounded-capacity (21) threshold plant driven over DN02 by kernel/daemon.dec."""
+"""NOT-SELF bounded-capacity (21) threshold plant driven over DN02 by stage2_num/dn02_kernel_daemon.dec."""
 
 from fractions import Fraction
 import json

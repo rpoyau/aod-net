@@ -1,23 +1,41 @@
 # Verification suites
 
-Build the three native Pure-Wave `.dec` daemons (`kernel/daemon.dec`, `game/daemon.dec`, and `marie/daemon.dec`), then run the Node.js and Python verification suites. All runners use standard-library modules only.
+## Active Canonical Self-Hosted Pure-`num` `DN02` Suite (`stage2_num/dn02_kernel_daemon.dec`)
+
+Bootstrap the canonical pure-`num` self-hosted `dec` compiler from `rpoyau/aod` (`$AOD_ROOT/dec/src/dec.dec`), compile `stage2_num/dn02_kernel_daemon.dec` to a standalone static libc-free Linux `x86_64` `ELF64` binary, and run the pure-stdlib `pytest` suites:
 
 ```sh
-./net-host/build-kernel.sh "$AOD_DEC" /tmp/aod-kernel
-./net-host/build.sh "$AOD_DEC" /tmp/aod-net tic-tac-toe
-./net-host/build-marie.sh "$AOD_DEC" /tmp/aod-marie
-
-node tests/duonic-motors.mjs "$AOD_DEC/target/release/aodc" "$AOD_DEC/stdlib"
-node tests/run-series.mjs /tmp/aod-net game/net.dec "$AOD_DEC/stdlib" /tmp/aod-series-results
-node tests/marie-series.mjs /tmp/aod-marie marie/net.dec "$AOD_DEC/stdlib" marie/fixtures/patterns.json /tmp/aod-marie-series
-node tests/marie-doors.mjs /tmp/aod-marie marie/gate.dec "$AOD_DEC/stdlib" /tmp/aod-marie-doors
-node tests/marie-touches.mjs /tmp/aod-marie marie/net.dec "$AOD_DEC/stdlib" /tmp/aod-marie-touches
-AOD_KERNEL_BIN=/tmp/aod-kernel PYTHONPATH=. python3 -B -m unittest discover -s tests -p test_packed.py -v
+"$AOD_ROOT/dec/bootstrap.sh" /tmp/dec-seed-linux-x86_64 "$AOD_ROOT/_build/bin/dec"
+AOD_DEC_BIN="$AOD_ROOT/_build/bin/dec" ./stage2_num/build_stage2.sh "$AOD_ROOT" target/stage2_dn02_kernel
+AOD_ROOT="$AOD_ROOT" AOD_DEC_BIN="$AOD_ROOT/_build/bin/dec" AOD_KERNEL_BIN="$PWD/target/stage2_dn02_kernel" \
+  PYTHONPATH="$PWD" pytest -v tests/test_packed.py tests/test_stage2_af_unix.py tests/test_tiers_and_teacher.py
 ```
 
-### Universal `OperativeNet` and `DN02` multi-plant TCP bus (`tests/duonic-motors.mjs`)
+### Exact Trit-Boxed and `DN02` Python codecs & 6 `NOT-SELF` plants (`tests/test_packed.py`, `tests/test_stage2_af_unix.py`)
 
-1. Runs `aodc fmt --check` and `aodc audit-dec --json` (`6/6` ontological hooks) across all 32 `.dec` files in `kernel/`, `lcx/`, `boards/`, `game/`, `marie/`, `plants/`, and `session.dec`.
+`aodnet/packed.py` encodes 2-bit balanced trit streams, 8-byte 32-lane Trit-Boxed integers, canonical `[num][11][den]` compact/spilled exact ratios (rejecting IEEE-754 floats at the boundary), and `DN02` init/boundary/motor binary frames. `tests/test_packed.py` verifies all 19,683 3 × 3 boards, exact ratio boundaries, malformed-lane rejections, and all six `aodnet.games.*` Python `NOT-SELF` plants coupled to `stage2_num/dn02_kernel_daemon.dec` via `aodnet.bus.OperativeBusSession`. `tests/test_stage2_af_unix.py` verifies static libc-free `ELF64` isolation (`ldd`), canonical `dec_fmt check` + `dec_audit ... strict_num` (`6/6` hooks), [COMPATIBILITY.json](../COMPATIBILITY.json) `stage2_selfhost_num` bootstrap/source digest parity, and live framed `AF_UNIX` socket execution.
+
+---
+
+## Historical Pre-Split v4/v5 Verification Record (`rpoyau/aod-dec` `v4/net-duonic-io`)
+
+The runners below document the preserved pre-split `aodc` v4/v5 qualification suites recorded in the historical sections of [COMPATIBILITY.json](../COMPATIBILITY.json):
+
+```sh
+./net-host/build-kernel.sh "$AOD_DEC_V4" /tmp/aod-v4-kernel
+./net-host/build.sh "$AOD_DEC_V4" /tmp/aod-net tic-tac-toe
+./net-host/build-marie.sh "$AOD_DEC_V4" /tmp/aod-marie
+
+node tests/duonic-motors.mjs "$AOD_DEC_V4/target/release/aodc" "$AOD_DEC_V4/stdlib"
+node tests/run-series.mjs /tmp/aod-net game/net.dec "$AOD_DEC_V4/stdlib" /tmp/aod-series-results
+node tests/marie-series.mjs /tmp/aod-marie marie/net.dec "$AOD_DEC_V4/stdlib" marie/fixtures/patterns.json /tmp/aod-marie-series
+node tests/marie-doors.mjs /tmp/aod-marie marie/gate.dec "$AOD_DEC_V4/stdlib" /tmp/aod-marie-doors
+node tests/marie-touches.mjs /tmp/aod-marie marie/net.dec "$AOD_DEC_V4/stdlib" /tmp/aod-marie-touches
+```
+
+### Legacy `v4` `OperativeNet` and `DN02` multi-plant TCP bus (`tests/duonic-motors.mjs`)
+
+1. Runs `aodc fmt --check` and `aodc audit-dec --json` (`6/6` ontological hooks) across all 32 historical `.dec` files in `kernel/`, `lcx/`, `boards/`, `game/`, `marie/`, `plants/`, and `session.dec`.
 2. Verifies exact 4-mode output parity (`aodc run` VM, serialized IR `aodc compile` → `aodc exec`, `aodc jit -O2`, and standalone container-sandboxed `aodc build -O2` ELF) across all five `NOT-SELF` plants (`plants/bounce.dec`, `plants/ballistic.dec`, `plants/chiral_rotor.dec`, `plants/threshold.dec`, `plants/maze.dec`) plus `lcx/transfer.dec`, `lcx/phrase_smoke.dec`, `lcx/stream_smoke.dec`, `boards/smoke_watch.dec`, `game/routed_smoke.dec`, `kernel/unified_smoke.dec`, and `kernel/sadar_chain_trace.dec`.
 3. Spawns `kernel/daemon.dec` (`--mount tcp-listen:127.0.0.1:0:/net/bus`) across `run`, `jit -O2`, and `aot -O2`, and connects `plants/bus_multi_plant.dec` over loopback TCP to drive both Ballistic Aim (`9/9` late hits) and Corridor Maze (`7/7` optimal exits) on the same unmodified daemon binary.
 
@@ -53,10 +71,6 @@ Each legacy `status` row stores 74 integers (zero-based offsets):
 | 47–55 | Isolated pulse returns |
 | 56–64 | Joint returns |
 | 65–73 | Per-contact sums since the session began |
-
-### Exact Trit-Boxed and `DN02` Python codecs (`tests/test_packed.py`)
-
-`aodnet/packed.py` encodes 2-bit balanced trit streams, 8-byte 32-lane Trit-Boxed integers, canonical `[num][11][den]` compact/spilled exact ratios (rejecting IEEE-754 floats at the boundary), and `DN02` init/boundary/motor binary frames. `tests/test_packed.py` verifies all 19,683 3 × 3 boards, exact ratio boundaries, malformed-lane rejections, and all six `aodnet.games.*` Python `NOT-SELF` plants driving `kernel/daemon.dec` over live `DN02` streams.
 
 ### Language Cortex (`LCX`) speech grounding (`tests/speech-grounding.mjs`)
 

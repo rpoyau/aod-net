@@ -1,4 +1,4 @@
-"""Pure-stdlib DN02 transport client to the universal Pure-Wave kernel/daemon.dec."""
+"""Pure-stdlib DN02 transport client to stage2_num/dn02_kernel_daemon.dec."""
 
 import os
 from pathlib import Path
@@ -124,7 +124,7 @@ class OperativeBusSession:
         )
         reply = unpack_dn02_motor(self._recv_frame())
         if not reply["status_ok"]:
-            raise RuntimeError("kernel/daemon.dec rejected DN02 init spec")
+            raise RuntimeError("stage2_num/dn02_kernel_daemon.dec rejected DN02 init spec")
         return reply
 
     def step(self, pulses, admissible, action_echo_id=0, return_traversals=0, outer_close=0):
@@ -139,7 +139,7 @@ class OperativeBusSession:
         )
         reply = unpack_dn02_motor(self._recv_frame())
         if not reply["status_ok"]:
-            raise RuntimeError("kernel/daemon.dec rejected DN02 boundary frame")
+            raise RuntimeError("stage2_num/dn02_kernel_daemon.dec rejected DN02 boundary frame")
         return reply
 
     def shutdown_server(self):

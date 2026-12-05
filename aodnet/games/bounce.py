@@ -1,4 +1,4 @@
-"""NOT-SELF 2D court & ball plant driven over DN02 by universal kernel/daemon.dec."""
+"""NOT-SELF 2D court & ball plant driven over DN02 by stage2_num/dn02_kernel_daemon.dec."""
 
 from fractions import Fraction
 import json

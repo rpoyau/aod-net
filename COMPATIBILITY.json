@@ -113,8 +113,8 @@
     "status": "PASS",
     "aod_repository": "https://github.com/rpoyau/aod",
     "aod_branch": "feat/aod-dec-selfhost-reference-engine",
-    "aod_commit": "94e279012123eb1fd2f4cb6f239f863988cd1109",
-    "aod_tree": "560521dc7745cb9f07d8abe630b35587fe1ca01a",
+    "aod_commit": "ca1ba4bbe93942d7d0e4718abd57681b6146b2cb",
+    "aod_tree": "bf90eff00d97337445cdd827359b3681f1f7a1fc",
     "compiler_source": "dec/src/dec.dec",
     "compiler_source_sha256": "0d5b02dd0789e1f054f3025d0a04cf379794958f83908e404432f41e5ed59ba0",
     "bootstrap_manifest": "dec/BOOTSTRAP_SEED.json",
@@ -136,7 +136,7 @@
     "stage2_bytes": 402619,
     "rust_runtime_dependency": "NONE (frozen stage0_bootstrap emits cold-start seed outside aod; aod/dec/bootstrap.sh verifies stage2 == stage3; compiled kernel is static libc-free ELF64)",
     "dn02_kernel_source": "stage2_num/dn02_kernel_daemon.dec",
-    "dn02_kernel_sha256": "d5517dd6b091df92d93b806f7c7dcba84f7867eb1158eaeecaae5c5609af2d5e",
+    "dn02_kernel_sha256": "008b7ccd090a7779137f4887a11a2553d0b9f13dfd64c70fb2c319af9b901dd9",
     "transports_verified": ["/net/bus (stdio framed DN02)", "AF_UNIX (framed DN02)"],
     "six_python_plants_verified": ["bounce", "ballistic", "blackjack", "maze_nav", "rotation", "rotation_id"]
   }

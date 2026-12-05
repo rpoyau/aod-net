@@ -1,4 +1,4 @@
-"""NOT-SELF Python plant environments coupled over DN02 to universal kernel/daemon.dec."""
+"""NOT-SELF Python plant environments coupled over DN02 to stage2_num/dn02_kernel_daemon.dec."""
 
 from ..bus import OperativeBusSession
 
