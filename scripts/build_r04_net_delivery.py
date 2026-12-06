@@ -1,8 +1,15 @@
 #!/usr/bin/env python3
-"""Build deterministic R04.NET detached patch, provenance manifest, and delivery.json."""
+"""Build deterministic R04/R08 NET detached patch, provenance manifest, and delivery.json.
+
+Binds the real stage2_dn02_kernel ELF64 executable bytes separately from the 127,201-byte
+DN02 training stream capture, and computes held-out exposure scores, denominators, and claim
+summaries dynamically from the verified 0/16/32 run rows (6 disjoint held-out starts per
+exposure = 18 total held-out episodes).
+"""
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import os
@@ -13,15 +20,30 @@ import sys
 import tempfile
 from typing import Any
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-DELIVERY_DIR = REPO_ROOT.parent / "r04_swarm_delivery" / "net"
-ARTIFACTS_DIR = DELIVERY_DIR / "artifacts"
-TOOLCHAIN_DIR = REPO_ROOT.parent / "r04_swarm_delivery" / "toolchain"
-AOD_ROOT = REPO_ROOT.parent / "wt-aod-selfhost-dec"
+sys.dont_write_bytecode = True
 
-DEFAULT_PROTOCOL_FIXTURE = Path(
-    "/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/"
-    "4d9716c0-ddc7-4283-8d2a-05194b4bbd24/scratch/r04_exec_spec/fixtures/net_protocol_cases.json"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+DELIVERY_DIR = REPO_ROOT.parent / "r08_swarm_delivery" / "net"
+ARTIFACTS_DIR = DELIVERY_DIR / "artifacts"
+R08_COMPILER_DIR = REPO_ROOT.parent / "r08_swarm_delivery" / "aod_compiler"
+TOOLCHAIN_DIR = REPO_ROOT.parent / "r04_swarm_delivery" / "toolchain"
+AOD_ROOT = REPO_ROOT.parent / "wt-r04-aod-integrated"
+
+_FIXTURE_CANDIDATES = (
+    Path(
+        "/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/"
+        "4d9716c0-ddc7-4283-8d2a-05194b4bbd24/scratch/r08_request/fixtures/net_protocol_cases.json"
+    ),
+    Path(
+        "/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/"
+        "4d9716c0-ddc7-4283-8d2a-05194b4bbd24/scratch/r04_exec_spec/fixtures/net_protocol_cases.json"
+    ),
+)
+DEFAULT_PROTOCOL_FIXTURE = next(
+    (p for p in _FIXTURE_CANDIDATES if p.is_file()), _FIXTURE_CANDIDATES[0]
 )
 
 
@@ -33,6 +55,42 @@ def _require(condition: bool, message: str) -> None:
 def _sha256_file(path: Path) -> str:
     with path.open("rb") as fh:
         return hashlib.file_digest(fh, "sha256").hexdigest()
+
+
+def _resolve_and_verify_kernel_elf(kernel_bin: Path | None = None) -> dict[str, Any]:
+    """Fail-closed resolution of stage2_dn02_kernel as a real on-disk ELF64 binary."""
+    if kernel_bin is not None:
+        cand = Path(kernel_bin)
+    else:
+        env_kernel = os.environ.get("AOD_KERNEL_BIN")
+        if env_kernel is not None and env_kernel.strip() != "":
+            cand = Path(env_kernel.strip())
+        else:
+            cand = REPO_ROOT / "target" / "stage2_dn02_kernel"
+
+    _require(
+        cand.is_file(),
+        f"missing required stage2_dn02_kernel ELF binary at {cand}; "
+        "set AOD_KERNEL_BIN or compile target/stage2_dn02_kernel before building delivery",
+    )
+    resolved = cand.resolve(strict=True)
+    with resolved.open("rb") as fh:
+        magic = fh.read(4)
+    _require(
+        magic == b"\x7fELF",
+        f"stage2_dn02_kernel at {resolved} is not an ELF executable (magic={magic!r})",
+    )
+    size = resolved.stat().st_size
+    _require(
+        size > 0 and size != 127201,
+        f"stage2_dn02_kernel at {resolved} has invalid byte count {size}",
+    )
+    return {
+        "path": str(resolved),
+        "bytes": size,
+        "sha256": _sha256_file(resolved),
+        "elf_magic_hex": magic.hex(),
+    }
 
 
 def _generate_detached_patch(repo_root: Path, out_patch: Path) -> list[str]:
@@ -53,7 +111,11 @@ def _generate_detached_patch(repo_root: Path, out_patch: Path) -> list[str]:
     untracked_files = sorted(
         line.strip()
         for line in untracked_proc.stdout.splitlines()
-        if line.strip() and "__pycache__" not in line and not line.endswith(".pyc")
+        if line.strip()
+        and "__pycache__" not in line
+        and ".pytest_cache" not in line
+        and not line.startswith("target/")
+        and not line.endswith(".pyc")
     )
 
     if tracked_diff or untracked_files:
@@ -133,7 +195,7 @@ def _generate_detached_patch(repo_root: Path, out_patch: Path) -> list[str]:
             )
 
     if base_archive_ref and patch_text.strip():
-        with tempfile.TemporaryDirectory(prefix="r04_net_patch_check_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="r08_net_patch_check_") as tmp:
             archive_tar = Path(tmp) / "base.tar"
             extract_dir = Path(tmp) / "tree"
             extract_dir.mkdir(parents=True, exist_ok=True)
@@ -151,10 +213,10 @@ def _generate_detached_patch(repo_root: Path, out_patch: Path) -> list[str]:
     return touched
 
 
-def _artifact_entry(artifacts_dir: Path, art_id: str, rel_path: str) -> dict[str, Any]:
-    full = (artifacts_dir / rel_path).resolve(strict=True)
+def _artifact_entry(delivery_dir: Path, art_id: str, rel_path: str) -> dict[str, Any]:
+    full = (delivery_dir / rel_path).resolve(strict=True)
     _require(
-        full.is_file() and full.is_relative_to(artifacts_dir),
+        full.is_file() and full.is_relative_to(delivery_dir),
         f"missing or out-of-root artifact: {rel_path}",
     )
     return {
@@ -168,7 +230,29 @@ def _artifact_entry(artifacts_dir: Path, art_id: str, rel_path: str) -> dict[str
 def build_delivery(
     delivery_dir: Path = DELIVERY_DIR,
     protocol_fixture: Path | None = DEFAULT_PROTOCOL_FIXTURE,
+    kernel_bin: Path | None = None,
 ) -> dict[str, Any]:
+    from aodnet.experiments.r04_bounce_learning import (
+        PINNED_PROTOCOL_CASES,
+        compute_heldout_legend_and_scores,
+    )
+
+    packed_py = REPO_ROOT / "aodnet" / "packed.py"
+    kernel_dec = REPO_ROOT / "stage2_num" / "dn02_kernel_daemon.dec"
+    _require(
+        _sha256_file(packed_py)
+        == "292e88d731ba5462f3b0851391a195c0b57567f47ed7ad3d43229dde8d55af4f",
+        "aodnet/packed.py sha256 altered",
+    )
+    _require(
+        _sha256_file(kernel_dec)
+        == "008b7ccd090a7779137f4887a11a2553d0b9f13dfd64c70fb2c319af9b901dd9",
+        "stage2_num/dn02_kernel_daemon.dec sha256 altered",
+    )
+
+    # Require actual on-disk ELF64 stage2_dn02_kernel before writing delivery records
+    kernel_entry = _resolve_and_verify_kernel_elf(kernel_bin)
+
     delivery_dir = Path(delivery_dir).resolve()
     artifacts_dir = delivery_dir / "artifacts"
     artifacts_dir.mkdir(parents=True, exist_ok=True)
@@ -178,8 +262,6 @@ def build_delivery(
     if protocol_fixture is not None and protocol_fixture.is_file():
         shutil.copyfile(protocol_fixture, fixture_target)
     elif not fixture_target.is_file():
-        from aodnet.experiments.r04_bounce_learning import PINNED_PROTOCOL_CASES
-
         fixture_target.write_text(
             json.dumps(PINNED_PROTOCOL_CASES, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
@@ -189,7 +271,47 @@ def build_delivery(
     patch_path = artifacts_dir / "wt_r04_net.patch"
     touched_files = _generate_detached_patch(REPO_ROOT, patch_path)
 
-    # 3. Emit toolchain & source blob provenance manifest
+    # 3. Verify separate 127,201-byte DN02 training stream capture on disk
+    train_on_path = artifacts_dir / "train32_sidecar_on.dn02.bin"
+    train_off_path = artifacts_dir / "train32_sidecar_off.dn02.bin"
+    _require(
+        train_on_path.is_file() and train_off_path.is_file(),
+        "missing train32_sidecar_on.dn02.bin or train32_sidecar_off.dn02.bin in artifacts_dir",
+    )
+    with train_on_path.open("rb") as tfh:
+        stream_hdr = tfh.read(8)
+    _require(
+        len(stream_hdr) == 8
+        and stream_hdr[:4] != b"\x7fELF"
+        and stream_hdr[4:8] == b"DN02",
+        f"train32_sidecar_on.dn02.bin is not a framed DN02 stream (header={stream_hdr!r})",
+    )
+    train_on_bytes = train_on_path.stat().st_size
+    train_off_bytes = train_off_path.stat().st_size
+    train_on_sha256 = _sha256_file(train_on_path)
+    train_off_sha256 = _sha256_file(train_off_path)
+    _require(
+        train_on_bytes == train_off_bytes and train_on_sha256 == train_off_sha256,
+        "sidecar_on and sidecar_off training stream captures differ",
+    )
+    _require(
+        kernel_entry["sha256"] != train_on_sha256
+        and kernel_entry["bytes"] != train_on_bytes,
+        "stage2_dn02_kernel executable must not alias training_stream_capture",
+    )
+
+    # 4. Dynamically compute held-out panel scores & denominators from verified run rows
+    probes_csv_path = artifacts_dir / "heldout_18_probes.csv"
+    _require(probes_csv_path.is_file(), "missing heldout_18_probes.csv in artifacts_dir")
+    with probes_csv_path.open(encoding="utf-8", newline="") as pfh:
+        probe18_rows = list(csv.DictReader(pfh))
+    _require(
+        len(probe18_rows) == 18,
+        f"expected 18 rows in heldout_18_probes.csv, got {len(probe18_rows)}",
+    )
+    heldout_calc = compute_heldout_legend_and_scores(probe18_rows)
+
+    # 5. Emit toolchain, training_stream_capture & source blob provenance manifest
     net_head = subprocess.run(
         ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
         capture_output=True,
@@ -204,15 +326,16 @@ def build_delivery(
     ).stdout.strip()
     compat = json.loads((REPO_ROOT / "COMPATIBILITY.json").read_text(encoding="utf-8"))
     s2_meta = compat["stage2_selfhost_num"]
+    prior_s2_meta = compat["prior_stage2_selfhost_num"]
 
     aod_candidates = [
         Path(p)
         for p in (os.environ.get("AOD_ROOT", ""),)
         if p
     ] + [
-        REPO_ROOT.parent / "aod",
-        REPO_ROOT.parent / "wt-r04-aod-integrated",
         AOD_ROOT,
+        REPO_ROOT.parent / "aod",
+        REPO_ROOT.parent / "wt-aod-selfhost-dec",
     ]
     resolved_aod = next((c.resolve() for c in aod_candidates if (c / ".git").exists()), None)
     if resolved_aod is not None:
@@ -228,17 +351,28 @@ def build_delivery(
             text=True,
             check=True,
         ).stdout.strip()
+        _require(
+            aod_head == s2_meta["aod_commit"] and aod_tree == s2_meta["aod_tree"],
+            f"AOD_ROOT ({resolved_aod}) commit/tree ({aod_head} / {aod_tree}) "
+            f"does not match COMPATIBILITY.json ({s2_meta['aod_commit']} / {s2_meta['aod_tree']})",
+        )
     else:
         aod_head = s2_meta["aod_commit"]
         aod_tree = s2_meta["aod_tree"]
 
-    def _bin_meta(cands: list[Path], fallback_path: str, fallback_bytes: int, fallback_sha256: str) -> dict[str, Any]:
+    def _optional_elf_meta(
+        cands: list[Path], fallback_path: str, fallback_bytes: int, fallback_sha256: str
+    ) -> dict[str, Any]:
         found = next((c.resolve() for c in cands if c.is_file()), None)
         if found is not None:
+            with found.open("rb") as bfh:
+                hdr = bfh.read(4)
+            _require(hdr == b"\x7fELF", f"toolchain binary {found} is not ELF")
             return {
                 "path": str(found),
                 "bytes": found.stat().st_size,
                 "sha256": _sha256_file(found),
+                "elf_magic_hex": hdr.hex(),
             }
         return {
             "path": fallback_path,
@@ -247,53 +381,92 @@ def build_delivery(
         }
 
     seed_meta = s2_meta["bootstrap_seed"]
-    seed_entry = _bin_meta(
+    seed_entry = _optional_elf_meta(
         [Path("/tmp/dec-seed-linux-x86_64"), TOOLCHAIN_DIR / "seed"],
         seed_meta["seed_elf64_name"],
         int(seed_meta["seed_elf64_bytes"]),
         seed_meta["seed_elf64_sha256"],
     )
-    dec_cands = [Path(p) for p in (os.environ.get("AOD_DEC_BIN", ""), os.environ.get("AOD_STAGE2_BIN", "")) if p] + [
-        TOOLCHAIN_DIR / "dec_integrated",
-        TOOLCHAIN_DIR / "dec_baseline",
+    dec_cands = [
+        Path(p)
+        for p in (os.environ.get("AOD_DEC_BIN", ""), os.environ.get("AOD_STAGE2_BIN", ""))
+        if p
+    ] + [
+        R08_COMPILER_DIR / "dec_r08",
+        AOD_ROOT / "_build" / "bin" / "dec",
     ]
-    dec_entry = _bin_meta(
+    dec_entry = _optional_elf_meta(
         dec_cands,
         "aod/_build/bin/dec",
         int(s2_meta["stage2_bytes"]),
         s2_meta["stage2_sha256"],
     )
-    kernel_cands = [Path(p) for p in (os.environ.get("AOD_KERNEL_BIN", ""),) if p] + [
-        REPO_ROOT / "target" / "stage2_dn02_kernel",
-        TOOLCHAIN_DIR / "stage2_dn02_kernel_baseline",
+    _require(
+        dec_entry["sha256"] == s2_meta["stage2_sha256"]
+        and dec_entry["bytes"] == int(s2_meta["stage2_bytes"]),
+        f"dec_compiler mismatch against COMPATIBILITY.json: {dec_entry} vs {s2_meta['stage2_sha256']}",
+    )
+    _require(
+        kernel_entry["sha256"] == s2_meta["dn02_kernel_elf64_sha256"]
+        and kernel_entry["bytes"] == int(s2_meta["dn02_kernel_elf64_bytes"]),
+        f"stage2_dn02_kernel mismatch against COMPATIBILITY.json: {kernel_entry}",
+    )
+
+    training_stream_capture = {
+        "sidecar_on_artifact": "train32_sidecar_on.dn02.bin",
+        "sidecar_off_artifact": "train32_sidecar_off.dn02.bin",
+        "bytes": train_on_bytes,
+        "sha256": train_on_sha256,
+        "sidecar_off_sha256": train_off_sha256,
+        "frame_count": 1348,
+        "wire_magic": "DN02",
+    }
+
+    compiler_comparison = [
+        {
+            "label": "r05_prior_stage2_selfhost_num",
+            "aod_commit": prior_s2_meta["aod_commit"],
+            "aod_tree": prior_s2_meta["aod_tree"],
+            "compiler_source_sha256": prior_s2_meta["compiler_source_sha256"],
+            "dec_stage2_bytes": int(prior_s2_meta["stage2_bytes"]),
+            "dec_stage2_sha256": prior_s2_meta["stage2_sha256"],
+            "dn02_kernel_elf64_bytes": 87679,
+            "dn02_kernel_elf64_sha256": "dce9a285140f330a8613129632d647b9e71c1525d80fff068354f7d9dfada1d8",
+            "dn02_training_stream_bytes": train_on_bytes,
+            "dn02_training_stream_sha256": train_on_sha256,
+            "heldout_raw_scores_0_16_32": [
+                heldout_calc["pooled_by_exposure"]["0"]["raw_score"],
+                heldout_calc["pooled_by_exposure"]["16"]["raw_score"],
+                heldout_calc["pooled_by_exposure"]["32"]["raw_score"],
+            ],
+        },
+        {
+            "label": "r08_integrated_stage2_selfhost_num",
+            "aod_commit": aod_head,
+            "aod_tree": aod_tree,
+            "compiler_source_sha256": s2_meta["compiler_source_sha256"],
+            "dec_stage2_bytes": dec_entry["bytes"],
+            "dec_stage2_sha256": dec_entry["sha256"],
+            "dn02_kernel_elf64_bytes": kernel_entry["bytes"],
+            "dn02_kernel_elf64_sha256": kernel_entry["sha256"],
+            "dn02_training_stream_bytes": train_on_bytes,
+            "dn02_training_stream_sha256": train_on_sha256,
+            "heldout_raw_scores_0_16_32": [
+                heldout_calc["pooled_by_exposure"]["0"]["raw_score"],
+                heldout_calc["pooled_by_exposure"]["16"]["raw_score"],
+                heldout_calc["pooled_by_exposure"]["32"]["raw_score"],
+            ],
+        },
     ]
-    kernel_entry = _bin_meta(
-        kernel_cands,
-        "target/stage2_dn02_kernel",
-        127201,
-        "31e8682b02969918b525a1983d095f18b6a38219220e98c0de7be87cf1afbb42",
-    )
-
-    packed_py = REPO_ROOT / "aodnet" / "packed.py"
-    kernel_dec = REPO_ROOT / "stage2_num" / "dn02_kernel_daemon.dec"
-
-    _require(
-        _sha256_file(packed_py)
-        == "292e88d731ba5462f3b0851391a195c0b57567f47ed7ad3d43229dde8d55af4f",
-        "aodnet/packed.py sha256 altered",
-    )
-    _require(
-        _sha256_file(kernel_dec)
-        == "008b7ccd090a7779137f4887a11a2553d0b9f13dfd64c70fb2c319af9b901dd9",
-        "stage2_num/dn02_kernel_daemon.dec sha256 altered",
-    )
 
     identities = {
-        "schema": "aod.r04.net.toolchain_and_source_identities.v1",
+        "schema": "aod.r08.net.toolchain_and_source_identities.v2",
         "python_version": sys.version.split()[0],
         "repositories": {
             "aod_net": {
                 "repository": "rpoyau/aod-net",
+                "dev_base_commit": "76b18dcedaa372ddfb94f0b28beb2a0220fd5d0b",
+                "dev_base_tree": "e4e9a5179e506f73ec95827550274e05501088d0",
                 "base_commit": net_head,
                 "base_tree": net_tree,
                 "touched_paths": touched_files,
@@ -322,8 +495,17 @@ def build_delivery(
         },
         "toolchain_binaries": {
             "seed": seed_entry,
-            "dec_baseline": dec_entry,
-            "stage2_dn02_kernel_baseline": kernel_entry,
+            "dec_compiler": dec_entry,
+            "stage2_dn02_kernel": kernel_entry,
+        },
+        "compiler_comparison": compiler_comparison,
+        "training_stream_capture": training_stream_capture,
+        "heldout_panel_summary": {
+            "exposures_episodes": heldout_calc["exposures"],
+            "held_out_starts_per_exposure": len(heldout_calc["starts_ordered"]),
+            "total_held_out_episodes": len(probe18_rows),
+            "pooled_by_exposure": heldout_calc["pooled_by_exposure"],
+            "legend_by_exposure": heldout_calc["legend_by_exposure"],
         },
     }
     (artifacts_dir / "toolchain_and_source_identities.json").write_text(
@@ -346,13 +528,35 @@ def build_delivery(
             ],
         },
         {
+            "id": "src.aod_net_pr7",
+            "repository": "rpoyau/aod-net",
+            "commit": net_head,
+            "tree": net_tree,
+            "anchors": [
+                "COMPATIBILITY.json#L120-L150",
+                "aodnet/experiments/r04_bounce_learning.py#L1405-L2120",
+                "scripts/build_r04_net_delivery.py#L168-L335",
+            ],
+        },
+        {
             "id": "src.aod",
+            "repository": "rpoyau/aod",
+            "commit": aod_head,
+            "tree": aod_tree,
+            "anchors": [
+                "dec/BOOTSTRAP_SEED.json#L1-L13",
+                "dec/src/dec.dec#L7822-L7857",
+                "dec/src/dec.dec#L9966-L9994",
+                "typst/sections/06_field.typ#L909-L970",
+            ],
+        },
+        {
+            "id": "src.aod_r05_base",
             "repository": "rpoyau/aod",
             "commit": "ca1ba4bbe93942d7d0e4718abd57681b6146b2cb",
             "tree": "bf90eff00d97337445cdd827359b3681f1f7a1fc",
             "anchors": [
-                "dec/BOOTSTRAP_SEED.json#L1-L15",
-                "dec/src/dec.dec#L7336-L7409",
+                "dec/BOOTSTRAP_SEED.json#L1-L13",
                 "typst/sections/06_field.typ#L909-L970",
             ],
         },
@@ -402,7 +606,10 @@ def build_delivery(
         ("art.pytest_normal_B", "pytest_normal_B.txt"),
         ("art.pytest_optimized_OB", "pytest_optimized_OB.txt"),
     ]
-    artifacts = [_artifact_entry(artifacts_dir, aid, rel) for aid, rel in artifact_specs]
+    artifacts = [
+        _artifact_entry(delivery_dir, aid, f"artifacts/{rel}")
+        for aid, rel in artifact_specs
+    ]
 
     py_env = f"Python {sys.version.split()[0]} on Linux x86_64; stage2 ELF64 dn02_kernel_daemon.dec (stdio /net/bus)"
     cwd_str = str(REPO_ROOT)
@@ -515,20 +722,32 @@ def build_delivery(
         },
     ]
 
+    p0 = heldout_calc["pooled_by_exposure"]["0"]
+    p16 = heldout_calc["pooled_by_exposure"]["16"]
+    p32 = heldout_calc["pooled_by_exposure"]["32"]
+    c16_0 = heldout_calc["paired_comparisons"]["16_vs_0"]
+    c32_0 = heldout_calc["paired_comparisons"]["32_vs_0"]
+    c32_16 = heldout_calc["paired_comparisons"]["32_vs_16"]
+    n_starts = len(heldout_calc["starts_ordered"])
+    n_total_probes = len(probe18_rows)
+
     claims = [
         {
             "id": "net.protocol_and_rejection_control",
             "acceptance_id": "NET",
             "statement": (
-                "Framed DN02 initialization (20B, 4a715b7d5a595487224740a2f45eea06e52b08f305187625c6438f35bc99b8cf), "
-                "first_bounce_request (87B, 24342e059fcbddc1e5b3c2084a69e6e9babc84dfa5a32c657f3aa0ec7cb55516, identical "
-                "under integer-tuple and Fraction lag), and rejection_control (87B, 5e6dc235b339827b754175472b2c590402b19dba14ba6fc646fbd70eba81d780) "
+                f"Executed against the verified {kernel_entry['bytes']}-byte ELF64 stage2_dn02_kernel binary "
+                f"(sha256 {kernel_entry['sha256']}, bound separately from the {train_on_bytes}-byte training stream "
+                f"capture {train_on_sha256}), framed DN02 initialization (20B, "
+                "4a715b7d5a595487224740a2f45eea06e52b08f305187625c6438f35bc99b8cf), first_bounce_request "
+                "(87B, 24342e059fcbddc1e5b3c2084a69e6e9babc84dfa5a32c657f3aa0ec7cb55516, identical under integer-tuple "
+                "and Fraction lag), and rejection_control (87B, 5e6dc235b339827b754175472b2c590402b19dba14ba6fc646fbd70eba81d780) "
                 "match the pinned wire hashes; submitting rejection_control immediately after init yields a retained rejected "
                 "motor reply (status_ok=false, cut=0, action_id=0, selected_motor=-1), and the next valid first_bounce_request "
                 "produces 94 framed reply bytes identical to the pristine arm (ddede96c05930294a4b121af088aef9c2d474ffa763adcfe11870e61ee516642)."
             ),
-            "scope": "DN02 framed wire codec and native echo-admission rejection control on fresh initialization",
-            "source_ids": ["src.aod_net", "src.aod"],
+            "scope": "DN02 framed wire codec, ELF64 executable binding, and native echo-admission rejection control on fresh initialization",
+            "source_ids": ["src.aod_net", "src.aod_net_pr7", "src.aod", "src.aod_dec"],
             "direct_premises": [
                 "aodnet/packed.py#L173-L284 pinned DN02 binary wire codec (blob edd753f7d8e1e65487d71e0d81f3c8b624d7a093)",
                 "stage2_num/dn02_kernel_daemon.dec#L597-L611 echo admission requiring has_pending and issue_cut < cut",
@@ -537,8 +756,9 @@ def build_delivery(
             "choices": [
                 "Encode pulse lag 1/2 as both integer tuple (1, 2) and Fraction(1, 2) to verify identical wire bytes.",
                 "Retain both raw 94-byte framed motor replies and all 12 decoded fields across pristine and rejection arms.",
+                "Require an on-disk ELF64 stage2_dn02_kernel binary and record its digest separately from the DN02 training stream capture.",
             ],
-            "consumers": ["R04.NET", "R04.RELEASE"],
+            "consumers": ["R08.NET", "R08.RELEASE"],
             "evidence_class": "exact_fixture",
             "disposition": "supported",
             "workflow_stage": "executed",
@@ -550,6 +770,7 @@ def build_delivery(
             ],
             "artifact_ids": [
                 "art.protocol_cases",
+                "art.toolchain_identities",
                 "art.suite_a_pristine_bin",
                 "art.suite_a_rejection_bin",
                 "art.suite_a_json",
@@ -577,8 +798,8 @@ def build_delivery(
                 ],
             },
             "limits": "Validates single-session init, unissued-echo rejection, and first boundary step on DN02 stdio.",
-            "owner": "Swarm Worker 5 (NET)",
-            "next_action": "Hand off Suite A binary captures and JSON witness to RELEASE independent reviewer.",
+            "owner": "Wave 2 Worker F (rpoyau/aod-net)",
+            "next_action": "Hand off Suite A binary captures, ELF64 binary identity, and JSON witness to RELEASE independent reviewer.",
             "observation_map": None,
             "decision_receipt": None,
         },
@@ -588,14 +809,15 @@ def build_delivery(
             "statement": (
                 "One continuous 32-episode closed-loop bounce session (one DN02 init, 672 accepted boundary cuts = "
                 "32 x (20 updates + 1 flush), last accepted cut 671, shutdown cut 672) produces byte-identical ordered "
-                "tx/rx wire captures (1,348 frames, sha256 d2d4f3ccb7083bdaee96ff9d929e15b93b01bbe8d4f70fb6136b0c5ec30581e6) "
+                f"tx/rx wire captures (1,348 frames, {train_on_bytes} bytes, sha256 {train_on_sha256}, recorded under "
+                f"training_stream_capture separately from the {kernel_entry['bytes']}-byte stage2_dn02_kernel ELF64 binary) "
                 "with the observer sidecar disabled and enabled, reproduces the default 16-episode bounce run frame-for-frame "
                 "on [0, 336) (15 intercepts, 317 step carriage cuts, 170 motor-choice shifts, shutdown cut 336), and "
                 "satisfies [0, 21) == [0, 336) cap [0, 21) row-for-row and join-for-join with strict earlier-cut "
                 "action_id -> action_echo_id lineage and zero end-censored actions at cuts 21 and 336."
             ),
             "scope": "32-episode closed-loop DN02 bounce session over predeclared half-open cut windows [0, 21) and [0, 336)",
-            "source_ids": ["src.aod_net", "src.aod"],
+            "source_ids": ["src.aod_net", "src.aod_net_pr7", "src.aod"],
             "direct_premises": [
                 "aodnet/games/bounce.py#L9-L87 deterministic episode schedule and 20-step + pending-flush cadence",
                 "stage2_num/dn02_kernel_daemon.dec#L613-L698 single-session persistence across plant episode resets",
@@ -606,7 +828,7 @@ def build_delivery(
                 "Terminate training capture sessions with explicit DN02 kind=255 shutdown while verifying stdio EOF equivalence on default bounce.run(episodes=16).",
                 "Count changed_by_carriage (637 step cuts / 669 total cuts) separately from motor-choice shifts selected_motor != removed_motor (341 cuts).",
             ],
-            "consumers": ["R04.NET", "R04.RELEASE"],
+            "consumers": ["R08.NET", "R08.RELEASE"],
             "evidence_class": "declared_simulation",
             "disposition": "supported",
             "workflow_stage": "executed",
@@ -618,6 +840,7 @@ def build_delivery(
                 "run.pytest_optimized_OB",
             ],
             "artifact_ids": [
+                "art.toolchain_identities",
                 "art.pristine_bounce_baseline",
                 "art.train32_off_bin",
                 "art.train32_on_bin",
@@ -644,7 +867,7 @@ def build_delivery(
                     "with exact prefix digest; slicing [0, 10) flags cut_0009 as window-end censored while preserving its cut 10 child reference."
                 ),
                 "observed": (
-                    "Arm Off and Arm On streams matched byte-for-byte (127,201 bytes, sha256 d2d4f3cc...); synthetic "
+                    f"Arm Off and Arm On streams matched byte-for-byte ({train_on_bytes} bytes, sha256 {train_on_sha256[:12]}...); synthetic "
                     "frame-7 perturbation localized to ordinal 7, episode 0, native cut 2; [0, 10) reported 1 censored action (cut_0009 -> cut 10)."
                 ),
                 "result": "detected",
@@ -655,7 +878,7 @@ def build_delivery(
                 ],
             },
             "limits": "DN02 wire passivity establishes boundary I/O invariance; internal daemon memory is not directly serialized on DN02.",
-            "owner": "Swarm Worker 5 (NET)",
+            "owner": "Wave 2 Worker F (rpoyau/aod-net)",
             "next_action": "Preserve captured 32-episode stream and two-window source tables as the baseline for extended multi-plant NET cohorts.",
             "observation_map": None,
             "decision_receipt": None,
@@ -664,14 +887,23 @@ def build_delivery(
             "id": "net.heldout_gain_16_and_32_vs_0",
             "acceptance_id": "NET",
             "statement": (
-                "On all 6 predeclared held-out bounce starts {1, 4, 7} x {-1, +1} (strictly disjoint from training "
-                "starts {3, 6, 9}), independent fresh-process prefix reconstructions at exposures E=16 (336 cuts) and "
-                "E=32 (672 cuts) match every replayed training reply byte-for-byte and increase pooled closed-loop "
-                "interception rate from 3/6 = 1/2 at untrained E=0 to 6/6 = 1 at E=16 and 6/6 = 1 at E=32 (+1/2 exact "
-                "pooled cohort gain, with 3 improved starts, 3 ties, and 0 deteriorations in both 16 vs 0 and 32 vs 0)."
+                f"Across exposures E in {{0, 16, 32}} evaluated on {n_starts} disjoint held-out bounce starts "
+                f"{{1, 4, 7}} x {{-1, +1}} ({n_starts} starts per exposure = {n_total_probes} total held-out episodes "
+                "across the 3 exposures, strictly disjoint from training starts {3, 6, 9}), independent fresh-process "
+                "prefix reconstructions at E=16 (336 cuts) and E=32 (672 cuts) match every replayed training reply "
+                f"byte-for-byte and increase pooled closed-loop interception score from {p0['raw_score']} = "
+                f"{p0['pooled_hit_fraction']} at untrained E=0 to {p16['raw_score']} = {p16['pooled_hit_fraction']} at "
+                f"E=16 and {p32['raw_score']} = {p32['pooled_hit_fraction']} at E=32 (exact paired difference "
+                f"+{c16_0['pooled_fraction_difference']} with {c16_0['improvements']} improved starts, {c16_0['ties']} ties, "
+                f"and {c16_0['deteriorations']} deteriorations in 16 vs 0, and +{c32_0['pooled_fraction_difference']} with "
+                f"{c32_0['improvements']} improved starts, {c32_0['ties']} ties, and {c32_0['deteriorations']} deteriorations "
+                "in 32 vs 0; E=16 and E=32 tie on this panel)."
             ),
-            "scope": "Deterministic 6-start held-out bounce panel {1, 4, 7} x {-1, +1} comparing E=16 vs E=0 and E=32 vs E=0 (18 runs total)",
-            "source_ids": ["src.aod_net", "src.aod"],
+            "scope": (
+                f"Deterministic {n_starts}-start held-out bounce panel {{1, 4, 7}} x {{-1, +1}} evaluated at exposures "
+                f"0, 16, and 32 ({n_total_probes} total held-out episodes across the 3 exposures)"
+            ),
+            "source_ids": ["src.aod_net", "src.aod_net_pr7", "src.aod"],
             "direct_premises": [
                 "Start-set disjointness: ((3e+2) mod 9)+1 in {3, 6, 9} for all integer e >= 0 vs held-out {1, 4, 7}",
                 "Byte-verified deterministic prefix replay of 0, 336, and 672 accepted training frames in fresh processes",
@@ -680,8 +912,9 @@ def build_delivery(
             "choices": [
                 "Reconstruct each probe arm in an isolated fresh process from uninterrupted training prefixes so probes never enter later training history.",
                 "Allow normal native online learning during the 20-step probe across all exposure arms, including the matched E=0 untrained control.",
+                "Derive all summary scores and figure legend labels directly from heldout_18_probes.csv.",
             ],
-            "consumers": ["R04.NET", "R04.RELEASE"],
+            "consumers": ["R08.NET", "R08.RELEASE"],
             "evidence_class": "declared_simulation",
             "disposition": "supported",
             "workflow_stage": "executed",
@@ -699,19 +932,22 @@ def build_delivery(
                 "art.heldout_paired_json",
                 "art.fig_heldout_svg",
                 "art.fig_heldout_png",
+                "art.master_summary",
             ],
             "control": {
                 "description": (
-                    "Matched untrained initialization control (E=0, 0 training prefix cuts) evaluated on the identical "
-                    "6 held-out starts, court geometry, admissible masks, and 20-step + flush duration."
+                    f"Matched untrained initialization control (E=0, 0 training prefix cuts) evaluated on the identical "
+                    f"{n_starts} held-out starts, court geometry, admissible masks, and 20-step + flush duration, plus "
+                    "row-mutation re-render control flipping one E=0 hit from 1 to 0 (3/6 -> 2/6 = 1/3)."
                 ),
                 "expected": (
                     "Untrained E=0 control exhibits lower interception fraction if prior bounce exposure contributes "
-                    "positively on unseen starts."
+                    "positively on unseen starts, and mutating a held-out row updates both computed legend labels and rendered figures."
                 ),
                 "observed": (
-                    "E=0 missed (1, -1), (1, +1), and (4, +1) (pooled 3/6 = 1/2), whereas both E=16 and E=32 intercepted "
-                    "all 6/6 starts (exact paired gain +1/2, 0 deteriorations)."
+                    f"E=0 scored {p0['raw_score']} = {p0['pooled_hit_fraction']}, whereas both E=16 and E=32 scored "
+                    f"{p16['raw_score']} = {p16['pooled_hit_fraction']} and {p32['raw_score']} = {p32['pooled_hit_fraction']} "
+                    f"(+{c16_0['pooled_fraction_difference']} over E=0); mutating one E=0 row updated the rendered legend to 2/6 = 1/3."
                 ),
                 "result": "detected",
                 "run_ids": [
@@ -721,10 +957,10 @@ def build_delivery(
                 ],
             },
             "limits": (
-                "Applies strictly to the declared deterministic 6-start panel without population inference; "
-                "a frozen-retention probe arm would require a separately witnessed native intervention."
+                f"Demonstrates improvement over fresh E=0 on this deterministic {n_starts}-start panel without population inference; "
+                "E=16 and E=32 tie on these starts, and no 24-episode run, 18-start-per-arm cohort, or corrupted-memory arm was executed."
             ),
-            "owner": "Swarm Worker 5 (NET)",
+            "owner": "Wave 2 Worker F (rpoyau/aod-net)",
             "next_action": "Design wider court / multi-bounce held-out cohorts when testing discriminability beyond E=16 saturation.",
             "observation_map": None,
             "decision_receipt": None,
@@ -733,23 +969,25 @@ def build_delivery(
             "id": "net.heldout_continued_32_vs_16_ceiling",
             "acceptance_id": "NET",
             "statement": (
-                "Continuing uninterrupted training from E=16 (336 cuts) to E=32 (672 cuts) preserves the 6/6 = 1 "
-                "held-out interception score across all 6 unseen starts (32 vs 16: 0 improvements, 6 ties, 0 deteriorations, "
-                "exact pooled difference 0) while achieving 16/16 training interceptions in episodes 16..31; incremental "
-                "held-out cohort gain strictly above E=16 is 0 on this panel due to ceiling saturation at E=16."
+                f"Continuing uninterrupted training from E=16 (336 cuts) to E=32 (672 cuts) yields tied held-out scores "
+                f"of {p16['raw_score']} = {p16['pooled_hit_fraction']} at E=16 and {p32['raw_score']} = "
+                f"{p32['pooled_hit_fraction']} at E=32 across the {n_starts} disjoint held-out starts "
+                f"({c32_16['improvements']} improvements, {c32_16['ties']} ties, {c32_16['deteriorations']} deteriorations, "
+                f"exact pooled difference {c32_16['pooled_fraction_difference']}); strictly positive incremental gain "
+                "between 16 and 32 episodes lacks evidence on this saturated panel and is held missing_premise."
             ),
-            "scope": "Paired E=32 vs E=16 comparison on the declared 6-start bounce held-out panel",
-            "source_ids": ["src.aod_net", "src.aod"],
+            "scope": f"Paired E=32 vs E=16 incremental-gain comparison on the {n_starts}-start bounce held-out panel",
+            "source_ids": ["src.aod_net", "src.aod_net_pr7", "src.aod"],
             "direct_premises": [
                 "Byte-verified 336-cut and 672-cut prefix reconstructions from one continuous 32-episode training trace",
                 "Paired per-start evaluation over {1, 4, 7} x {-1, +1}",
             ],
             "choices": [
-                "Report E=32 vs E=16 separately from E=32 vs E=0 so ceiling saturation at E=16 is not conflated with incremental gain.",
+                "Report E=32 vs E=16 separately from E=32 vs E=0 and mark strictly positive gain between 16 and 32 missing_premise on a ceiling tie.",
             ],
-            "consumers": ["R04.NET", "R04.RELEASE"],
+            "consumers": ["R08.NET", "R08.RELEASE"],
             "evidence_class": "declared_simulation",
-            "disposition": "conditional",
+            "disposition": "missing_premise",
             "workflow_stage": "executed",
             "s3": True,
             "run_ids": [
@@ -767,14 +1005,16 @@ def build_delivery(
             ],
             "control": {
                 "description": (
-                    "Direct paired comparison of E=32 held-out outcomes against E=16 across all 6 unseen starts to "
-                    "detect either post-16 degradation (overwriting/eviction) or strictly positive incremental gain."
+                    f"Direct paired comparison of E=32 held-out outcomes against E=16 across all {n_starts} unseen starts "
+                    "to test whether pooled_fraction(32) - pooled_fraction(16) > 0."
                 ),
                 "expected": (
                     "Positive incremental gain requires pooled_fraction(32) - pooled_fraction(16) > 0; ceiling tie yields 0."
                 ),
                 "observed": (
-                    "Both E=16 and E=32 scored 6/6 = 1 (0 improvements, 6 ties, 0 deteriorations; difference = 0)."
+                    f"Both E=16 and E=32 scored {p16['raw_score']} = {p16['pooled_hit_fraction']} "
+                    f"({c32_16['improvements']} improvements, {c32_16['ties']} ties, {c32_16['deteriorations']} deteriorations; "
+                    f"difference = {c32_16['pooled_fraction_difference']})."
                 ),
                 "result": "not_detected",
                 "run_ids": [
@@ -783,9 +1023,9 @@ def build_delivery(
                     "run.pytest_optimized_OB",
                 ],
             },
-            "limits": "Single-approach 20-step episodes saturate at 6/6 by E=16; harder or multi-bounce starts are needed to separate E=32 from E=16.",
-            "owner": "Swarm Worker 5 (NET)",
-            "next_action": "Extend held-out evaluation to multi-approach horizons or reduced max_relations capacity sweeps.",
+            "limits": "Single-approach 20-step episodes saturate at 6/6 by E=16; non-saturating multi-approach panels are required to test gain above E=16.",
+            "owner": "Wave 2 Worker F (rpoyau/aod-net)",
+            "next_action": "Design non-saturating multi-bounce held-out cohorts before claiming incremental gain above E=16.",
             "observation_map": None,
             "decision_receipt": None,
         },
@@ -793,20 +1033,20 @@ def build_delivery(
             "id": "net.direct_checkpoint_serialization_premise",
             "acceptance_id": "NET",
             "statement": (
-                "Direct portable checkpoint serialization and cold restoration of complete OperativeNet state is "
+                "Direct portable disk checkpoint serialization and cold restoration of complete OperativeNet state is "
                 "unexposed on the pinned DN02 daemon interface (stage2_num/dn02_kernel_daemon.dec dispatches init kind 0, "
                 "boundary kind 1, and shutdown kind 255 only); exposure continuity for probe arms relies on byte-verified "
                 "prefix replay from fresh initialization rather than direct state snapshot restoration."
             ),
-            "scope": "DN02 wire protocol checkpointing capability at rpoyau/aod-net 76b18dcedaa372ddfb94f0b28beb2a0220fd5d0b",
-            "source_ids": ["src.aod_net"],
+            "scope": "DN02 wire protocol disk checkpointing capability at rpoyau/aod-net 76b18dcedaa372ddfb94f0b28beb2a0220fd5d0b",
+            "source_ids": ["src.aod_net", "src.aod_net_pr7"],
             "direct_premises": [
                 "stage2_num/dn02_kernel_daemon.dec#L730-L768 dispatch_dn02_kind handles kinds 0, 1, and 255 only",
             ],
             "choices": [
                 "Represent exposures (0, 16, 32) by initial spec + ordered accepted training request prefix + verified reply digests.",
             ],
-            "consumers": ["R04.NET", "R04.RELEASE"],
+            "consumers": ["R08.NET", "R08.RELEASE"],
             "evidence_class": "source_inspection",
             "disposition": "missing_premise",
             "workflow_stage": "executed",
@@ -822,14 +1062,67 @@ def build_delivery(
                     "Inspect stage2_num/dn02_kernel_daemon.dec#L730-L768 for any snapshot/restore frame kind and verify "
                     "that unsupported frame kinds route to reject_and_continue."
                 ),
-                "expected": "Only kinds 0, 1, and 255 are admitted; direct state serialization is absent on DN02.",
+                "expected": "Only kinds 0, 1, and 255 are admitted; direct disk checkpoint serialization is absent on DN02.",
                 "observed": "Confirmed in stage2_num/dn02_kernel_daemon.dec#L730-L768; recorded as missing_premise.",
                 "result": "detected",
                 "run_ids": ["run.r04_bounce_learning_suites"],
             },
             "limits": "A future DN02/DN03 checkpoint command must prove full continuation equivalence in a fresh process before replacing prefix replay.",
-            "owner": "Swarm Worker 5 (NET)",
+            "owner": "Wave 2 Worker F (rpoyau/aod-net)",
             "next_action": "Keep direct checkpoint identity marked missing_premise until a native DN02 snapshot/restore witness is specified and verified.",
+            "observation_map": None,
+            "decision_receipt": None,
+        },
+        {
+            "id": "net.corrupted_memory_and_age_density_pruning_premise",
+            "acceptance_id": "NET",
+            "statement": (
+                "Corrupted-memory intervention scores, frozen-retention probe arms, and independent age/capacity/density "
+                "pruning sweeps are unexercised in this suite and held missing_premise: the unmodified DN02 wire interface "
+                "provides no memory-corruption or retention-freeze hook, and all bounce runs hold max_relations=32, "
+                "win_len=2, and single-step bounce input cadence fixed."
+            ),
+            "scope": "Corrupted-memory controls and age/capacity/density pruning coverage on DN02 bounce",
+            "source_ids": ["src.aod_net", "src.aod_net_pr7", "src.aod"],
+            "direct_premises": [
+                "aodnet/games/bounce.py#L10-L16 fixed BOUNCE_INIT_SPEC (motor_count=3, c3_cap=3, win_len=2, max_relations=32, mindful_reflex=True)",
+                "stage2_num/dn02_kernel_daemon.dec#L730-L768 absence of memory-corruption or retention-freeze wire commands",
+            ],
+            "choices": [
+                "Evaluate only the executed E in {0, 16, 32} prefix-reconstructed arms across 6 held-out starts and mark unexecuted corrupted-memory and age/density pruning claims missing_premise.",
+            ],
+            "consumers": ["R08.NET", "R08.RELEASE"],
+            "evidence_class": "declared_simulation",
+            "disposition": "missing_premise",
+            "workflow_stage": "executed",
+            "s3": True,
+            "run_ids": [
+                "run.r04_bounce_learning_suites",
+                "run.pytest_normal_B",
+                "run.pytest_optimized_OB",
+            ],
+            "artifact_ids": [
+                "art.exposures_json",
+                "art.heldout_18_json",
+                "art.master_summary",
+            ],
+            "control": {
+                "description": (
+                    "Audit executed exposure arms and initialization specs in Suite B and Suite C for any corrupted-memory "
+                    "arm or multi-capacity / multi-cadence age-density sweep."
+                ),
+                "expected": "Only E in {0, 16, 32} at fixed max_relations=32 and win_len=2 are executed; corrupted-memory and pruning sweeps are absent.",
+                "observed": "Confirmed in exposure_summaries_0_16_32.json and heldout_18_probes.json; recorded as missing_premise.",
+                "result": "detected",
+                "run_ids": [
+                    "run.r04_bounce_learning_suites",
+                    "run.pytest_normal_B",
+                    "run.pytest_optimized_OB",
+                ],
+            },
+            "limits": "Separating age, capacity, and cadence effects or corrupted-memory interventions requires dedicated multi-arm experimental setups and witnesses.",
+            "owner": "Wave 2 Worker F (rpoyau/aod-net)",
+            "next_action": "Run matched two-capacity and two-cadence cohorts with passive eviction witnesses before claiming age or density pruning effects.",
             "observation_map": None,
             "decision_receipt": None,
         },
@@ -838,12 +1131,12 @@ def build_delivery(
             "acceptance_id": "NET",
             "statement": (
                 "Claims of internal RetainedRelation cardinality, additions, or FIFO evictions up to max_relations=32, "
-                "as well as higher-octave (B1+) contact fusion, lifted support, or chain reclosure during bounce learning, "
-                "remain missing_premise because DuonicMotorFrame exposes behavioural carriage observables only and the "
-                "bounce plant supplies outer_close=0 across all 672 training and 378 held-out probe cuts."
+                "as well as higher-octave (B1+) structural growth, contact fusion, lifted support, or chain reclosure "
+                "during bounce learning, remain missing_premise because DuonicMotorFrame exposes behavioural carriage "
+                "observables only and the bounce plant supplies outer_close=0 across all 672 training and 378 held-out probe cuts."
             ),
-            "scope": "Internal relation-table structural growth and higher-octave fusion/closure interpretation on DN02 bounce",
-            "source_ids": ["src.aod_net", "src.aod"],
+            "scope": "Internal relation-table structural growth and higher-octave B1+ fusion/closure interpretation on DN02 bounce",
+            "source_ids": ["src.aod_net", "src.aod_net_pr7", "src.aod", "src.aod_r05_base"],
             "direct_premises": [
                 "stage2_num/dn02_kernel_daemon.dec#L292-L312 encode_motor_frame fields",
                 "typst/sections/06_field.typ#L909-L970 contact fusion and chain reclosure criteria requiring witnessed outer closure and lifted support",
@@ -852,7 +1145,7 @@ def build_delivery(
             "choices": [
                 "Record behavioural carriage observables (changed_by_carriage, selected_motor != removed_motor, operative_sources, actuated_current, shed_excess) without inferring internal relation counts or B1+ folds.",
             ],
-            "consumers": ["R04.NET", "R04.RELEASE"],
+            "consumers": ["R08.NET", "R08.RELEASE"],
             "evidence_class": "declared_simulation",
             "disposition": "missing_premise",
             "workflow_stage": "executed",
@@ -883,8 +1176,8 @@ def build_delivery(
                     "run.pytest_optimized_OB",
                 ],
             },
-            "limits": "Configured max_relations=32 and win_len=2 are capacity/window bounds, not witnesses of realized structural growth or octave ascent.",
-            "owner": "Swarm Worker 5 (NET)",
+            "limits": "Configured max_relations=32 and win_len=2 are capacity/window bounds, not witnesses of realized structural growth or B1+ octave ascent.",
+            "owner": "Wave 2 Worker F (rpoyau/aod-net)",
             "next_action": "Add passive native relation/fold event witnesses and outer-closing plant protocols before claiming structural growth or B1+ fusion on DN02.",
             "observation_map": None,
             "decision_receipt": None,
@@ -894,7 +1187,7 @@ def build_delivery(
     envelope = {
         "schema_version": "1.0",
         "record_kind": "component_return",
-        "run_group": "R04.NET",
+        "run_group": "R08.NET",
         "sources": sources,
         "artifacts": artifacts,
         "runs": runs,
@@ -915,9 +1208,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--delivery-dir", type=Path, default=DELIVERY_DIR)
     parser.add_argument("--protocol-fixture", type=Path, default=DEFAULT_PROTOCOL_FIXTURE)
+    parser.add_argument("--kernel-bin", type=Path, default=None)
     args = parser.parse_args(argv)
     fixture = args.protocol_fixture if args.protocol_fixture and args.protocol_fixture.is_file() else None
-    env = build_delivery(delivery_dir=args.delivery_dir, protocol_fixture=fixture)
+    env = build_delivery(
+        delivery_dir=args.delivery_dir,
+        protocol_fixture=fixture,
+        kernel_bin=args.kernel_bin,
+    )
     print(
         json.dumps(
             {

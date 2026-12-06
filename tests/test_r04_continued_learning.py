@@ -1,26 +1,40 @@
-"""R04 NET verification suite: protocol hashes, non-raising rejection_control,
+"""R04/R08 NET verification suite: protocol hashes, non-raising rejection_control,
 closed-loop passivity, nested windows [0, 21) <= [0, 336), prefix replay fidelity,
-start-set disjointness, all 18 held-out probes, and deterministic figures.
+start-set disjointness across 6 held-out starts per exposure (18 total probe episodes
+over E in {0, 16, 32}), row-derived figure legend recomputation under row mutation,
+and fail-closed ELF64 binary vs training-stream provenance binding.
 """
 
 from __future__ import annotations
 
+import csv
 from fractions import Fraction
 import hashlib
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 
-from aodnet.bus import REPO_ROOT, STAGE2_KERNEL_DEC, OperativeBusSession
+from aodnet.bus import (
+    REPO_ROOT,
+    STAGE2_BUILD_SCRIPT,
+    STAGE2_KERNEL_DEC,
+    OperativeBusSession,
+    _resolve_aod_dec_root,
+    ensure_stage2_kernel_bin,
+)
 from aodnet.experiments.r04_bounce_learning import (
     HELD_OUT_START_YS,
     HELD_OUT_VYS,
     PINNED_PROTOCOL_CASES,
     TRAINING_EXPOSURES,
+    compute_heldout_legend_and_scores,
     execute_all_suites,
+    format_heldout_exposure_legends,
     localize_first_frame_divergence,
     render_figures_from_saved_artifacts,
     run_suite_a_protocol_and_rejection,
@@ -330,14 +344,19 @@ class R04ContinuedLearningTests(unittest.TestCase):
         self.assertEqual(cmps["32_vs_16"]["pooled_fraction_difference"], "0")
         self.assertFalse(cmps["32_vs_16"]["positive_cohort_gain"])
 
+        self.assertEqual(self._suite_c["held_out_starts_per_exposure"], 6)
+        self.assertEqual(self._suite_c["exposure_arm_count"], 3)
+
         mp = self._suite_c["missing_premise_boundaries"]
-        self.assertEqual(
-            mp["direct_checkpoint_serialization"]["disposition"], "missing_premise"
-        )
-        self.assertEqual(
-            mp["internal_structural_growth_and_outer_closure"]["disposition"],
-            "missing_premise",
-        )
+        for key in (
+            "incremental_gain_32_vs_16",
+            "corrupted_memory_intervention",
+            "direct_checkpoint_serialization",
+            "age_capacity_and_density_pruning",
+            "internal_structural_growth_and_outer_closure",
+        ):
+            self.assertIn(key, mp)
+            self.assertEqual(mp[key]["disposition"], "missing_premise")
 
     def test_suite_d_figures_exist_and_render_deterministically(self) -> None:
         figs_second = render_figures_from_saved_artifacts(self._artifacts_dir)
@@ -361,15 +380,92 @@ class R04ContinuedLearningTests(unittest.TestCase):
         svg2_txt = self._figs_first["heldout_lineage_svg"].read_text(encoding="utf-8")
         self.assertIn("missing_premise", svg2_txt)
         self.assertIn("16 vs 0", svg2_txt)
+        self.assertIn("E = 0 (untrained: 3/6 = 1/2)", svg2_txt)
+        self.assertIn("E = 16 (336 cuts: 6/6 = 1)", svg2_txt)
+        self.assertIn("E = 32 (672 cuts: 6/6 = 1)", svg2_txt)
+
+    def test_suite_d_dynamic_legend_recomputes_on_mutated_probe_row(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aod_r08_net_fig_mut_") as td:
+            mut_dir = Path(td) / "artifacts"
+            shutil.copytree(self._artifacts_dir, mut_dir)
+
+            probes_csv = mut_dir / "heldout_18_probes.csv"
+            with probes_csv.open(encoding="utf-8", newline="") as fh:
+                reader = csv.DictReader(fh)
+                fieldnames = list(reader.fieldnames or [])
+                probe_rows = list(reader)
+
+            self.assertEqual(
+                format_heldout_exposure_legends(probe_rows),
+                [
+                    "E = 0 (untrained: 3/6 = 1/2)",
+                    "E = 16 (336 cuts: 6/6 = 1)",
+                    "E = 32 (672 cuts: 6/6 = 1)",
+                ],
+            )
+
+            flipped = False
+            for r in probe_rows:
+                if int(r["exposure_episodes"]) == 0 and int(r["hits"]) == 1:
+                    r["hits"] = "0"
+                    r["hit_fraction"] = "0"
+                    flipped = True
+                    break
+            self.assertTrue(flipped, "expected at least one E=0 row with hits=1")
+
+            mut_calc = compute_heldout_legend_and_scores(probe_rows)
+            self.assertEqual(
+                mut_calc["legend_by_exposure"]["0"],
+                "E = 0 (untrained: 2/6 = 1/3)",
+            )
+            self.assertIn("2/6 = 1/3", format_heldout_exposure_legends(probe_rows)[0])
+            self.assertEqual(
+                mut_calc["paired_comparisons"]["16_vs_0"]["pooled_fraction_difference"],
+                "2/3",
+            )
+
+            # Verify lookup_hit synonym key is also accepted by the helper
+            lookup_key_rows = [
+                {
+                    "exposure_episodes": r["exposure_episodes"],
+                    "start_y": r["start_y"],
+                    "init_vy": r["init_vy"],
+                    "lookup_hit": r["hits"],
+                    "eligible_approaches": r["eligible_approaches"],
+                }
+                for r in probe_rows
+            ]
+            self.assertEqual(
+                format_heldout_exposure_legends(lookup_key_rows)[0],
+                "E = 0 (untrained: 2/6 = 1/3)",
+            )
+
+            with probes_csv.open("w", encoding="utf-8", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=fieldnames)
+                writer.writeheader()
+                writer.writerows(probe_rows)
+
+            mut_figs = render_figures_from_saved_artifacts(mut_dir)
+            mut_svg_txt = mut_figs["heldout_lineage_svg"].read_text(encoding="utf-8")
+            self.assertIn("E = 0 (untrained: 2/6 = 1/3)", mut_svg_txt)
+            self.assertIn("2/6 = 1/3", mut_svg_txt)
+            self.assertNotIn("3/6 = 1/2", mut_svg_txt)
+            self.assertIn("16 vs 0: +2/3", mut_svg_txt)
+
+            self.assertNotEqual(
+                _sha256_file(mut_figs["heldout_lineage_svg"]),
+                _sha256_file(self._figs_first["heldout_lineage_svg"]),
+            )
+            self.assertNotEqual(
+                _sha256_file(mut_figs["heldout_lineage_png"]),
+                _sha256_file(self._figs_first["heldout_lineage_png"]),
+            )
 
     def test_delivery_builder_script_executes_cleanly(self) -> None:
-        import shutil
-
-        with tempfile.TemporaryDirectory(prefix="aod_r04_net_deliv_") as td:
+        with tempfile.TemporaryDirectory(prefix="aod_r08_net_deliv_") as td:
             deliv_root = Path(td)
             art_dir = deliv_root / "artifacts"
             shutil.copytree(self._artifacts_dir, art_dir)
-            # Populate stub log/baseline files expected by the envelope builder
             (art_dir / "pristine_bounce_baseline.json").write_text(
                 '{"changed_cuts": 317, "cuts": 336, "episodes": 16, "intercepts": 15, "plant": "bounce"}\n',
                 encoding="utf-8",
@@ -386,21 +482,129 @@ class R04ContinuedLearningTests(unittest.TestCase):
                     p.write_text("stub\n", encoding="utf-8")
 
             script = REPO_ROOT / "scripts" / "build_r04_net_delivery.py"
+
+            # 1. Fail-closed rejection when stage2_dn02_kernel binary is missing
+            env_missing = dict(os.environ)
+            env_missing["AOD_KERNEL_BIN"] = str(deliv_root / "missing_stage2_dn02_kernel")
+            res_missing = subprocess.run(
+                [sys.executable, "-B", str(script), "--delivery-dir", str(deliv_root)],
+                cwd=str(REPO_ROOT),
+                env=env_missing,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_missing.returncode, 0)
+            self.assertIn("missing required stage2_dn02_kernel", res_missing.stderr)
+
+            # 2. Fail-closed rejection if 127,201-byte DN02 training stream is passed as kernel binary
+            env_non_elf = dict(os.environ)
+            env_non_elf["AOD_KERNEL_BIN"] = str(art_dir / "train32_sidecar_on.dn02.bin")
+            res_non_elf = subprocess.run(
+                [sys.executable, "-B", str(script), "--delivery-dir", str(deliv_root)],
+                cwd=str(REPO_ROOT),
+                env=env_non_elf,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_non_elf.returncode, 0)
+            self.assertIn("not an ELF executable", res_non_elf.stderr)
+
+            # 3. Valid ELF64 binary binding (compile to /tmp/stage2_dn02_kernel_r08_final if needed)
+            env_kernel = os.environ.get("AOD_KERNEL_BIN", "").strip()
+            target_kernel = REPO_ROOT / "target" / "stage2_dn02_kernel"
+            if env_kernel and Path(env_kernel).is_file():
+                kernel_bin = Path(env_kernel).resolve()
+            elif target_kernel.is_file():
+                kernel_bin = target_kernel.resolve()
+            elif os.environ.get("AOD_DEC_BIN"):
+                tmp_kernel = Path("/tmp/stage2_dn02_kernel_r08_final")
+                if not tmp_kernel.is_file():
+                    aod_root = _resolve_aod_dec_root()
+                    subprocess.run(
+                        [str(STAGE2_BUILD_SCRIPT), str(aod_root), str(tmp_kernel)],
+                        check=True,
+                    )
+                kernel_bin = tmp_kernel.resolve()
+            else:
+                kernel_bin = ensure_stage2_kernel_bin().resolve()
+
+            env_valid = dict(os.environ)
+            env_valid["AOD_KERNEL_BIN"] = str(kernel_bin)
             res = subprocess.run(
                 [sys.executable, "-B", str(script), "--delivery-dir", str(deliv_root)],
                 cwd=str(REPO_ROOT),
+                env=env_valid,
                 capture_output=True,
                 text=True,
                 check=True,
             )
             out = json.loads(res.stdout)
             self.assertEqual(out["status"], "PASS")
-            envelope = json.loads((deliv_root / "delivery.json").read_text(encoding="utf-8"))
+            envelope = json.loads(
+                (deliv_root / "delivery.json").read_text(encoding="utf-8")
+            )
             self.assertEqual(envelope["record_kind"], "component_return")
-            self.assertEqual(envelope["run_group"], "R04.NET")
-            self.assertTrue(all(c["acceptance_id"] == "NET" for c in envelope["claims"]))
-            self.assertTrue(all(c["workflow_stage"] == "executed" for c in envelope["claims"]))
+            self.assertEqual(envelope["run_group"], "R08.NET")
+            self.assertTrue(
+                all(c["acceptance_id"] == "NET" for c in envelope["claims"])
+            )
+            self.assertTrue(
+                all(c["workflow_stage"] == "executed" for c in envelope["claims"])
+            )
+            for art in envelope["artifacts"]:
+                art_path = (deliv_root / art["path"]).resolve(strict=True)
+                self.assertTrue(art_path.is_file())
+                self.assertTrue(art_path.is_relative_to(deliv_root.resolve()))
+                self.assertEqual(_sha256_file(art_path), art["sha256"])
+                self.assertEqual(art_path.stat().st_size, art["bytes"])
             self.assertTrue((art_dir / "wt_r04_net.patch").is_file())
+
+            identities = json.loads(
+                (art_dir / "toolchain_and_source_identities.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(
+                identities["repositories"]["aod"]["commit"],
+                "f16ab2b957bb45ad4f162ddfa889a8df19b46641",
+            )
+            self.assertEqual(
+                identities["repositories"]["aod"]["tree"],
+                "d03b495035d1f99eef96b9b47b92034b1f59a272",
+            )
+            self.assertEqual(
+                identities["toolchain_binaries"]["dec_compiler"]["sha256"],
+                "07aaa1b219ed502cd44749df47a0cda37d50474988f07063a5914ee62b9d4b4d",
+            )
+            self.assertEqual(
+                identities["toolchain_binaries"]["dec_compiler"]["bytes"],
+                515980,
+            )
+            self.assertIn("compiler_comparison", identities)
+            self.assertEqual(len(identities["compiler_comparison"]), 2)
+            self.assertIn("stage2_dn02_kernel", identities["toolchain_binaries"])
+            self.assertNotIn(
+                "stage2_dn02_kernel_baseline", identities["toolchain_binaries"]
+            )
+            k_meta = identities["toolchain_binaries"]["stage2_dn02_kernel"]
+            self.assertEqual(k_meta["bytes"], 87679)
+            self.assertNotEqual(k_meta["bytes"], 127201)
+            self.assertEqual(Path(k_meta["path"]).read_bytes()[:4], b"\x7fELF")
+            self.assertEqual(k_meta["elf_magic_hex"], "7f454c46")
+            self.assertEqual(
+                k_meta["sha256"],
+                "29660a679e61894bff1c8a5aee372053f5f1a41b915339d23f7f18d3750d3a77",
+            )
+            self.assertEqual(k_meta["sha256"], _sha256_file(kernel_bin))
+
+            self.assertIn("training_stream_capture", identities)
+            ts_meta = identities["training_stream_capture"]
+            self.assertEqual(ts_meta["bytes"], 127201)
+            self.assertEqual(
+                ts_meta["sha256"],
+                _sha256_file(art_dir / "train32_sidecar_on.dn02.bin"),
+            )
+            self.assertNotEqual(k_meta["sha256"], ts_meta["sha256"])
 
 
 if __name__ == "__main__":

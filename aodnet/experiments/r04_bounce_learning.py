@@ -1,11 +1,18 @@
-"""R04 NET experimental driver: protocol/rejection control, 32-episode passivity,
-nested observation windows [0, 21) and [0, 336), 18 prefix-reconstructed held-out probes,
-and deterministic data-linked SVG/PNG figures.
+"""R04/R08 NET experimental driver: DN02 protocol/rejection control, continuous 32-episode
+closed-loop passivity, nested observation windows [0, 21) and [0, 336), prefix-reconstructed
+held-out evaluation at exposures E in {0, 16, 32} across 6 disjoint starts ({1, 4, 7} x {-1, +1};
+18 total held-out episodes across the 3 exposures, yielding 3/6, 6/6, and 6/6 where E=16 and E=32
+tie on this panel), and row-derived deterministic SVG/PNG figures.
+
+Gain strictly between E=16 and E=32, corrupted-memory intervention arms, portable disk checkpoint
+serialization, age/capacity/density pruning sweeps, and internal B1+ structural growth or outer
+closure are explicitly recorded as missing_premise / unexercised in this suite.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 import csv
 from fractions import Fraction
 import hashlib
@@ -35,7 +42,7 @@ from ..packed import (
 )
 
 DEFAULT_DELIVERY_ARTIFACTS_DIR = (
-    REPO_ROOT.parent / "r04_swarm_delivery" / "net" / "artifacts"
+    REPO_ROOT.parent / "r08_swarm_delivery" / "net" / "artifacts"
 )
 DEFAULT_PROTOCOL_FIXTURE: Path | None = None
 
@@ -230,10 +237,15 @@ def serialize_motor_reply(mf: dict[str, Any]) -> dict[str, Any]:
 
 
 def collect_environment_metadata() -> dict[str, Any]:
+    import subprocess
+
     kernel_bin = ensure_stage2_kernel_bin().resolve()
     packed_py = REPO_ROOT / "aodnet" / "packed.py"
-    dec_bin_env = os.environ.get("AOD_DEC_BIN")
-    dec_bin = Path(dec_bin_env).resolve() if dec_bin_env else None
+    dec_bin_env = os.environ.get("AOD_DEC_BIN") or os.environ.get("AOD_STAGE2_BIN")
+    dec_cands = ([Path(dec_bin_env)] if dec_bin_env else []) + [
+        REPO_ROOT.parent / "r08_swarm_delivery" / "aod_compiler" / "dec_r08",
+    ]
+    dec_bin = next((c.resolve() for c in dec_cands if c.is_file()), None)
     aod_root = None
     try:
         aod_root = _resolve_aod_dec_root()
@@ -260,6 +272,19 @@ def collect_environment_metadata() -> dict[str, Any]:
         meta["dec_compiler_binary_bytes"] = dec_bin.stat().st_size
     if aod_root is not None:
         meta["aod_root"] = str(aod_root)
+        if (aod_root / ".git").exists():
+            meta["aod_commit"] = subprocess.run(
+                ["git", "-C", str(aod_root), "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            meta["aod_tree"] = subprocess.run(
+                ["git", "-C", str(aod_root), "rev-parse", "HEAD^{tree}"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
     return meta
 
 
@@ -1406,9 +1431,10 @@ def run_suite_c_held_out_probes(
     suite_b_result: dict[str, Any],
     artifacts_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Suite C: Reconstruct independent prefixes for E in {0, 16, 32} in fresh processes,
-    verify every replayed motor reply byte-for-byte against the uninterrupted 32-episode run,
-    and run all 18 closed-loop held-out bounce probes on {1, 4, 7} x {-1, +1}.
+    """Suite C: Reconstruct independent prefixes for exposures E in {0, 16, 32} in fresh processes,
+    verify every replayed motor reply byte-for-byte against the uninterrupted 32-episode training run,
+    and evaluate each exposure across the 6 disjoint held-out starts {1, 4, 7} x {-1, +1} (18 total
+    held-out episodes across the 3 exposures; 3/6, 6/6, and 6/6 where E=16 and E=32 tie on this panel).
     """
     frames_train = suite_b_result["frames_on"]
     train_init_rx_framed = frames_train[1]["framed_bytes"]
@@ -1552,21 +1578,35 @@ def run_suite_c_held_out_probes(
         }
 
     suite_c_report = {
-        "suite": "Suite C — 18 Prefix-Reconstructed Closed-Loop Held-Out Probes",
+        "suite": "Suite C — Prefix-Reconstructed Closed-Loop Held-Out Probes (Exposures 0, 16, 32 x 6 Disjoint Starts = 18 Episodes)",
         "acceptance_id": "NET",
         "training_start_ys": training_start_ys,
         "held_out_start_ys": held_out_start_ys,
         "start_sets_strictly_disjoint": True,
         "held_out_initial_velocities": list(HELD_OUT_VYS),
+        "held_out_starts_per_exposure": len(starts),
+        "exposure_arm_count": len(TRAINING_EXPOSURES),
         "exposures_episodes": list(TRAINING_EXPOSURES),
         "total_probe_runs": len(probe_runs),
         "all_prefix_replays_byte_identical": True,
         "pooled_by_exposure": pooled_by_exposure,
         "paired_comparisons": comparisons,
         "missing_premise_boundaries": {
+            "incremental_gain_32_vs_16": {
+                "disposition": "missing_premise",
+                "reason": "Exposures E=16 (6/6 = 1) and E=32 (6/6 = 1) tie across all 6 disjoint held-out starts ({1, 4, 7} x {-1, +1}; 0 improvements, 6 ties, 0 deteriorations, difference = 0). Improvement over fresh E=0 (3/6 = 1/2) is demonstrated on this panel, whereas strictly positive incremental gain between 16 and 32 episodes lacks evidence on this saturated single-approach panel.",
+            },
+            "corrupted_memory_intervention": {
+                "disposition": "missing_premise",
+                "reason": "No corrupted-memory or frozen-retention intervention arm exists on the unmodified DN02 wire interface or in this suite; only the matched untrained E=0 initialization control and prefix-reconstructed E=16 / E=32 arms (6 starts per exposure, 18 total held-out episodes) were executed.",
+            },
             "direct_checkpoint_serialization": {
                 "disposition": "missing_premise",
-                "reason": "stage2_num/dn02_kernel_daemon.dec:730-768 dispatches init (kind 0), boundary (kind 1), and shutdown (kind 255) only; no portable learner-state snapshot/restore wire command exists on DN02. Exposure state is reconstructed deterministically by replaying the exact accepted training prefix from fresh process initialization and verifying every reply byte-for-byte.",
+                "reason": "stage2_num/dn02_kernel_daemon.dec:730-768 dispatches init (kind 0), boundary (kind 1), and shutdown (kind 255) only; no portable disk checkpoint serialization or cold-process learner-state restoration command exists on DN02. Exposure state is reconstructed deterministically by replaying the exact accepted training prefix from fresh process initialization and verifying every reply byte-for-byte.",
+            },
+            "age_capacity_and_density_pruning": {
+                "disposition": "missing_premise",
+                "reason": "All bounce runs hold max_relations=32, win_len=2, and single-step bounce input cadence fixed; independent age vs capacity vs cadence sweeps, relation-density denominators, and age/density pruning or FIFO eviction witnesses are unexercised in this suite.",
             },
             "internal_structural_growth_and_outer_closure": {
                 "disposition": "missing_premise",
@@ -1671,8 +1711,137 @@ def _save_deterministic_svg_and_png(fig: Any, svg_path: Path, png_path: Path) ->
         )
 
 
+def _fmt_signed_fraction_str(frac_str: str) -> str:
+    val = Fraction(frac_str)
+    return f"+{_frac_to_str(val)}" if val > 0 else _frac_to_str(val)
+
+
+def compute_heldout_legend_and_scores(
+    probe_rows: Sequence[dict[str, Any]],
+    exposures: Sequence[int] = TRAINING_EXPOSURES,
+    starts: Sequence[tuple[int, int]] | None = None,
+) -> dict[str, Any]:
+    """Compute per-exposure hit/eligible totals, exact reduced Fraction scores, legend labels,
+    and paired exposure comparisons dynamically from saved or in-memory held-out probe rows.
+    """
+    starts_list = (
+        list(starts)
+        if starts is not None
+        else [(sy, vy) for sy in HELD_OUT_START_YS for vy in HELD_OUT_VYS]
+    )
+    _require(len(starts_list) > 0, "held-out starts list must be non-empty")
+
+    lookup_hit: dict[tuple[int, int, int], tuple[int, int]] = {}
+    norm_by_key: dict[tuple[int, int, int], dict[str, Any]] = {}
+    for r in probe_rows:
+        exp_val = int(r["exposure_episodes"])
+        sy = int(r["start_y"])
+        vy = int(r["init_vy"])
+        _require(
+            "hits" in r or "lookup_hit" in r,
+            f"held-out probe row missing 'hits'/'lookup_hit': {r}",
+        )
+        hits_raw = r["hits"] if "hits" in r else r["lookup_hit"]
+        h_val = int(hits_raw)
+        el_val = int(r["eligible_approaches"])
+        _require(
+            el_val > 0,
+            f"non-positive eligible_approaches={el_val} for ({exp_val}, {sy}, {vy})",
+        )
+        _require(
+            0 <= h_val <= el_val,
+            f"invalid hits={h_val} vs eligible_approaches={el_val} for ({exp_val}, {sy}, {vy})",
+        )
+        prefix_cuts_val = (
+            int(r["prefix_cuts"])
+            if "prefix_cuts" in r and str(r["prefix_cuts"]) != ""
+            else exp_val * 21
+        )
+        key = (exp_val, sy, vy)
+        _require(key not in lookup_hit, f"duplicate held-out probe row key {key}")
+        lookup_hit[key] = (h_val, el_val)
+        norm_by_key[key] = {
+            "exposure_episodes": exp_val,
+            "start_y": sy,
+            "init_vy": vy,
+            "hits": h_val,
+            "eligible_approaches": el_val,
+            "prefix_cuts": prefix_cuts_val,
+        }
+
+    pooled_by_exposure: dict[str, dict[str, Any]] = {}
+    legend_by_exposure: dict[str, str] = {}
+    for exp_val in exposures:
+        for sy, vy in starts_list:
+            _require(
+                (exp_val, sy, vy) in lookup_hit,
+                f"missing held-out probe row for exposure={exp_val}, start=({sy}, {vy})",
+            )
+        hits_sum = sum(lookup_hit[(exp_val, sy, vy)][0] for sy, vy in starts_list)
+        elig_sum = sum(lookup_hit[(exp_val, sy, vy)][1] for sy, vy in starts_list)
+        _require(elig_sum > 0, f"zero total eligible_approaches for E={exp_val}")
+        reduced_frac = Fraction(hits_sum, elig_sum)
+        reduced_str = _frac_to_str(reduced_frac)
+        prefix_cuts_set = {
+            norm_by_key[(exp_val, sy, vy)]["prefix_cuts"] for sy, vy in starts_list
+        }
+        _require(
+            len(prefix_cuts_set) == 1,
+            f"inconsistent prefix_cuts across starts for E={exp_val}: {prefix_cuts_set}",
+        )
+        exp_prefix_cuts = next(iter(prefix_cuts_set))
+        prefix_desc = (
+            "untrained"
+            if (exp_val == 0 and exp_prefix_cuts == 0)
+            else f"{exp_prefix_cuts} cuts"
+        )
+        label = f"E = {exp_val} ({prefix_desc}: {hits_sum}/{elig_sum} = {reduced_str})"
+        legend_by_exposure[str(exp_val)] = label
+        pooled_by_exposure[str(exp_val)] = {
+            "exposure_episodes": exp_val,
+            "prefix_cuts": exp_prefix_cuts,
+            "probe_runs": len(starts_list),
+            "hits": hits_sum,
+            "eligible_approaches": elig_sum,
+            "raw_score": f"{hits_sum}/{elig_sum}",
+            "pooled_hit_fraction": reduced_str,
+            "pooled_hit_fraction_pair": _frac_to_pair(reduced_frac),
+            "legend_label": label,
+        }
+
+    paired_comparisons: dict[str, Any] = {}
+    exp_set = set(exposures)
+    for hi, lo in ((16, 0), (32, 0), (32, 16)):
+        if hi in exp_set and lo in exp_set:
+            paired_comparisons[f"{hi}_vs_{lo}"] = _compare_exposure_pair(
+                norm_by_key, hi, lo, starts_list
+            )
+
+    return {
+        "exposures": list(exposures),
+        "starts_ordered": starts_list,
+        "lookup_hit": lookup_hit,
+        "pooled_by_exposure": pooled_by_exposure,
+        "legend_by_exposure": legend_by_exposure,
+        "legend_labels": [legend_by_exposure[str(e)] for e in exposures],
+        "paired_comparisons": paired_comparisons,
+    }
+
+
+def format_heldout_exposure_legends(
+    probe_rows: Sequence[dict[str, Any]],
+    exposures: Sequence[int] = TRAINING_EXPOSURES,
+) -> list[str]:
+    """Return dynamic legend labels computed from held-out probe rows per exposure."""
+    return compute_heldout_legend_and_scores(probe_rows, exposures=exposures)[
+        "legend_labels"
+    ]
+
+
 def render_figures_from_saved_artifacts(artifacts_dir: Path) -> dict[str, Path]:
-    """Suite D: Render both data-linked SVG + PNG figure panels directly from saved CSV/JSON rows."""
+    """Suite D: Render both data-linked SVG + PNG figure panels directly from saved CSV/JSON rows,
+    deriving all exposure scores, legend labels, and paired differences dynamically from the rows.
+    """
     import matplotlib
 
     matplotlib.use("Agg")
@@ -1689,12 +1858,6 @@ def render_figures_from_saved_artifacts(artifacts_dir: Path) -> dict[str, Path]:
         all672_rows = list(csv.DictReader(fh))
     with (out_dir / "heldout_18_probes.csv").open(encoding="utf-8", newline="") as fh:
         probe18_rows = list(csv.DictReader(fh))
-    paired_cmp = json.loads(
-        (out_dir / "heldout_paired_comparisons.json").read_text(encoding="utf-8")
-    )
-    exposures = json.loads(
-        (out_dir / "exposure_summaries_0_16_32.json").read_text(encoding="utf-8")
-    )
 
     _require(len(w21_rows) == 21, "expected 21 rows in window_0_21_rows.csv")
     _require(len(w336_rows) == 336, "expected 336 rows in window_0_336_rows.csv")
@@ -1954,11 +2117,20 @@ def render_figures_from_saved_artifacts(artifacts_dir: Path) -> dict[str, Path]:
     cum_choice_diff: list[int] = []
     c_car = 0
     c_ch = 0
+    normal_step_total_336 = 0
+    w336_elig_total = 0
+    w336_hits_total = 0
     for r in w336_rows:
-        if r["is_flush"] == "False" and r["changed_by_carriage"] == "True":
-            c_car += 1
+        if r["is_flush"] == "False":
+            normal_step_total_336 += 1
+            if r["changed_by_carriage"] == "True":
+                c_car += 1
         if r["motor_choice_changed"] == "True":
             c_ch += 1
+        if r["eligible_approach"] == "True":
+            w336_elig_total += 1
+            if r["realized_interception"] == "True":
+                w336_hits_total += 1
         cum_carriage.append(c_car)
         cum_choice_diff.append(c_ch)
 
@@ -1979,7 +2151,7 @@ def render_figures_from_saved_artifacts(artifacts_dir: Path) -> dict[str, Path]:
         cum_carriage,
         color=TEAL,
         lw=2.1,
-        label="Cumulative changed_by_carriage (normal steps: 317 / 320)",
+        label=f"Cumulative changed_by_carriage (normal steps: {c_car} / {normal_step_total_336})",
         zorder=3,
     )
     ax_bot.plot(
@@ -1988,7 +2160,7 @@ def render_figures_from_saved_artifacts(artifacts_dir: Path) -> dict[str, Path]:
         color=RUST,
         lw=2.0,
         ls="--",
-        label="Cumulative selected_motor ≠ removed_motor (170 / 336)",
+        label=f"Cumulative selected_motor ≠ removed_motor ({c_ch} / {len(w336_rows)})",
         zorder=3,
     )
 
@@ -2008,14 +2180,15 @@ def render_figures_from_saved_artifacts(artifacts_dir: Path) -> dict[str, Path]:
     ax_bot.text(
         24.0,
         368,
-        "Plane approaches across 16 episodes: Ep 0 MISS (cut_0004, red ×), Ep 1..15 HIT (green •, 15 / 16 intercepts)",
+        f"Plane approaches across 16 episodes: {w336_hits_total} / {w336_elig_total} intercepts "
+        f"(MISS = red ×, HIT = green •)",
         fontsize=8.4,
         color=SLATE,
         va="bottom",
     )
 
     ax_bot.set_title(
-        "C. External Window W₂ = [0, 336) (Episodes 0..15; 320 sensor steps + 16 flushes; reproduces default bounce summary)",
+        f"C. External Window W₂ = [0, 336) (Episodes 0..15; {normal_step_total_336} sensor steps + {len(w336_rows) - normal_step_total_336} flushes; reproduces default bounce summary)",
         loc="left",
         fontsize=10.5,
         fontweight="bold",
@@ -2050,6 +2223,15 @@ def render_figures_from_saved_artifacts(artifacts_dir: Path) -> dict[str, Path]:
     # =========================================================================
     # FIGURE 2: 18 Held-Out Probes & Continuous 32-Episode Carriage Lineage
     # =========================================================================
+    starts_ordered = [(1, -1), (1, 1), (4, -1), (4, 1), (7, -1), (7, 1)]
+    exp_list = [0, 16, 32]
+    heldout_calc = compute_heldout_legend_and_scores(
+        probe18_rows, exposures=exp_list, starts=starts_ordered
+    )
+    lookup_hit = heldout_calc["lookup_hit"]
+    exp_labels = heldout_calc["legend_labels"]
+    paired_cmp = heldout_calc["paired_comparisons"]
+
     fig2, (ax_left, ax_right) = plt.subplots(
         1,
         2,
@@ -2062,8 +2244,8 @@ def render_figures_from_saved_artifacts(artifacts_dir: Path) -> dict[str, Path]:
     fig2.text(
         0.04,
         0.935,
-        "Held-Out Closed-Loop Evaluation (18 Prefix-Reconstructed Runs) and Carriage Lineage",
-        fontsize=16.0,
+        f"Held-Out Closed-Loop Evaluation ({len(probe18_rows)} Prefix-Reconstructed Episodes = {len(exp_list)} Exposures × {len(starts_ordered)} Starts)",
+        fontsize=15.5,
         fontweight="bold",
         color=SLATE,
     )
@@ -2076,23 +2258,9 @@ def render_figures_from_saved_artifacts(artifacts_dir: Path) -> dict[str, Path]:
         color=MUTED,
     )
 
-    starts_ordered = [(1, -1), (1, 1), (4, -1), (4, 1), (7, -1), (7, 1)]
-    exp_list = [0, 16, 32]
-    lookup_hit: dict[tuple[int, int, int], tuple[int, int]] = {}
-    for r in probe18_rows:
-        lookup_hit[(int(r["exposure_episodes"]), int(r["start_y"]), int(r["init_vy"]))] = (
-            int(r["hits"]),
-            int(r["eligible_approaches"]),
-        )
-
     y_positions = list(range(len(starts_ordered)))
     offsets = [-0.22, 0.0, 0.22]
     exp_colors = ["#8da0a6", TEAL, RUST]
-    exp_labels = [
-        "E = 0 (untrained: 3/6 = 1/2)",
-        "E = 16 (336 cuts: 6/6 = 1)",
-        "E = 32 (672 cuts: 6/6 = 1)",
-    ]
 
     for e_i, exp_val in enumerate(exp_list):
         vals = []
@@ -2134,7 +2302,7 @@ def render_figures_from_saved_artifacts(artifacts_dir: Path) -> dict[str, Path]:
     ax_left.set_xticklabels(["0", "1/2", "1"], fontsize=9.2)
     ax_left.set_xlabel("Interceptions / eligible plane approaches", fontsize=9.6, color=SLATE)
     ax_left.set_title(
-        "A. All 18 Prefix-Reconstructed Held-Out Probes",
+        f"A. {len(starts_ordered)} Held-Out Starts per Exposure ({len(probe18_rows)} Total Episodes)",
         loc="left",
         fontsize=10.5,
         fontweight="bold",
@@ -2158,13 +2326,20 @@ def render_figures_from_saved_artifacts(artifacts_dir: Path) -> dict[str, Path]:
     c16_0 = paired_cmp["16_vs_0"]
     c32_0 = paired_cmp["32_vs_0"]
     c32_16 = paired_cmp["32_vs_16"]
+    diff_32_16 = Fraction(c32_16["pooled_fraction_difference"])
+    if diff_32_16 == 0:
+        note_32_16 = "tie on panel; gain missing_premise"
+    elif diff_32_16 > 0:
+        note_32_16 = "incremental gain"
+    else:
+        note_32_16 = "deteriorated"
     fig2.text(
         0.04,
         0.032,
-        f"Paired cohort differences (6 starts):   "
-        f"16 vs 0: +{c16_0['pooled_fraction_difference']} ({c16_0['improvements']}↑, {c16_0['ties']}=, {c16_0['deteriorations']}↓)   ·   "
-        f"32 vs 0: +{c32_0['pooled_fraction_difference']} ({c32_0['improvements']}↑, {c32_0['ties']}=, {c32_0['deteriorations']}↓)   ·   "
-        f"32 vs 16: {c32_16['pooled_fraction_difference']} ({c32_16['improvements']}↑, {c32_16['ties']}=, {c32_16['deteriorations']}↓; ceiling retained)",
+        f"Paired cohort differences ({len(starts_ordered)} starts):   "
+        f"16 vs 0: {_fmt_signed_fraction_str(c16_0['pooled_fraction_difference'])} ({c16_0['improvements']}↑, {c16_0['ties']}=, {c16_0['deteriorations']}↓)   ·   "
+        f"32 vs 0: {_fmt_signed_fraction_str(c32_0['pooled_fraction_difference'])} ({c32_0['improvements']}↑, {c32_0['ties']}=, {c32_0['deteriorations']}↓)   ·   "
+        f"32 vs 16: {_fmt_signed_fraction_str(c32_16['pooled_fraction_difference'])} ({c32_16['improvements']}↑, {c32_16['ties']}=, {c32_16['deteriorations']}↓; {note_32_16})",
         fontsize=9.0,
         color=SLATE,
         fontweight="bold",
@@ -2243,15 +2418,23 @@ def render_figures_from_saved_artifacts(artifacts_dir: Path) -> dict[str, Path]:
                 color=SLATE,
             )
 
-    e32 = exposures["32"]
+    total_672_cuts = len(all672_rows)
+    step_640_cuts = sum(1 for r in all672_rows if r["is_flush"] == "False")
+    car_step_672 = sum(
+        1
+        for r in all672_rows
+        if r["is_flush"] == "False" and r["changed_by_carriage"] == "True"
+    )
+    mot_shift_672 = sum(1 for r in all672_rows if r["motor_choice_changed"] == "True")
+    outer_nz_672 = sum(1 for r in all672_rows if int(r["outer_close"]) != 0)
     ax_right.text(
         0.02,
         0.81,
-        f"32-episode witness summary (672 cuts):\n"
-        f"• changed_by_carriage (steps): {e32['changed_by_carriage_step_cuts']} / 640\n"
-        f"• selected_motor ≠ removed_motor: {e32['motor_choice_changed_cuts']} / 672\n"
-        f"• outer_close ≠ 0 requests: {e32['outer_close_nonzero_requests']} / 672\n"
-        f"• Internal RetainedRelation / B1+ folds: unexposed on DN02 (missing_premise)",
+        f"32-episode witness summary ({total_672_cuts} cuts):\n"
+        f"• changed_by_carriage (steps): {car_step_672} / {step_640_cuts}\n"
+        f"• selected_motor ≠ removed_motor: {mot_shift_672} / {total_672_cuts}\n"
+        f"• outer_close ≠ 0 requests: {outer_nz_672} / {total_672_cuts}\n"
+        f"• Checkpoint / pruning / B1+ folds: unexposed on DN02 (missing_premise)",
         transform=ax_right.transAxes,
         fontsize=7.6,
         va="top",
@@ -2307,7 +2490,9 @@ def execute_all_suites(
     artifacts_dir: Path = DEFAULT_DELIVERY_ARTIFACTS_DIR,
     protocol_fixture_path: Path | None = DEFAULT_PROTOCOL_FIXTURE,
 ) -> dict[str, Any]:
-    """Run Suites A, B, C, and D end-to-end and emit deterministic evidence artifacts."""
+    """Run Suites A, B, C, and D end-to-end across exposures 0, 16, 32 and 6 disjoint held-out
+    starts (18 total held-out probe episodes), emitting deterministic row-derived evidence artifacts.
+    """
     out_dir = Path(artifacts_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2318,10 +2503,36 @@ def execute_all_suites(
     suite_b = run_suite_b_training_passivity_and_windows(artifacts_dir=out_dir)
     suite_c = run_suite_c_held_out_probes(suite_b, artifacts_dir=out_dir)
     figs = render_figures_from_saved_artifacts(out_dir)
+    heldout_calc = compute_heldout_legend_and_scores(suite_c["probe_runs"])
 
     master_manifest = {
         "acceptance_id": "NET",
         "environment": env_meta,
+        "experiment_design_and_denominators": {
+            "continuous_training_episodes": 32,
+            "evaluated_exposures_episodes": list(TRAINING_EXPOSURES),
+            "held_out_starts": [list(s) for s in heldout_calc["starts_ordered"]],
+            "held_out_starts_per_exposure": len(heldout_calc["starts_ordered"]),
+            "total_held_out_episodes_across_exposures": len(suite_c["probe_runs"]),
+            "scores_by_exposure": {
+                k: f"{v['hits']}/{v['eligible_approaches']} = {v['pooled_hit_fraction']}"
+                for k, v in heldout_calc["pooled_by_exposure"].items()
+            },
+            "exposure_16_and_32_tie_on_panel": (
+                heldout_calc["paired_comparisons"]["32_vs_16"][
+                    "pooled_fraction_difference"
+                ]
+                == "0"
+            ),
+            "improvement_over_fresh_e0_demonstrated": (
+                heldout_calc["paired_comparisons"]["16_vs_0"]["positive_cohort_gain"]
+                and heldout_calc["paired_comparisons"]["32_vs_0"]["positive_cohort_gain"]
+            ),
+            "missing_premise_and_unexercised_scope": list(
+                suite_c["missing_premise_boundaries"].keys()
+            ),
+        },
+        "figure_legend_labels": heldout_calc["legend_by_exposure"],
         "suite_a": suite_a,
         "suite_b": suite_b["summary"],
         "suite_c": {k: v for k, v in suite_c.items() if k != "probe_runs"},

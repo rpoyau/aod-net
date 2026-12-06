@@ -120,6 +120,13 @@ class Stage2SelfHostTests(unittest.TestCase):
                 check=True,
             )
             self.assertEqual(s2["aod_commit"], head_proc.stdout.strip())
+            tree_proc = subprocess.run(
+                ["git", "-C", str(aod_root), "rev-parse", "HEAD^{tree}"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(s2["aod_tree"], tree_proc.stdout.strip())
 
         for key in (
             "origin_repository",
@@ -150,6 +157,10 @@ class Stage2SelfHostTests(unittest.TestCase):
         kernel_sha = _sha256_file(STAGE2_KERNEL_DEC)
         self.assertEqual(len(kernel_sha), 64)
         self.assertEqual(s2["dn02_kernel_sha256"], kernel_sha)
+
+        kernel_bin = ensure_stage2_kernel_bin()
+        self.assertEqual(s2["dn02_kernel_elf64_bytes"], kernel_bin.stat().st_size)
+        self.assertEqual(s2["dn02_kernel_elf64_sha256"], _sha256_file(kernel_bin))
 
     def test_stage2_kernel_af_unix_framed_dn02_session(self):
         kernel_bin = ensure_stage2_kernel_bin()

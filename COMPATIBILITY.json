@@ -121,10 +121,10 @@
     "status": "PASS",
     "aod_repository": "https://github.com/rpoyau/aod",
     "aod_branch": "r04/aod-integrated",
-    "aod_commit": "76e5f2cdef620f77adf6ee16fb292d0a30a3b9d6",
-    "aod_tree": "d9cebda751cc046d2e872cfa58e84537ef8a9583",
+    "aod_commit": "f16ab2b957bb45ad4f162ddfa889a8df19b46641",
+    "aod_tree": "d03b495035d1f99eef96b9b47b92034b1f59a272",
     "compiler_source": "dec/src/dec.dec",
-    "compiler_source_sha256": "2cab0b6dcdb49273418906205754bea4af610d4d5c4bc245ad74fd17f3c57620",
+    "compiler_source_sha256": "a576ec8cf04fb6cb270b289ce9423f5520c146dec96a458800dc9459e513cddb",
     "bootstrap_manifest": "dec/BOOTSTRAP_SEED.json",
     "bootstrap_script": "dec/bootstrap.sh",
     "bootstrap_seed": {
@@ -139,12 +139,14 @@
       "seed_elf64_sha256": "24521063f6fb419df52ae6f80c5cd07de86b9658361ef5c4ae344a1849e2a9c4"
     },
     "fixed_point_verified": true,
-    "stage2_sha256": "6d29cc94e544d375774e91bc724b6216b8e0e0f819b74f969329680bae4c05c5",
-    "stage3_sha256": "6d29cc94e544d375774e91bc724b6216b8e0e0f819b74f969329680bae4c05c5",
-    "stage2_bytes": 501393,
+    "stage2_sha256": "07aaa1b219ed502cd44749df47a0cda37d50474988f07063a5914ee62b9d4b4d",
+    "stage3_sha256": "07aaa1b219ed502cd44749df47a0cda37d50474988f07063a5914ee62b9d4b4d",
+    "stage2_bytes": 515980,
     "rust_runtime_dependency": "NONE (frozen stage0_bootstrap emits cold-start seed outside aod; aod/dec/bootstrap.sh verifies stage2 == stage3; compiled kernel is static libc-free ELF64)",
     "dn02_kernel_source": "stage2_num/dn02_kernel_daemon.dec",
     "dn02_kernel_sha256": "008b7ccd090a7779137f4887a11a2553d0b9f13dfd64c70fb2c319af9b901dd9",
+    "dn02_kernel_elf64_bytes": 87679,
+    "dn02_kernel_elf64_sha256": "29660a679e61894bff1c8a5aee372053f5f1a41b915339d23f7f18d3750d3a77",
     "transports_verified": ["/net/bus (stdio framed DN02)", "AF_UNIX (framed DN02)"],
     "six_python_plants_verified": ["bounce", "ballistic", "blackjack", "maze_nav", "rotation", "rotation_id"]
   }
