@@ -566,11 +566,11 @@ class R04ContinuedLearningTests(unittest.TestCase):
             )
             self.assertEqual(
                 identities["repositories"]["aod"]["commit"],
-                "12879eabeced1c265887732c11102cca883138e2",
+                "f52dabe6290f425ca58b994918c51a873be8495c",
             )
             self.assertEqual(
                 identities["repositories"]["aod"]["tree"],
-                "857489d3f58a2e27897afb6b337b5200f9c066e0",
+                "74610b1cb4f9fb3436f73bb3df9d6595c1f2b158",
             )
             self.assertEqual(
                 identities["toolchain_binaries"]["dec_compiler"]["sha256"],
