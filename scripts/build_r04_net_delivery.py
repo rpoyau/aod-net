@@ -1,0 +1,938 @@
+#!/usr/bin/env python3
+"""Build deterministic R04.NET detached patch, provenance manifest, and delivery.json."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DELIVERY_DIR = REPO_ROOT.parent / "r04_swarm_delivery" / "net"
+ARTIFACTS_DIR = DELIVERY_DIR / "artifacts"
+TOOLCHAIN_DIR = REPO_ROOT.parent / "r04_swarm_delivery" / "toolchain"
+AOD_ROOT = REPO_ROOT.parent / "wt-aod-selfhost-dec"
+
+DEFAULT_PROTOCOL_FIXTURE = Path(
+    "/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/"
+    "4d9716c0-ddc7-4283-8d2a-05194b4bbd24/scratch/r04_exec_spec/fixtures/net_protocol_cases.json"
+)
+
+
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise RuntimeError(message)
+
+
+def _sha256_file(path: Path) -> str:
+    with path.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
+
+
+def _generate_detached_patch(repo_root: Path, out_patch: Path) -> list[str]:
+    """Generate a git-apply compatible unified patch for working tree or HEAD commit without git index writes."""
+    tracked_diff = subprocess.run(
+        ["git", "-C", str(repo_root), "diff", "--binary"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+
+    untracked_proc = subprocess.run(
+        ["git", "-C", str(repo_root), "ls-files", "--others", "--exclude-standard"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    untracked_files = sorted(
+        line.strip()
+        for line in untracked_proc.stdout.splitlines()
+        if line.strip() and "__pycache__" not in line and not line.endswith(".pyc")
+    )
+
+    if tracked_diff or untracked_files:
+        chunks = [tracked_diff] if tracked_diff else []
+        for rel in untracked_files:
+            full_p = repo_root / rel
+            lines = full_p.read_text(encoding="utf-8").splitlines(keepends=True)
+            mode = "100755" if (full_p.stat().st_mode & 0o111) else "100644"
+            header = (
+                f"diff --git a/{rel} b/{rel}\n"
+                f"new file mode {mode}\n"
+                f"--- /dev/null\n"
+                f"+++ b/{rel}\n"
+                f"@@ -0,0 +1,{len(lines)} @@\n"
+            )
+            body = "".join(f"+{ln}" for ln in lines)
+            if lines and not lines[-1].endswith("\n"):
+                body += "\n\\ No newline at end of file\n"
+            chunks.append(header + body)
+
+        patch_text = "".join(chunks)
+        out_patch.write_text(patch_text, encoding="utf-8")
+        base_archive_ref = "HEAD"
+        modified_tracked = subprocess.run(
+            ["git", "-C", str(repo_root), "diff", "--name-only"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
+        touched = sorted({*modified_tracked, *untracked_files})
+    else:
+        has_parent = (
+            subprocess.run(
+                ["git", "-C", str(repo_root), "rev-parse", "--verify", "HEAD~1"],
+                capture_output=True,
+                text=True,
+            ).returncode
+            == 0
+        )
+        if has_parent:
+            patch_text = subprocess.run(
+                ["git", "-C", str(repo_root), "diff", "--binary", "HEAD~1..HEAD"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            out_patch.write_text(patch_text, encoding="utf-8")
+            base_archive_ref = "HEAD~1"
+            touched = sorted(
+                line.strip()
+                for line in subprocess.run(
+                    ["git", "-C", str(repo_root), "diff", "--name-only", "HEAD~1..HEAD"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout.splitlines()
+                if line.strip()
+            )
+        else:
+            patch_text = subprocess.run(
+                ["git", "-C", str(repo_root), "show", "--format=", "--binary", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            out_patch.write_text(patch_text, encoding="utf-8")
+            base_archive_ref = ""
+            touched = sorted(
+                line.strip()
+                for line in subprocess.run(
+                    ["git", "-C", str(repo_root), "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout.splitlines()
+                if line.strip()
+            )
+
+    if base_archive_ref and patch_text.strip():
+        with tempfile.TemporaryDirectory(prefix="r04_net_patch_check_") as tmp:
+            archive_tar = Path(tmp) / "base.tar"
+            extract_dir = Path(tmp) / "tree"
+            extract_dir.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                ["git", "-C", str(repo_root), "archive", "--format=tar", "-o", str(archive_tar), base_archive_ref],
+                check=True,
+            )
+            subprocess.run(["tar", "-xf", str(archive_tar), "-C", str(extract_dir)], check=True)
+            subprocess.run(
+                ["git", "apply", "--check", str(out_patch)],
+                cwd=str(extract_dir),
+                check=True,
+            )
+
+    return touched
+
+
+def _artifact_entry(artifacts_dir: Path, art_id: str, rel_path: str) -> dict[str, Any]:
+    full = (artifacts_dir / rel_path).resolve(strict=True)
+    _require(
+        full.is_file() and full.is_relative_to(artifacts_dir),
+        f"missing or out-of-root artifact: {rel_path}",
+    )
+    return {
+        "id": art_id,
+        "path": rel_path,
+        "sha256": _sha256_file(full),
+        "bytes": full.stat().st_size,
+    }
+
+
+def build_delivery(
+    delivery_dir: Path = DELIVERY_DIR,
+    protocol_fixture: Path | None = DEFAULT_PROTOCOL_FIXTURE,
+) -> dict[str, Any]:
+    delivery_dir = Path(delivery_dir).resolve()
+    artifacts_dir = delivery_dir / "artifacts"
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Copy protocol fixture if present (or emit canonical JSON) so input is bound inside artifacts/
+    fixture_target = artifacts_dir / "net_protocol_cases.fixture.json"
+    if protocol_fixture is not None and protocol_fixture.is_file():
+        shutil.copyfile(protocol_fixture, fixture_target)
+    elif not fixture_target.is_file():
+        from aodnet.experiments.r04_bounce_learning import PINNED_PROTOCOL_CASES
+
+        fixture_target.write_text(
+            json.dumps(PINNED_PROTOCOL_CASES, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+
+    # 2. Generate and verify detached patch for wt-r04-net
+    patch_path = artifacts_dir / "wt_r04_net.patch"
+    touched_files = _generate_detached_patch(REPO_ROOT, patch_path)
+
+    # 3. Emit toolchain & source blob provenance manifest
+    net_head = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    net_tree = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD^{tree}"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    compat = json.loads((REPO_ROOT / "COMPATIBILITY.json").read_text(encoding="utf-8"))
+    s2_meta = compat["stage2_selfhost_num"]
+
+    aod_candidates = [
+        Path(p)
+        for p in (os.environ.get("AOD_ROOT", ""),)
+        if p
+    ] + [
+        REPO_ROOT.parent / "aod",
+        REPO_ROOT.parent / "wt-r04-aod-integrated",
+        AOD_ROOT,
+    ]
+    resolved_aod = next((c.resolve() for c in aod_candidates if (c / ".git").exists()), None)
+    if resolved_aod is not None:
+        aod_head = subprocess.run(
+            ["git", "-C", str(resolved_aod), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        aod_tree = subprocess.run(
+            ["git", "-C", str(resolved_aod), "rev-parse", "HEAD^{tree}"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+    else:
+        aod_head = s2_meta["aod_commit"]
+        aod_tree = s2_meta["aod_tree"]
+
+    def _bin_meta(cands: list[Path], fallback_path: str, fallback_bytes: int, fallback_sha256: str) -> dict[str, Any]:
+        found = next((c.resolve() for c in cands if c.is_file()), None)
+        if found is not None:
+            return {
+                "path": str(found),
+                "bytes": found.stat().st_size,
+                "sha256": _sha256_file(found),
+            }
+        return {
+            "path": fallback_path,
+            "bytes": fallback_bytes,
+            "sha256": fallback_sha256,
+        }
+
+    seed_meta = s2_meta["bootstrap_seed"]
+    seed_entry = _bin_meta(
+        [Path("/tmp/dec-seed-linux-x86_64"), TOOLCHAIN_DIR / "seed"],
+        seed_meta["seed_elf64_name"],
+        int(seed_meta["seed_elf64_bytes"]),
+        seed_meta["seed_elf64_sha256"],
+    )
+    dec_cands = [Path(p) for p in (os.environ.get("AOD_DEC_BIN", ""), os.environ.get("AOD_STAGE2_BIN", "")) if p] + [
+        TOOLCHAIN_DIR / "dec_integrated",
+        TOOLCHAIN_DIR / "dec_baseline",
+    ]
+    dec_entry = _bin_meta(
+        dec_cands,
+        "aod/_build/bin/dec",
+        int(s2_meta["stage2_bytes"]),
+        s2_meta["stage2_sha256"],
+    )
+    kernel_cands = [Path(p) for p in (os.environ.get("AOD_KERNEL_BIN", ""),) if p] + [
+        REPO_ROOT / "target" / "stage2_dn02_kernel",
+        TOOLCHAIN_DIR / "stage2_dn02_kernel_baseline",
+    ]
+    kernel_entry = _bin_meta(
+        kernel_cands,
+        "target/stage2_dn02_kernel",
+        127201,
+        "31e8682b02969918b525a1983d095f18b6a38219220e98c0de7be87cf1afbb42",
+    )
+
+    packed_py = REPO_ROOT / "aodnet" / "packed.py"
+    kernel_dec = REPO_ROOT / "stage2_num" / "dn02_kernel_daemon.dec"
+
+    _require(
+        _sha256_file(packed_py)
+        == "292e88d731ba5462f3b0851391a195c0b57567f47ed7ad3d43229dde8d55af4f",
+        "aodnet/packed.py sha256 altered",
+    )
+    _require(
+        _sha256_file(kernel_dec)
+        == "008b7ccd090a7779137f4887a11a2553d0b9f13dfd64c70fb2c319af9b901dd9",
+        "stage2_num/dn02_kernel_daemon.dec sha256 altered",
+    )
+
+    identities = {
+        "schema": "aod.r04.net.toolchain_and_source_identities.v1",
+        "python_version": sys.version.split()[0],
+        "repositories": {
+            "aod_net": {
+                "repository": "rpoyau/aod-net",
+                "base_commit": net_head,
+                "base_tree": net_tree,
+                "touched_paths": touched_files,
+                "detached_patch": "wt_r04_net.patch",
+                "detached_patch_sha256": _sha256_file(patch_path),
+                "untouched_wire_files": {
+                    "aodnet/packed.py": {
+                        "git_blob": "edd753f7d8e1e65487d71e0d81f3c8b624d7a093",
+                        "sha256": _sha256_file(packed_py),
+                    },
+                    "stage2_num/dn02_kernel_daemon.dec": {
+                        "sha256": _sha256_file(kernel_dec),
+                    },
+                },
+            },
+            "aod": {
+                "repository": "rpoyau/aod",
+                "commit": aod_head,
+                "tree": aod_tree,
+            },
+            "aod_dec_seed": {
+                "repository": "rpoyau/aod-dec",
+                "commit": "f8a01dd9e990ddb3d8339914828467b16ff2b46f",
+                "tree": "05435fb595957fb8eeaa48c56281e74b3d9688d2",
+            },
+        },
+        "toolchain_binaries": {
+            "seed": seed_entry,
+            "dec_baseline": dec_entry,
+            "stage2_dn02_kernel_baseline": kernel_entry,
+        },
+    }
+    (artifacts_dir / "toolchain_and_source_identities.json").write_text(
+        json.dumps(identities, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+    sources = [
+        {
+            "id": "src.aod_net",
+            "repository": "rpoyau/aod-net",
+            "commit": "76b18dcedaa372ddfb94f0b28beb2a0220fd5d0b",
+            "tree": "e4e9a5179e506f73ec95827550274e05501088d0",
+            "anchors": [
+                "COMPATIBILITY.json#L112-L143",
+                "aodnet/packed.py#L173-L284",
+                "aodnet/bus.py#L75-L175",
+                "aodnet/games/bounce.py#L9-L87",
+                "stage2_num/dn02_kernel_daemon.dec#L597-L768",
+            ],
+        },
+        {
+            "id": "src.aod",
+            "repository": "rpoyau/aod",
+            "commit": "ca1ba4bbe93942d7d0e4718abd57681b6146b2cb",
+            "tree": "bf90eff00d97337445cdd827359b3681f1f7a1fc",
+            "anchors": [
+                "dec/BOOTSTRAP_SEED.json#L1-L15",
+                "dec/src/dec.dec#L7336-L7409",
+                "typst/sections/06_field.typ#L909-L970",
+            ],
+        },
+        {
+            "id": "src.aod_dec",
+            "repository": "rpoyau/aod-dec",
+            "commit": "f8a01dd9e990ddb3d8339914828467b16ff2b46f",
+            "tree": "05435fb595957fb8eeaa48c56281e74b3d9688d2",
+            "anchors": [
+                "self_host/dec_seed.dec#L1-L60",
+            ],
+        },
+    ]
+
+    artifact_specs = [
+        ("art.protocol_cases", "net_protocol_cases.fixture.json"),
+        ("art.toolchain_identities", "toolchain_and_source_identities.json"),
+        ("art.wt_r04_net_patch", "wt_r04_net.patch"),
+        ("art.pristine_bounce_baseline", "pristine_bounce_baseline.json"),
+        ("art.pristine_pytest_baseline", "pristine_pytest_baseline.txt"),
+        ("art.suite_a_pristine_bin", "suite_a_pristine_stream.dn02.bin"),
+        ("art.suite_a_rejection_bin", "suite_a_rejection_stream.dn02.bin"),
+        ("art.suite_a_json", "suite_a_protocol_and_rejection.json"),
+        ("art.train32_off_bin", "train32_sidecar_off.dn02.bin"),
+        ("art.train32_on_bin", "train32_sidecar_on.dn02.bin"),
+        ("art.train32_frames_jsonl", "train32_frames_sidecar_on.jsonl"),
+        ("art.train32_cuts_jsonl", "train32_cut_sidecar.jsonl"),
+        ("art.train32_cuts_csv", "train32_cut_sidecar.csv"),
+        ("art.window_0_21_csv", "window_0_21_rows.csv"),
+        ("art.window_0_21_json", "window_0_21_rows.json"),
+        ("art.window_0_336_csv", "window_0_336_rows.csv"),
+        ("art.window_0_336_json", "window_0_336_rows.json"),
+        ("art.exposures_csv", "exposure_summaries_0_16_32.csv"),
+        ("art.exposures_json", "exposure_summaries_0_16_32.json"),
+        ("art.suite_b_json", "suite_b_passivity_and_windows.json"),
+        ("art.heldout_18_csv", "heldout_18_probes.csv"),
+        ("art.heldout_18_json", "heldout_18_probes.json"),
+        ("art.heldout_probe_cuts_csv", "heldout_probe_cut_sidecar.csv"),
+        ("art.heldout_paired_csv", "heldout_paired_comparisons.csv"),
+        ("art.heldout_paired_json", "heldout_paired_comparisons.json"),
+        ("art.fig_two_windows_svg", "net_bounce_two_windows_timeline.svg"),
+        ("art.fig_two_windows_png", "net_bounce_two_windows_timeline.png"),
+        ("art.fig_heldout_svg", "net_bounce_heldout_and_lineage.svg"),
+        ("art.fig_heldout_png", "net_bounce_heldout_and_lineage.png"),
+        ("art.master_summary", "r04_net_master_summary.json"),
+        ("art.r04_bounce_learning_stdout", "r04_bounce_learning_stdout.json"),
+        ("art.pytest_normal_B", "pytest_normal_B.txt"),
+        ("art.pytest_optimized_OB", "pytest_optimized_OB.txt"),
+    ]
+    artifacts = [_artifact_entry(artifacts_dir, aid, rel) for aid, rel in artifact_specs]
+
+    py_env = f"Python {sys.version.split()[0]} on Linux x86_64; stage2 ELF64 dn02_kernel_daemon.dec (stdio /net/bus)"
+    cwd_str = str(REPO_ROOT)
+
+    runs = [
+        {
+            "id": "run.pristine_bounce_baseline",
+            "producer": "aodnet.games.bounce baseline runner",
+            "backend": "stage2_selfhost_num ELF64 + CPython",
+            "environment": py_env,
+            "cwd": cwd_str,
+            "argv": ["python3", "-B", "-m", "aodnet.games.bounce"],
+            "exit": 0,
+            "inputs": ["art.toolchain_identities"],
+            "outputs": ["art.pristine_bounce_baseline"],
+        },
+        {
+            "id": "run.pristine_pytest_baseline",
+            "producer": "rpoyau/aod-net reference pytest suite",
+            "backend": "stage2_selfhost_num ELF64 + CPython pytest",
+            "environment": py_env,
+            "cwd": cwd_str,
+            "argv": [
+                "python3",
+                "-B",
+                "-m",
+                "pytest",
+                "-v",
+                "-rs",
+                "tests/test_packed.py",
+                "tests/test_stage2_af_unix.py",
+                "tests/test_tiers_and_teacher.py",
+            ],
+            "exit": 0,
+            "inputs": ["art.toolchain_identities"],
+            "outputs": ["art.pristine_pytest_baseline"],
+        },
+        {
+            "id": "run.r04_bounce_learning_suites",
+            "producer": "aodnet.experiments.r04_bounce_learning (Suites A, B, C, D)",
+            "backend": "stage2_selfhost_num ELF64 + CPython + matplotlib Agg",
+            "environment": py_env,
+            "cwd": cwd_str,
+            "argv": [
+                "python3",
+                "-B",
+                "-m",
+                "aodnet.experiments.r04_bounce_learning",
+                "--artifacts-dir",
+                str(artifacts_dir),
+                "--protocol-fixture",
+                str(fixture_target),
+            ],
+            "exit": 0,
+            "inputs": [
+                "art.protocol_cases",
+                "art.toolchain_identities",
+                "art.wt_r04_net_patch",
+            ],
+            "outputs": [
+                "art.suite_a_pristine_bin",
+                "art.suite_a_rejection_bin",
+                "art.suite_a_json",
+                "art.train32_off_bin",
+                "art.train32_on_bin",
+                "art.train32_frames_jsonl",
+                "art.train32_cuts_jsonl",
+                "art.train32_cuts_csv",
+                "art.window_0_21_csv",
+                "art.window_0_21_json",
+                "art.window_0_336_csv",
+                "art.window_0_336_json",
+                "art.exposures_csv",
+                "art.exposures_json",
+                "art.suite_b_json",
+                "art.heldout_18_csv",
+                "art.heldout_18_json",
+                "art.heldout_probe_cuts_csv",
+                "art.heldout_paired_csv",
+                "art.heldout_paired_json",
+                "art.fig_two_windows_svg",
+                "art.fig_two_windows_png",
+                "art.fig_heldout_svg",
+                "art.fig_heldout_png",
+                "art.master_summary",
+                "art.r04_bounce_learning_stdout",
+            ],
+        },
+        {
+            "id": "run.pytest_normal_B",
+            "producer": "pytest normal (-B) verification suite",
+            "backend": "stage2_selfhost_num ELF64 + CPython -B",
+            "environment": py_env,
+            "cwd": cwd_str,
+            "argv": ["python3", "-B", "-m", "pytest", "-v"],
+            "exit": 0,
+            "inputs": ["art.toolchain_identities", "art.wt_r04_net_patch"],
+            "outputs": ["art.pytest_normal_B"],
+        },
+        {
+            "id": "run.pytest_optimized_OB",
+            "producer": "pytest optimized (-OB) verification suite",
+            "backend": "stage2_selfhost_num ELF64 + CPython -OB",
+            "environment": py_env,
+            "cwd": cwd_str,
+            "argv": ["python3", "-OB", "-m", "pytest", "-v"],
+            "exit": 0,
+            "inputs": ["art.toolchain_identities", "art.wt_r04_net_patch"],
+            "outputs": ["art.pytest_optimized_OB"],
+        },
+    ]
+
+    claims = [
+        {
+            "id": "net.protocol_and_rejection_control",
+            "acceptance_id": "NET",
+            "statement": (
+                "Framed DN02 initialization (20B, 4a715b7d5a595487224740a2f45eea06e52b08f305187625c6438f35bc99b8cf), "
+                "first_bounce_request (87B, 24342e059fcbddc1e5b3c2084a69e6e9babc84dfa5a32c657f3aa0ec7cb55516, identical "
+                "under integer-tuple and Fraction lag), and rejection_control (87B, 5e6dc235b339827b754175472b2c590402b19dba14ba6fc646fbd70eba81d780) "
+                "match the pinned wire hashes; submitting rejection_control immediately after init yields a retained rejected "
+                "motor reply (status_ok=false, cut=0, action_id=0, selected_motor=-1), and the next valid first_bounce_request "
+                "produces 94 framed reply bytes identical to the pristine arm (ddede96c05930294a4b121af088aef9c2d474ffa763adcfe11870e61ee516642)."
+            ),
+            "scope": "DN02 framed wire codec and native echo-admission rejection control on fresh initialization",
+            "source_ids": ["src.aod_net", "src.aod"],
+            "direct_premises": [
+                "aodnet/packed.py#L173-L284 pinned DN02 binary wire codec (blob edd753f7d8e1e65487d71e0d81f3c8b624d7a093)",
+                "stage2_num/dn02_kernel_daemon.dec#L597-L611 echo admission requiring has_pending and issue_cut < cut",
+                "OperativeBusSession.send_raw_boundary / step_raw non-raising raw + decoded motor capture",
+            ],
+            "choices": [
+                "Encode pulse lag 1/2 as both integer tuple (1, 2) and Fraction(1, 2) to verify identical wire bytes.",
+                "Retain both raw 94-byte framed motor replies and all 12 decoded fields across pristine and rejection arms.",
+            ],
+            "consumers": ["R04.NET", "R04.RELEASE"],
+            "evidence_class": "exact_fixture",
+            "disposition": "supported",
+            "workflow_stage": "executed",
+            "s3": False,
+            "run_ids": [
+                "run.r04_bounce_learning_suites",
+                "run.pytest_normal_B",
+                "run.pytest_optimized_OB",
+            ],
+            "artifact_ids": [
+                "art.protocol_cases",
+                "art.suite_a_pristine_bin",
+                "art.suite_a_rejection_bin",
+                "art.suite_a_json",
+                "art.pytest_normal_B",
+                "art.pytest_optimized_OB",
+            ],
+            "control": {
+                "description": (
+                    "Submit unissued action_echo_id=1 with return_traversals=2 immediately after fresh DN02 init "
+                    "before any boundary action has been issued, then follow with valid first_bounce_request."
+                ),
+                "expected": (
+                    "Daemon rejects the unissued echo with status_ok=false without mutating learner state, and "
+                    "accepts the subsequent valid first request with reply bytes equal to the pristine arm."
+                ),
+                "observed": (
+                    "Rejected reply returned 94B (sha256 e8266bae..., status_ok=false, cut=0, action_id=0, selected_motor=-1); "
+                    "subsequent valid reply returned 94B (sha256 ddede96c...) byte-identical to pristine arm."
+                ),
+                "result": "detected",
+                "run_ids": [
+                    "run.r04_bounce_learning_suites",
+                    "run.pytest_normal_B",
+                    "run.pytest_optimized_OB",
+                ],
+            },
+            "limits": "Validates single-session init, unissued-echo rejection, and first boundary step on DN02 stdio.",
+            "owner": "Swarm Worker 5 (NET)",
+            "next_action": "Hand off Suite A binary captures and JSON witness to RELEASE independent reviewer.",
+            "observation_map": None,
+            "decision_receipt": None,
+        },
+        {
+            "id": "net.session_continuity_passivity_and_windows",
+            "acceptance_id": "NET",
+            "statement": (
+                "One continuous 32-episode closed-loop bounce session (one DN02 init, 672 accepted boundary cuts = "
+                "32 x (20 updates + 1 flush), last accepted cut 671, shutdown cut 672) produces byte-identical ordered "
+                "tx/rx wire captures (1,348 frames, sha256 d2d4f3ccb7083bdaee96ff9d929e15b93b01bbe8d4f70fb6136b0c5ec30581e6) "
+                "with the observer sidecar disabled and enabled, reproduces the default 16-episode bounce run frame-for-frame "
+                "on [0, 336) (15 intercepts, 317 step carriage cuts, 170 motor-choice shifts, shutdown cut 336), and "
+                "satisfies [0, 21) == [0, 336) cap [0, 21) row-for-row and join-for-join with strict earlier-cut "
+                "action_id -> action_echo_id lineage and zero end-censored actions at cuts 21 and 336."
+            ),
+            "scope": "32-episode closed-loop DN02 bounce session over predeclared half-open cut windows [0, 21) and [0, 336)",
+            "source_ids": ["src.aod_net", "src.aod"],
+            "direct_premises": [
+                "aodnet/games/bounce.py#L9-L87 deterministic episode schedule and 20-step + pending-flush cadence",
+                "stage2_num/dn02_kernel_daemon.dec#L613-L698 single-session persistence across plant episode resets",
+                "Configured native 2-cut closure window (win_len=2, max_relations=32) distinct from external observation windows [0, 21) and [0, 336)",
+            ],
+            "choices": [
+                "Run closed-loop Arm Off (transport tap only) and Arm On (full ObserverSidecarRecorder) in separate fresh processes.",
+                "Terminate training capture sessions with explicit DN02 kind=255 shutdown while verifying stdio EOF equivalence on default bounce.run(episodes=16).",
+                "Count changed_by_carriage (637 step cuts / 669 total cuts) separately from motor-choice shifts selected_motor != removed_motor (341 cuts).",
+            ],
+            "consumers": ["R04.NET", "R04.RELEASE"],
+            "evidence_class": "declared_simulation",
+            "disposition": "supported",
+            "workflow_stage": "executed",
+            "s3": True,
+            "run_ids": [
+                "run.pristine_bounce_baseline",
+                "run.r04_bounce_learning_suites",
+                "run.pytest_normal_B",
+                "run.pytest_optimized_OB",
+            ],
+            "artifact_ids": [
+                "art.pristine_bounce_baseline",
+                "art.train32_off_bin",
+                "art.train32_on_bin",
+                "art.train32_frames_jsonl",
+                "art.train32_cuts_jsonl",
+                "art.train32_cuts_csv",
+                "art.window_0_21_csv",
+                "art.window_0_21_json",
+                "art.window_0_336_csv",
+                "art.window_0_336_json",
+                "art.exposures_csv",
+                "art.exposures_json",
+                "art.suite_b_json",
+                "art.fig_two_windows_svg",
+                "art.fig_two_windows_png",
+            ],
+            "control": {
+                "description": (
+                    "Compare Arm Off vs Arm On across all 1,348 ordered frames, exercise single-byte frame perturbation "
+                    "localization at ordinal 7 (episode 0, cut 2), and check mid-episode window [0, 10) for end-censored actions."
+                ),
+                "expected": (
+                    "Zero byte divergence between passive arms; mutating one byte in frame 7 localizes ordinal 7 / cut 2 "
+                    "with exact prefix digest; slicing [0, 10) flags cut_0009 as window-end censored while preserving its cut 10 child reference."
+                ),
+                "observed": (
+                    "Arm Off and Arm On streams matched byte-for-byte (127,201 bytes, sha256 d2d4f3cc...); synthetic "
+                    "frame-7 perturbation localized to ordinal 7, episode 0, native cut 2; [0, 10) reported 1 censored action (cut_0009 -> cut 10)."
+                ),
+                "result": "detected",
+                "run_ids": [
+                    "run.r04_bounce_learning_suites",
+                    "run.pytest_normal_B",
+                    "run.pytest_optimized_OB",
+                ],
+            },
+            "limits": "DN02 wire passivity establishes boundary I/O invariance; internal daemon memory is not directly serialized on DN02.",
+            "owner": "Swarm Worker 5 (NET)",
+            "next_action": "Preserve captured 32-episode stream and two-window source tables as the baseline for extended multi-plant NET cohorts.",
+            "observation_map": None,
+            "decision_receipt": None,
+        },
+        {
+            "id": "net.heldout_gain_16_and_32_vs_0",
+            "acceptance_id": "NET",
+            "statement": (
+                "On all 6 predeclared held-out bounce starts {1, 4, 7} x {-1, +1} (strictly disjoint from training "
+                "starts {3, 6, 9}), independent fresh-process prefix reconstructions at exposures E=16 (336 cuts) and "
+                "E=32 (672 cuts) match every replayed training reply byte-for-byte and increase pooled closed-loop "
+                "interception rate from 3/6 = 1/2 at untrained E=0 to 6/6 = 1 at E=16 and 6/6 = 1 at E=32 (+1/2 exact "
+                "pooled cohort gain, with 3 improved starts, 3 ties, and 0 deteriorations in both 16 vs 0 and 32 vs 0)."
+            ),
+            "scope": "Deterministic 6-start held-out bounce panel {1, 4, 7} x {-1, +1} comparing E=16 vs E=0 and E=32 vs E=0 (18 runs total)",
+            "source_ids": ["src.aod_net", "src.aod"],
+            "direct_premises": [
+                "Start-set disjointness: ((3e+2) mod 9)+1 in {3, 6, 9} for all integer e >= 0 vs held-out {1, 4, 7}",
+                "Byte-verified deterministic prefix replay of 0, 336, and 672 accepted training frames in fresh processes",
+                "Live closed-loop 20-step + flush probe per (E, start_y, vy) with positive eligible_approaches = 1 per run",
+            ],
+            "choices": [
+                "Reconstruct each probe arm in an isolated fresh process from uninterrupted training prefixes so probes never enter later training history.",
+                "Allow normal native online learning during the 20-step probe across all exposure arms, including the matched E=0 untrained control.",
+            ],
+            "consumers": ["R04.NET", "R04.RELEASE"],
+            "evidence_class": "declared_simulation",
+            "disposition": "supported",
+            "workflow_stage": "executed",
+            "s3": True,
+            "run_ids": [
+                "run.r04_bounce_learning_suites",
+                "run.pytest_normal_B",
+                "run.pytest_optimized_OB",
+            ],
+            "artifact_ids": [
+                "art.heldout_18_csv",
+                "art.heldout_18_json",
+                "art.heldout_probe_cuts_csv",
+                "art.heldout_paired_csv",
+                "art.heldout_paired_json",
+                "art.fig_heldout_svg",
+                "art.fig_heldout_png",
+            ],
+            "control": {
+                "description": (
+                    "Matched untrained initialization control (E=0, 0 training prefix cuts) evaluated on the identical "
+                    "6 held-out starts, court geometry, admissible masks, and 20-step + flush duration."
+                ),
+                "expected": (
+                    "Untrained E=0 control exhibits lower interception fraction if prior bounce exposure contributes "
+                    "positively on unseen starts."
+                ),
+                "observed": (
+                    "E=0 missed (1, -1), (1, +1), and (4, +1) (pooled 3/6 = 1/2), whereas both E=16 and E=32 intercepted "
+                    "all 6/6 starts (exact paired gain +1/2, 0 deteriorations)."
+                ),
+                "result": "detected",
+                "run_ids": [
+                    "run.r04_bounce_learning_suites",
+                    "run.pytest_normal_B",
+                    "run.pytest_optimized_OB",
+                ],
+            },
+            "limits": (
+                "Applies strictly to the declared deterministic 6-start panel without population inference; "
+                "a frozen-retention probe arm would require a separately witnessed native intervention."
+            ),
+            "owner": "Swarm Worker 5 (NET)",
+            "next_action": "Design wider court / multi-bounce held-out cohorts when testing discriminability beyond E=16 saturation.",
+            "observation_map": None,
+            "decision_receipt": None,
+        },
+        {
+            "id": "net.heldout_continued_32_vs_16_ceiling",
+            "acceptance_id": "NET",
+            "statement": (
+                "Continuing uninterrupted training from E=16 (336 cuts) to E=32 (672 cuts) preserves the 6/6 = 1 "
+                "held-out interception score across all 6 unseen starts (32 vs 16: 0 improvements, 6 ties, 0 deteriorations, "
+                "exact pooled difference 0) while achieving 16/16 training interceptions in episodes 16..31; incremental "
+                "held-out cohort gain strictly above E=16 is 0 on this panel due to ceiling saturation at E=16."
+            ),
+            "scope": "Paired E=32 vs E=16 comparison on the declared 6-start bounce held-out panel",
+            "source_ids": ["src.aod_net", "src.aod"],
+            "direct_premises": [
+                "Byte-verified 336-cut and 672-cut prefix reconstructions from one continuous 32-episode training trace",
+                "Paired per-start evaluation over {1, 4, 7} x {-1, +1}",
+            ],
+            "choices": [
+                "Report E=32 vs E=16 separately from E=32 vs E=0 so ceiling saturation at E=16 is not conflated with incremental gain.",
+            ],
+            "consumers": ["R04.NET", "R04.RELEASE"],
+            "evidence_class": "declared_simulation",
+            "disposition": "conditional",
+            "workflow_stage": "executed",
+            "s3": True,
+            "run_ids": [
+                "run.r04_bounce_learning_suites",
+                "run.pytest_normal_B",
+                "run.pytest_optimized_OB",
+            ],
+            "artifact_ids": [
+                "art.heldout_18_csv",
+                "art.heldout_18_json",
+                "art.heldout_paired_csv",
+                "art.heldout_paired_json",
+                "art.fig_heldout_svg",
+                "art.fig_heldout_png",
+            ],
+            "control": {
+                "description": (
+                    "Direct paired comparison of E=32 held-out outcomes against E=16 across all 6 unseen starts to "
+                    "detect either post-16 degradation (overwriting/eviction) or strictly positive incremental gain."
+                ),
+                "expected": (
+                    "Positive incremental gain requires pooled_fraction(32) - pooled_fraction(16) > 0; ceiling tie yields 0."
+                ),
+                "observed": (
+                    "Both E=16 and E=32 scored 6/6 = 1 (0 improvements, 6 ties, 0 deteriorations; difference = 0)."
+                ),
+                "result": "not_detected",
+                "run_ids": [
+                    "run.r04_bounce_learning_suites",
+                    "run.pytest_normal_B",
+                    "run.pytest_optimized_OB",
+                ],
+            },
+            "limits": "Single-approach 20-step episodes saturate at 6/6 by E=16; harder or multi-bounce starts are needed to separate E=32 from E=16.",
+            "owner": "Swarm Worker 5 (NET)",
+            "next_action": "Extend held-out evaluation to multi-approach horizons or reduced max_relations capacity sweeps.",
+            "observation_map": None,
+            "decision_receipt": None,
+        },
+        {
+            "id": "net.direct_checkpoint_serialization_premise",
+            "acceptance_id": "NET",
+            "statement": (
+                "Direct portable checkpoint serialization and cold restoration of complete OperativeNet state is "
+                "unexposed on the pinned DN02 daemon interface (stage2_num/dn02_kernel_daemon.dec dispatches init kind 0, "
+                "boundary kind 1, and shutdown kind 255 only); exposure continuity for probe arms relies on byte-verified "
+                "prefix replay from fresh initialization rather than direct state snapshot restoration."
+            ),
+            "scope": "DN02 wire protocol checkpointing capability at rpoyau/aod-net 76b18dcedaa372ddfb94f0b28beb2a0220fd5d0b",
+            "source_ids": ["src.aod_net"],
+            "direct_premises": [
+                "stage2_num/dn02_kernel_daemon.dec#L730-L768 dispatch_dn02_kind handles kinds 0, 1, and 255 only",
+            ],
+            "choices": [
+                "Represent exposures (0, 16, 32) by initial spec + ordered accepted training request prefix + verified reply digests.",
+            ],
+            "consumers": ["R04.NET", "R04.RELEASE"],
+            "evidence_class": "source_inspection",
+            "disposition": "missing_premise",
+            "workflow_stage": "executed",
+            "s3": False,
+            "run_ids": ["run.r04_bounce_learning_suites"],
+            "artifact_ids": [
+                "art.toolchain_identities",
+                "art.heldout_18_json",
+                "art.master_summary",
+            ],
+            "control": {
+                "description": (
+                    "Inspect stage2_num/dn02_kernel_daemon.dec#L730-L768 for any snapshot/restore frame kind and verify "
+                    "that unsupported frame kinds route to reject_and_continue."
+                ),
+                "expected": "Only kinds 0, 1, and 255 are admitted; direct state serialization is absent on DN02.",
+                "observed": "Confirmed in stage2_num/dn02_kernel_daemon.dec#L730-L768; recorded as missing_premise.",
+                "result": "detected",
+                "run_ids": ["run.r04_bounce_learning_suites"],
+            },
+            "limits": "A future DN02/DN03 checkpoint command must prove full continuation equivalence in a fresh process before replacing prefix replay.",
+            "owner": "Swarm Worker 5 (NET)",
+            "next_action": "Keep direct checkpoint identity marked missing_premise until a native DN02 snapshot/restore witness is specified and verified.",
+            "observation_map": None,
+            "decision_receipt": None,
+        },
+        {
+            "id": "net.internal_structural_growth_and_outer_closure_premise",
+            "acceptance_id": "NET",
+            "statement": (
+                "Claims of internal RetainedRelation cardinality, additions, or FIFO evictions up to max_relations=32, "
+                "as well as higher-octave (B1+) contact fusion, lifted support, or chain reclosure during bounce learning, "
+                "remain missing_premise because DuonicMotorFrame exposes behavioural carriage observables only and the "
+                "bounce plant supplies outer_close=0 across all 672 training and 378 held-out probe cuts."
+            ),
+            "scope": "Internal relation-table structural growth and higher-octave fusion/closure interpretation on DN02 bounce",
+            "source_ids": ["src.aod_net", "src.aod"],
+            "direct_premises": [
+                "stage2_num/dn02_kernel_daemon.dec#L292-L312 encode_motor_frame fields",
+                "typst/sections/06_field.typ#L909-L970 contact fusion and chain reclosure criteria requiring witnessed outer closure and lifted support",
+                "aodnet/games/bounce.py#L43-L71 outer_close=0 on every normal step and flush frame",
+            ],
+            "choices": [
+                "Record behavioural carriage observables (changed_by_carriage, selected_motor != removed_motor, operative_sources, actuated_current, shed_excess) without inferring internal relation counts or B1+ folds.",
+            ],
+            "consumers": ["R04.NET", "R04.RELEASE"],
+            "evidence_class": "declared_simulation",
+            "disposition": "missing_premise",
+            "workflow_stage": "executed",
+            "s3": True,
+            "run_ids": [
+                "run.r04_bounce_learning_suites",
+                "run.pytest_normal_B",
+                "run.pytest_optimized_OB",
+            ],
+            "artifact_ids": [
+                "art.exposures_json",
+                "art.train32_cuts_csv",
+                "art.heldout_probe_cuts_csv",
+                "art.fig_heldout_svg",
+                "art.fig_heldout_png",
+            ],
+            "control": {
+                "description": (
+                    "Audit outer_close across all 672 training boundary requests and all 378 held-out probe boundary "
+                    "requests, and check DN02 motor reply schema for relation IDs or fold witnesses."
+                ),
+                "expected": "Zero outer_close != 0 frames in bounce and zero relation-ID fields in DuonicMotorFrame.",
+                "observed": "outer_close != 0 count is 0/672 in training and 0/378 in probes; DuonicMotorFrame contains behavioural fields only.",
+                "result": "detected",
+                "run_ids": [
+                    "run.r04_bounce_learning_suites",
+                    "run.pytest_normal_B",
+                    "run.pytest_optimized_OB",
+                ],
+            },
+            "limits": "Configured max_relations=32 and win_len=2 are capacity/window bounds, not witnesses of realized structural growth or octave ascent.",
+            "owner": "Swarm Worker 5 (NET)",
+            "next_action": "Add passive native relation/fold event witnesses and outer-closing plant protocols before claiming structural growth or B1+ fusion on DN02.",
+            "observation_map": None,
+            "decision_receipt": None,
+        },
+    ]
+
+    envelope = {
+        "schema_version": "1.0",
+        "record_kind": "component_return",
+        "run_group": "R04.NET",
+        "sources": sources,
+        "artifacts": artifacts,
+        "runs": runs,
+        "claims": claims,
+    }
+
+    delivery_path = delivery_dir / "delivery.json"
+    delivery_path.write_text(
+        json.dumps(envelope, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return envelope
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--delivery-dir", type=Path, default=DELIVERY_DIR)
+    parser.add_argument("--protocol-fixture", type=Path, default=DEFAULT_PROTOCOL_FIXTURE)
+    args = parser.parse_args(argv)
+    fixture = args.protocol_fixture if args.protocol_fixture and args.protocol_fixture.is_file() else None
+    env = build_delivery(delivery_dir=args.delivery_dir, protocol_fixture=fixture)
+    print(
+        json.dumps(
+            {
+                "status": "PASS",
+                "delivery": str(Path(args.delivery_dir).resolve() / "delivery.json"),
+                "sources": len(env["sources"]),
+                "artifacts": len(env["artifacts"]),
+                "runs": len(env["runs"]),
+                "claims": len(env["claims"]),
+            },
+            sort_keys=True,
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

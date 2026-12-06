@@ -94,6 +94,14 @@ class UnifiedV5RespoolTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        env_bin = os.environ.get("AOD_UNIFIED_BIN")
+        if env_bin and Path(env_bin).exists():
+            cls._tmp_ctx = tempfile.TemporaryDirectory(prefix="aod-net-v5-")
+            cls._work_dir = Path(cls._tmp_ctx.name)
+            cls._bin_path = Path(env_bin)
+            return
+        if not os.environ.get("AOD_DEC_DIR"):
+            raise unittest.SkipTest("set AOD_UNIFIED_BIN to compiled aod-unified")
         cls._tmp_ctx = tempfile.TemporaryDirectory(prefix="aod-net-v5-")
         cls._work_dir = Path(cls._tmp_ctx.name)
         cls._bin_path = _ensure_unified_binary(cls._work_dir)

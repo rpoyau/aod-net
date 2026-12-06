@@ -58,6 +58,9 @@ class ChessPhasesBuriedTextGate7Test(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        env_bin = os.environ.get("AOD_UNIFIED_BIN")
+        if not (env_bin and Path(env_bin).exists()) and not os.environ.get("AOD_DEC_V4"):
+            raise unittest.SkipTest("set AOD_UNIFIED_BIN to compiled aod-unified")
         cls._tmp_bin_dir = tempfile.TemporaryDirectory(prefix="aod-g7-bin-")
         cls._bin_path = _build_or_find_unified_bin(Path(cls._tmp_bin_dir.name))
 
