@@ -751,11 +751,11 @@ class R04ContinuedLearningTests(unittest.TestCase):
             identities = json.loads(identities_raw)
             self.assertEqual(
                 identities["repositories"]["aod"]["commit"],
-                "a0ba08c561358ab603c17bfffbc8f01150154c4f",
+                "50ff2d3911a9a660ec4dede9768db595eb6d6edd",
             )
             self.assertEqual(
                 identities["repositories"]["aod"]["tree"],
-                "fe1215e4ee4f61f17dca5b023660a1be7db0a69e",
+                "eebbbb976341adae5b7bab3e6d5d794aa1905cfd",
             )
             self.assertEqual(
                 identities["toolchain_binaries"]["dec_compiler"]["sha256"],
