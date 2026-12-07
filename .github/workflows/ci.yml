@@ -4,7 +4,6 @@ on:
   push:
     branches: ["main", "dev"]
   pull_request:
-    branches: ["main", "dev"]
 
 permissions:
   contents: read
@@ -18,7 +17,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: aod-net
-          fetch-depth: 2
+          fetch-depth: 0
 
       - name: Checkout canonical rpoyau/aod (dec/ self-hosted compiler)
         uses: actions/checkout@v4
@@ -27,8 +26,8 @@ jobs:
           ref: 39e347812379c99a45f26601a0ec66b73b7fc568
           path: aod
 
-      - name: Install pytest and matplotlib
-        run: python3 -m pip install pytest matplotlib
+      - name: Install pytest, matplotlib, and pillow
+        run: python3 -m pip install pytest matplotlib pillow
 
       - name: Emit frozen Stage-0 seed outside workspace, bootstrap canonical aod/dec, and compile dn02_kernel_daemon.dec
         env:
@@ -54,7 +53,8 @@ jobs:
           AOD_DEC_BIN="$PWD/aod/_build/bin/dec" ./aod-net/stage2_num/build_stage2.sh aod aod-net/target/stage2_dn02_kernel
           echo "29660a679e61894bff1c8a5aee372053f5f1a41b915339d23f7f18d3750d3a77  aod-net/target/stage2_dn02_kernel" | sha256sum -c -
 
-      - name: Run full DN02 6-plant suite, stage2 AF_UNIX & strict_num audit, tier/teacher, and R04 continued-learning tests
+      - name: Run full tests/ suite under normal (-B) and optimized (-B -O) Python
+        working-directory: aod-net
         env:
           AOD_ROOT: "${{ github.workspace }}/aod"
           AOD_DEC: "${{ github.workspace }}/aod/dec"
@@ -63,4 +63,5 @@ jobs:
           AOD_KERNEL_BIN: "${{ github.workspace }}/aod-net/target/stage2_dn02_kernel"
           PYTHONPATH: "${{ github.workspace }}/aod-net"
         run: |
-          pytest -v aod-net/tests/test_packed.py aod-net/tests/test_stage2_af_unix.py aod-net/tests/test_tiers_and_teacher.py aod-net/tests/test_r04_continued_learning.py
+          python3 -B -m pytest -q
+          python3 -B -O -m pytest -q

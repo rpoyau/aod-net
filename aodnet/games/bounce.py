@@ -235,7 +235,13 @@ def run(episodes=16, tcp_addr=None):
     }
 
 
+def verify_baseline_summary(summary):
+    """Enforce default 16-episode bounce CLI invariant under both -B and -O Python."""
+    if summary["intercepts"] < 14 or summary["changed_cuts"] <= 0:
+        raise RuntimeError(f"bounce baseline summary failed invariant: {summary}")
+    return summary
+
+
 if __name__ == "__main__":
-    summary = run()
-    assert summary["intercepts"] >= 14 and summary["changed_cuts"] > 0, summary
+    summary = verify_baseline_summary(run())
     print(json.dumps(summary, sort_keys=True))

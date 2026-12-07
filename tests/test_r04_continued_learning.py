@@ -7,13 +7,16 @@ and fail-closed ELF64 binary vs training-stream provenance binding.
 
 from __future__ import annotations
 
+import ast
 import csv
 from fractions import Fraction
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -32,7 +35,9 @@ from aodnet.experiments.r04_bounce_learning import (
     HELD_OUT_VYS,
     PINNED_PROTOCOL_CASES,
     TRAINING_EXPOSURES,
+    collect_environment_metadata,
     compute_heldout_legend_and_scores,
+    decode_dn02_payload,
     execute_all_suites,
     format_heldout_exposure_legends,
     localize_first_frame_divergence,
@@ -43,6 +48,13 @@ from aodnet.experiments.r04_bounce_learning import (
     slice_cut_window,
 )
 from aodnet.games import bounce
+from aodnet.packed import (
+    pack_dn02_boundary,
+    pack_dn02_init,
+    pack_dn02_shutdown,
+    pack_trit_word64,
+    pack_trits,
+)
 
 
 def _sha256_file(path: Path) -> str:
@@ -509,7 +521,7 @@ class R04ContinuedLearningTests(unittest.TestCase):
             self.assertNotEqual(res_non_elf.returncode, 0)
             self.assertIn("not an ELF executable", res_non_elf.stderr)
 
-            # 3. Valid ELF64 binary binding (compile to /tmp/stage2_dn02_kernel_r08_final if needed)
+            # 3. Valid ELF64 binary binding (compile inside temporary deliv_root if needed)
             env_kernel = os.environ.get("AOD_KERNEL_BIN", "").strip()
             target_kernel = REPO_ROOT / "target" / "stage2_dn02_kernel"
             if env_kernel and Path(env_kernel).is_file():
@@ -517,21 +529,26 @@ class R04ContinuedLearningTests(unittest.TestCase):
             elif target_kernel.is_file():
                 kernel_bin = target_kernel.resolve()
             elif os.environ.get("AOD_DEC_BIN"):
-                tmp_kernel = Path("/tmp/stage2_dn02_kernel_r08_final")
-                if not tmp_kernel.is_file():
-                    aod_root = _resolve_aod_dec_root()
-                    subprocess.run(
-                        [str(STAGE2_BUILD_SCRIPT), str(aod_root), str(tmp_kernel)],
-                        check=True,
-                    )
+                tmp_kernel_dir = deliv_root / "_tmp_kernel_bin"
+                tmp_kernel_dir.mkdir(parents=True, exist_ok=True)
+                tmp_kernel = tmp_kernel_dir / "stage2_dn02_kernel"
+                aod_root = _resolve_aod_dec_root()
+                subprocess.run(
+                    [str(STAGE2_BUILD_SCRIPT), str(aod_root), str(tmp_kernel)],
+                    check=True,
+                )
                 kernel_bin = tmp_kernel.resolve()
             else:
                 kernel_bin = ensure_stage2_kernel_bin().resolve()
 
+            out_deliv = deliv_root / "out"
+            out_art_dir = out_deliv / "artifacts"
+            shutil.copytree(art_dir, out_art_dir)
+
             env_valid = dict(os.environ)
             env_valid["AOD_KERNEL_BIN"] = str(kernel_bin)
             res = subprocess.run(
-                [sys.executable, "-B", str(script), "--delivery-dir", str(deliv_root)],
+                [sys.executable, "-B", str(script), "--delivery-dir", str(out_deliv)],
                 cwd=str(REPO_ROOT),
                 env=env_valid,
                 capture_output=True,
@@ -540,11 +557,25 @@ class R04ContinuedLearningTests(unittest.TestCase):
             )
             out = json.loads(res.stdout)
             self.assertEqual(out["status"], "PASS")
-            envelope = json.loads(
-                (deliv_root / "delivery.json").read_text(encoding="utf-8")
-            )
+            delivery_raw = (out_deliv / "delivery.json").read_text(encoding="utf-8")
+            self.assertNotIn("/tmp/", delivery_raw)
+            envelope = json.loads(delivery_raw)
             self.assertEqual(envelope["record_kind"], "component_return")
             self.assertEqual(envelope["run_group"], "R08.NET")
+            self.assertEqual(
+                envelope["runs"][2]["argv"],
+                [
+                    "python3",
+                    "-B",
+                    "-m",
+                    "aodnet.experiments.r04_bounce_learning",
+                    "--artifacts-dir",
+                    "<delivery_dir>/artifacts",
+                    "--protocol-fixture",
+                    "<delivery_dir>/artifacts/net_protocol_cases.fixture.json",
+                ],
+            )
+            self.assertTrue(all(r["cwd"] == "." for r in envelope["runs"]))
             self.assertTrue(
                 all(c["acceptance_id"] == "NET" for c in envelope["claims"])
             )
@@ -552,18 +583,69 @@ class R04ContinuedLearningTests(unittest.TestCase):
                 all(c["workflow_stage"] == "executed" for c in envelope["claims"])
             )
             for art in envelope["artifacts"]:
-                art_path = (deliv_root / art["path"]).resolve(strict=True)
+                art_path = (out_deliv / art["path"]).resolve(strict=True)
                 self.assertTrue(art_path.is_file())
-                self.assertTrue(art_path.is_relative_to(deliv_root.resolve()))
+                self.assertTrue(art_path.is_relative_to(out_deliv.resolve()))
                 self.assertEqual(_sha256_file(art_path), art["sha256"])
                 self.assertEqual(art_path.stat().st_size, art["bytes"])
-            self.assertTrue((art_dir / "wt_r04_net.patch").is_file())
 
-            identities = json.loads(
-                (art_dir / "toolchain_and_source_identities.json").read_text(
-                    encoding="utf-8"
-                )
+            patch_file = out_art_dir / "wt_r04_net.patch"
+            self.assertTrue(patch_file.is_file())
+            patch_txt = patch_file.read_text(encoding="utf-8")
+            self.assertIn("aodnet/experiments/r04_bounce_learning.py", patch_txt)
+            self.assertIn("scripts/build_r04_net_delivery.py", patch_txt)
+
+            # Verify wt_r04_net.patch applies cleanly to git archive 76b18dcedaa372ddfb94f0b28beb2a0220fd5d0b
+            dev_base = "76b18dcedaa372ddfb94f0b28beb2a0220fd5d0b"
+            base_tar = deliv_root / "dev_base.tar"
+            base_tree = deliv_root / "dev_base_tree"
+            base_tree.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(REPO_ROOT),
+                    "archive",
+                    "--format=tar",
+                    "-o",
+                    str(base_tar),
+                    dev_base,
+                ],
+                check=True,
             )
+            subprocess.run(
+                ["tar", "-xf", str(base_tar), "-C", str(base_tree)],
+                check=True,
+            )
+            subprocess.run(
+                ["git", "apply", "--check", str(patch_file)],
+                cwd=str(base_tree),
+                check=True,
+            )
+
+            # Verify src.aod_net_pr7 line-range anchors match current repository files
+            pr7_src = next(s for s in envelope["sources"] if s["id"] == "src.aod_net_pr7")
+            for anchor in pr7_src["anchors"]:
+                m = re.fullmatch(r"([^#]+)#L(\d+)-L(\d+)", anchor)
+                self.assertIsNotNone(m, f"unexpected anchor format: {anchor}")
+                assert m is not None
+                rel_p, start_s, end_s = m.group(1), int(m.group(2)), int(m.group(3))
+                total_lines = len(
+                    (REPO_ROOT / rel_p).read_text(encoding="utf-8").splitlines()
+                )
+                self.assertGreaterEqual(start_s, 1, anchor)
+                self.assertLessEqual(start_s, end_s, anchor)
+                self.assertLessEqual(
+                    end_s,
+                    total_lines,
+                    f"anchor {anchor} exceeds {total_lines} lines in {rel_p}",
+                )
+
+            identities_raw = (
+                out_art_dir / "toolchain_and_source_identities.json"
+            ).read_text(encoding="utf-8")
+            self.assertNotIn("/tmp/", identities_raw)
+            identities = json.loads(identities_raw)
             self.assertEqual(
                 identities["repositories"]["aod"]["commit"],
                 "39e347812379c99a45f26601a0ec66b73b7fc568",
@@ -589,7 +671,8 @@ class R04ContinuedLearningTests(unittest.TestCase):
             k_meta = identities["toolchain_binaries"]["stage2_dn02_kernel"]
             self.assertEqual(k_meta["bytes"], 87679)
             self.assertNotEqual(k_meta["bytes"], 127201)
-            self.assertEqual(Path(k_meta["path"]).read_bytes()[:4], b"\x7fELF")
+            self.assertEqual(kernel_bin.read_bytes()[:4], b"\x7fELF")
+            self.assertNotIn("/tmp/", k_meta["path"])
             self.assertEqual(k_meta["elf_magic_hex"], "7f454c46")
             self.assertEqual(
                 k_meta["sha256"],
@@ -602,9 +685,241 @@ class R04ContinuedLearningTests(unittest.TestCase):
             self.assertEqual(ts_meta["bytes"], 127201)
             self.assertEqual(
                 ts_meta["sha256"],
-                _sha256_file(art_dir / "train32_sidecar_on.dn02.bin"),
+                _sha256_file(out_art_dir / "train32_sidecar_on.dn02.bin"),
             )
             self.assertNotEqual(k_meta["sha256"], ts_meta["sha256"])
+
+    def test_decode_dn02_payload_stateless_wire_bounds(self) -> None:
+        # Valid baseline frames
+        valid_init = decode_dn02_payload(pack_dn02_init(**bounce.BOUNCE_INIT_SPEC))
+        self.assertEqual(valid_init["dn02_kind"], 0)
+        self.assertEqual(valid_init["motor_count"], 3)
+
+        valid_req = decode_dn02_payload(
+            pack_dn02_boundary([(0, -1, 3, 1, 2, (1, 2))], [True, False, True])
+        )
+        self.assertEqual(valid_req["dn02_kind"], 1)
+        self.assertEqual(valid_req["pulses"][0]["lag"], "1/2")
+
+        valid_shut = decode_dn02_payload(pack_dn02_shutdown())
+        self.assertEqual(valid_shut["dn02_kind"], 255)
+
+        # kind=0 bounds: mc=0, c3=0, wl=0, max_rel=0
+        for label, init_tuple in (
+            ("mc=0", (0, 3, 2, 32)),
+            ("c3=0", (3, 0, 2, 32)),
+            ("wl=0", (3, 3, 0, 32)),
+            ("max_rel=0", (3, 3, 2, 0)),
+        ):
+            raw_init = struct.pack("<4sBBHHHHH", b"DN02", 0, 1, *init_tuple, 0)
+            with self.subTest(bound=label), self.assertRaises(ValueError):
+                decode_dn02_payload(raw_init)
+
+        # Helper to craft raw kind=1 boundary frames bypassing client-side pack_dn02_boundary validation
+        def _craft_kind1(
+            *,
+            pulses: list[tuple[int, int, int, int, int, int, int]],
+            adm_count: int = 3,
+            echo_id: int = 0,
+            ret_trav: int = 0,
+            oc_lane: int = 0,
+        ) -> bytes:
+            out = bytearray()
+            out += struct.pack(
+                "<4sBBHH", b"DN02", 1, oc_lane, len(pulses), adm_count
+            )
+            out += pack_trit_word64(echo_id)
+            out += pack_trit_word64(ret_trav)
+            out += pack_trits([1] * adm_count)
+            for sig_lane, ch, c3, rd, wl, ln, ld in pulses:
+                out += bytes([sig_lane]) + (b"\x00" * 7)
+                out += pack_trit_word64(ch)
+                out += pack_trit_word64(c3)
+                out += pack_trit_word64(rd)
+                out += pack_trit_word64(wl)
+                out += pack_trit_word64(ln)
+                out += pack_trit_word64(ld)
+            return bytes(out)
+
+        valid_pulse = (1, 0, 3, 1, 2, 1, 2)
+        self.assertEqual(
+            decode_dn02_payload(_craft_kind1(pulses=[valid_pulse]))["dn02_kind"], 1
+        )
+
+        # kind=1 header bounds: echo_id=-1, ret_trav=-1, p_cnt=4097, a_cnt=4097
+        with self.subTest(bound="echo_id=-1"), self.assertRaises(ValueError):
+            decode_dn02_payload(_craft_kind1(pulses=[valid_pulse], echo_id=-1))
+
+        with self.subTest(bound="ret_trav=-1"), self.assertRaises(ValueError):
+            decode_dn02_payload(_craft_kind1(pulses=[valid_pulse], ret_trav=-1))
+
+        with self.subTest(bound="p_cnt=4097"), self.assertRaises(ValueError):
+            decode_dn02_payload(_craft_kind1(pulses=[valid_pulse] * 4097, adm_count=3))
+
+        with self.subTest(bound="a_cnt=4097"), self.assertRaises(ValueError):
+            decode_dn02_payload(_craft_kind1(pulses=[valid_pulse], adm_count=4097))
+
+        # kind=1 pulse bounds: ch=-1, pulse c3=0, rd=-1, pulse wl=-1, lag=2/1, lag=-3/2
+        for label, bad_pulse in (
+            ("ch=-1", (1, -1, 3, 1, 2, 1, 2)),
+            ("pulse_c3=0", (1, 0, 0, 1, 2, 1, 2)),
+            ("pulse_c3=-1", (1, 0, -1, 1, 2, 1, 2)),
+            ("rd=-1", (1, 0, 3, -1, 2, 1, 2)),
+            ("pulse_wl=-1", (1, 0, 3, 1, -1, 1, 2)),
+            ("lag=2/1", (1, 0, 3, 1, 2, 2, 1)),
+            ("lag=-3/2", (1, 0, 3, 1, 2, -3, 2)),
+        ):
+            with self.subTest(bound=label), self.assertRaises(ValueError):
+                decode_dn02_payload(_craft_kind1(pulses=[bad_pulse]))
+
+        # kind=2 motor reply bounds
+        def _craft_kind2(
+            *,
+            cut: int = 0,
+            action_id: int = 1,
+            command_u: int = 1,
+            sel: int = 0,
+            rem: int = 0,
+            res_m: int = 0,
+            c_num: int = 1,
+            c_den: int = 2,
+            s_num: int = 0,
+            s_den: int = 1,
+            op_sources: list[int] | None = None,
+        ) -> bytes:
+            ops = [0] if op_sources is None else op_sources
+            out = bytearray(
+                struct.pack("<4sBBBBH", b"DN02", 2, 1, 0, 1, len(ops))
+            )
+            for w in (
+                cut,
+                action_id,
+                command_u,
+                sel,
+                rem,
+                res_m,
+                c_num,
+                c_den,
+                s_num,
+                s_den,
+            ):
+                out += pack_trit_word64(w)
+            for s in ops:
+                out += pack_trit_word64(s)
+            return bytes(out)
+
+        self.assertEqual(decode_dn02_payload(_craft_kind2())["dn02_kind"], 2)
+        for label, kw in (
+            ("kind2_cut=-1", {"cut": -1}),
+            ("kind2_action_id=-1", {"action_id": -1}),
+            ("kind2_command_u=-1", {"command_u": -1}),
+            ("kind2_selected_motor=-2", {"sel": -2}),
+            ("kind2_negative_shed_excess", {"s_num": -1, "s_den": 2}),
+            ("kind2_negative_op_source", {"op_sources": [-1]}),
+        ):
+            with self.subTest(bound=label), self.assertRaises(ValueError):
+                decode_dn02_payload(_craft_kind2(**kw))
+
+    def test_panel_a_closure_span_label_clears_left_y_spine_and_portable_env_meta(self) -> None:
+        svg_txt = self._figs_first["two_windows_svg"].read_text(encoding="utf-8")
+        m = re.search(
+            r'transform="translate\(([0-9.]+)\s+([0-9.]+)\)">\(2-cut closure span\)</text>',
+            svg_txt,
+        )
+        self.assertIsNotNone(m, "missing (2-cut closure span) label in Panel A SVG")
+        assert m is not None
+        x_pt = float(m.group(1))
+        # Left y-axis spine is at 0.075 * 12.6 * 72 = 68.04 pt; require crisp clearance right of spine
+        self.assertGreater(x_pt, 73.0)
+        self.assertLess(x_pt, 140.0)
+
+        env_meta_raw = json.dumps(collect_environment_metadata(), sort_keys=True)
+        self.assertNotIn("/tmp/", env_meta_raw)
+
+    def test_bounce_no_bare_assert_and_optimized_cli_invariant(self) -> None:
+        bounce_src = (REPO_ROOT / "aodnet" / "games" / "bounce.py").read_text(
+            encoding="utf-8"
+        )
+        tree = ast.parse(bounce_src)
+        assert_nodes = [n for n in ast.walk(tree) if isinstance(n, ast.Assert)]
+        self.assertEqual(
+            assert_nodes,
+            [],
+            "aodnet/games/bounce.py must not contain bare assert statements bypassed by python3 -O",
+        )
+
+        valid_summary = {
+            "changed_cuts": 317,
+            "cuts": 336,
+            "episodes": 16,
+            "intercepts": 15,
+            "plant": "bounce",
+        }
+        self.assertEqual(bounce.verify_baseline_summary(valid_summary), valid_summary)
+        with self.assertRaises(RuntimeError):
+            bounce.verify_baseline_summary({**valid_summary, "intercepts": 13})
+        with self.assertRaises(RuntimeError):
+            bounce.verify_baseline_summary({**valid_summary, "changed_cuts": 0})
+
+        proc_opt = subprocess.run(
+            [sys.executable, "-B", "-O", "-m", "aodnet.games.bounce"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(
+            proc_opt.stdout,
+            '{"changed_cuts": 317, "cuts": 336, "episodes": 16, "intercepts": 15, "plant": "bounce"}\n',
+        )
+
+    def test_detached_patch_multi_commit_origin_dev_and_single_parent_fallback(self) -> None:
+        from scripts.build_r04_net_delivery import _generate_detached_patch
+
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        with tempfile.TemporaryDirectory(prefix="aod_r08_patch_test_") as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-b", "dev"], check=True)
+            (repo / "base.txt").write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "base.txt"], check=True)
+            subprocess.run(
+                ["git", "-C", str(repo), "commit", "-m", "base"],
+                env=git_env,
+                check=True,
+            )
+
+            # Fallback to HEAD~1 when no feature branch diverges from dev yet after 1 commit on non-dev repo
+            subprocess.run(
+                ["git", "-C", str(repo), "checkout", "-b", "feature"], check=True
+            )
+            (repo / "c1.txt").write_text("commit 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "c1.txt"], check=True)
+            subprocess.run(
+                ["git", "-C", str(repo), "commit", "-m", "c1"],
+                env=git_env,
+                check=True,
+            )
+            (repo / "c2.txt").write_text("commit 2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "c2.txt"], check=True)
+            subprocess.run(
+                ["git", "-C", str(repo), "commit", "-m", "c2"],
+                env=git_env,
+                check=True,
+            )
+
+            out_patch = Path(td) / "multi.patch"
+            touched = _generate_detached_patch(repo, out_patch)
+            self.assertEqual(touched, ["c1.txt", "c2.txt"])
+            patch_body = out_patch.read_text(encoding="utf-8")
+            self.assertIn("c1.txt", patch_body)
+            self.assertIn("c2.txt", patch_body)
 
 
 if __name__ == "__main__":

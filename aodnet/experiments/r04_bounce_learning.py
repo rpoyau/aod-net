@@ -137,6 +137,8 @@ def decode_dn02_payload(payload: bytes) -> dict[str, Any]:
         )
         if mr_flag not in (0, 1) or reserved != 0:
             raise ValueError("invalid DN02 kind=0 flags/reserved")
+        if min(mc, c3, wl, max_rel) < 1:
+            raise ValueError("non-positive DN02 kind=0 init parameter")
         return {
             "dn02_kind": 0,
             "kind_name": "init",
@@ -151,12 +153,18 @@ def decode_dn02_payload(payload: bytes) -> dict[str, Any]:
             raise ValueError("truncated DN02 kind=1 boundary payload")
         _magic, _k, oc_lane, p_cnt, a_cnt = struct.unpack_from("<4sBBHH", payload, 0)
         outer_close = _lane_to_trit_checked(oc_lane)
+        if p_cnt > 4096 or a_cnt > 4096:
+            raise ValueError("DN02 kind=1 boundary frame exceeds 4096 channel/motor cap")
         a_bytes = (a_cnt + 3) // 4
         expected = 26 + a_bytes + p_cnt * 56
         if len(payload) != expected:
             raise ValueError("incorrect DN02 kind=1 boundary length")
         echo_id = unpack_trit_word64(payload[10:18])
         ret_trav = unpack_trit_word64(payload[18:26])
+        if echo_id < 0:
+            raise ValueError("negative DN02 kind=1 action_echo_id")
+        if ret_trav < 0:
+            raise ValueError("negative DN02 kind=1 return_traversals")
         adm_digits = unpack_trits(payload[26 : 26 + a_bytes], a_cnt)
         if any(d not in (0, 1) for d in adm_digits):
             raise ValueError("invalid non-boolean trit in admissible mask")
@@ -174,8 +182,18 @@ def decode_dn02_payload(payload: bytes) -> dict[str, Any]:
             wl = unpack_trit_word64(payload[off + 32 : off + 40])
             ln = unpack_trit_word64(payload[off + 40 : off + 48])
             ld = unpack_trit_word64(payload[off + 48 : off + 56])
+            if ch < 0:
+                raise ValueError("negative DN02 pulse channel")
+            if c3 < 1:
+                raise ValueError("non-positive DN02 pulse c3_cap")
+            if rd < 0:
+                raise ValueError("negative DN02 pulse rd_unclipped")
+            if wl < 0:
+                raise ValueError("negative DN02 pulse win_len")
             if ld <= 0:
                 raise ValueError("non-positive DN02 pulse lag denominator")
+            if abs(ln) > ld:
+                raise ValueError("DN02 pulse lag magnitude exceeds 1")
             lag_frac = Fraction(ln, ld)
             pulses_decoded.append(
                 {
@@ -200,6 +218,21 @@ def decode_dn02_payload(payload: bytes) -> dict[str, Any]:
         }
     if kind == 2:
         mf = unpack_dn02_motor(payload)
+        if "c3_cap" in mf and int(mf["c3_cap"]) < 1:
+            raise ValueError("non-positive DN02 kind=2 c3_cap")
+        if int(mf["cut"]) < 0 or int(mf["action_id"]) < 0 or int(mf["command_u"]) < 0:
+            raise ValueError("negative DN02 kind=2 counter or command_u")
+        if min(
+            int(mf["selected_motor"]),
+            int(mf["removed_motor"]),
+            int(mf["restored_motor"]),
+        ) < -1:
+            raise ValueError("invalid DN02 kind=2 motor slot")
+        op_srcs = mf["operative_sources"]
+        if len(op_srcs) > 4096 or any(int(s) < 0 for s in op_srcs):
+            raise ValueError("invalid DN02 kind=2 operative_sources")
+        if mf["shed_excess"] < 0:
+            raise ValueError("negative DN02 kind=2 shed_excess")
         return serialize_motor_reply(mf)
     if kind == 255 and len(payload) == 5:
         return {
@@ -236,6 +269,24 @@ def serialize_motor_reply(mf: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _portable_metadata_path(
+    path: Path, *, fallback: str, aod_root: Path | None = None
+) -> str:
+    resolved = path.resolve()
+    repo_resolved = REPO_ROOT.resolve()
+    if resolved == repo_resolved:
+        return "."
+    if resolved.is_relative_to(repo_resolved):
+        return resolved.relative_to(repo_resolved).as_posix()
+    if aod_root is not None:
+        aod_resolved = aod_root.resolve()
+        if resolved == aod_resolved:
+            return "aod"
+        if resolved.is_relative_to(aod_resolved):
+            return f"aod/{resolved.relative_to(aod_resolved).as_posix()}"
+    return fallback
+
+
 def collect_environment_metadata() -> dict[str, Any]:
     import subprocess
 
@@ -254,24 +305,36 @@ def collect_environment_metadata() -> dict[str, Any]:
 
     meta: dict[str, Any] = {
         "python_version": sys.version.split()[0],
-        "python_executable": sys.executable,
+        "python_executable": Path(sys.executable).name or "python3",
         "platform": platform.platform(),
         "machine": platform.machine(),
         "transport_default": "stdio (/net/bus framed 4B-LE + DN02)",
-        "net_repo_root": str(REPO_ROOT),
+        "net_repo_root": ".",
         "packed_py_sha256": _sha256_file(packed_py),
-        "dn02_kernel_source_path": str(STAGE2_KERNEL_DEC),
+        "dn02_kernel_source_path": _portable_metadata_path(
+            STAGE2_KERNEL_DEC,
+            fallback="stage2_num/dn02_kernel_daemon.dec",
+            aod_root=aod_root,
+        ),
         "dn02_kernel_source_sha256": _sha256_file(STAGE2_KERNEL_DEC),
-        "dn02_kernel_binary_path": str(kernel_bin),
+        "dn02_kernel_binary_path": _portable_metadata_path(
+            kernel_bin,
+            fallback="target/stage2_dn02_kernel",
+            aod_root=aod_root,
+        ),
         "dn02_kernel_binary_sha256": _sha256_file(kernel_bin),
         "dn02_kernel_binary_bytes": kernel_bin.stat().st_size,
     }
     if dec_bin and dec_bin.is_file():
-        meta["dec_compiler_binary_path"] = str(dec_bin)
+        meta["dec_compiler_binary_path"] = _portable_metadata_path(
+            dec_bin,
+            fallback="aod/_build/bin/dec",
+            aod_root=aod_root,
+        )
         meta["dec_compiler_binary_sha256"] = _sha256_file(dec_bin)
         meta["dec_compiler_binary_bytes"] = dec_bin.stat().st_size
     if aod_root is not None:
-        meta["aod_root"] = str(aod_root)
+        meta["aod_root"] = "aod"
         if (aod_root / ".git").exists():
             meta["aod_commit"] = subprocess.run(
                 ["git", "-C", str(aod_root), "rev-parse", "HEAD"],
@@ -1924,7 +1987,7 @@ def render_figures_from_saved_artifacts(artifacts_dir: Path) -> dict[str, Path]:
         zorder=1,
     )
     ax_top.text(
-        0.5,
+        0.82,
         10.55,
         "native win_len=2\n(2-cut closure span)",
         ha="center",

@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -25,6 +26,9 @@ sys.dont_write_bytecode = True
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+
+DEV_BASE_COMMIT = "76b18dcedaa372ddfb94f0b28beb2a0220fd5d0b"
+DEV_BASE_TREE = "e4e9a5179e506f73ec95827550274e05501088d0"
 
 DELIVERY_DIR = REPO_ROOT.parent / "r08_swarm_delivery" / "net"
 ARTIFACTS_DIR = DELIVERY_DIR / "artifacts"
@@ -57,7 +61,42 @@ def _sha256_file(path: Path) -> str:
         return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
-def _resolve_and_verify_kernel_elf(kernel_bin: Path | None = None) -> dict[str, Any]:
+def _portable_recorded_path(
+    path: Path,
+    *,
+    fallback: str,
+    delivery_dir: Path | None = None,
+    aod_root: Path | None = None,
+) -> str:
+    """Normalize host or ephemeral /tmp paths to portable <delivery_dir>/... or repo-relative paths."""
+    resolved = path.resolve()
+    if delivery_dir is not None:
+        deliv_resolved = delivery_dir.resolve()
+        if resolved == deliv_resolved:
+            return "<delivery_dir>"
+        if resolved.is_relative_to(deliv_resolved):
+            return f"<delivery_dir>/{resolved.relative_to(deliv_resolved).as_posix()}"
+    repo_resolved = REPO_ROOT.resolve()
+    if resolved == repo_resolved:
+        return "."
+    if resolved.is_relative_to(repo_resolved):
+        return resolved.relative_to(repo_resolved).as_posix()
+    if aod_root is not None:
+        aod_resolved = aod_root.resolve()
+        if resolved == aod_resolved:
+            return "aod"
+        if resolved.is_relative_to(aod_resolved):
+            return f"aod/{resolved.relative_to(aod_resolved).as_posix()}"
+    return fallback
+
+
+def _resolve_and_verify_kernel_elf(
+    kernel_bin: Path | None = None,
+    *,
+    scratch_dir: Path | None = None,
+    delivery_dir: Path | None = None,
+    aod_root: Path | None = None,
+) -> tuple[dict[str, Any], Path]:
     """Fail-closed resolution of stage2_dn02_kernel as a real on-disk ELF64 binary."""
     if kernel_bin is not None:
         cand = Path(kernel_bin)
@@ -67,6 +106,22 @@ def _resolve_and_verify_kernel_elf(kernel_bin: Path | None = None) -> dict[str, 
             cand = Path(env_kernel.strip())
         else:
             cand = REPO_ROOT / "target" / "stage2_dn02_kernel"
+            if (
+                not cand.is_file()
+                and scratch_dir is not None
+                and aod_root is not None
+                and (os.environ.get("AOD_DEC_BIN") or os.environ.get("AOD_STAGE2_BIN"))
+            ):
+                tmp_cand = scratch_dir / "stage2_dn02_kernel"
+                subprocess.run(
+                    [
+                        str(REPO_ROOT / "stage2_num" / "build_stage2.sh"),
+                        str(aod_root),
+                        str(tmp_cand),
+                    ],
+                    check=True,
+                )
+                cand = tmp_cand
 
     _require(
         cand.is_file(),
@@ -85,17 +140,75 @@ def _resolve_and_verify_kernel_elf(kernel_bin: Path | None = None) -> dict[str, 
         size > 0 and size != 127201,
         f"stage2_dn02_kernel at {resolved} has invalid byte count {size}",
     )
-    return {
-        "path": str(resolved),
+    meta = {
+        "path": _portable_recorded_path(
+            resolved,
+            fallback="target/stage2_dn02_kernel",
+            delivery_dir=delivery_dir,
+            aod_root=aod_root,
+        ),
         "bytes": size,
         "sha256": _sha256_file(resolved),
         "elf_magic_hex": magic.hex(),
     }
+    return meta, resolved
+
+
+def _resolve_patch_base_ref(repo_root: Path) -> str:
+    """Resolve the dev base commit for detached patch generation across multi-commit PR branches."""
+    if (
+        subprocess.run(
+            ["git", "-C", str(repo_root), "cat-file", "-e", f"{DEV_BASE_COMMIT}^{{commit}}"],
+            capture_output=True,
+            text=True,
+        ).returncode
+        == 0
+    ):
+        return DEV_BASE_COMMIT
+
+    head_proc = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-parse", "--verify", "HEAD"],
+        capture_output=True,
+        text=True,
+    )
+    head_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
+
+    for ref_cand in ("origin/dev", "dev"):
+        if (
+            subprocess.run(
+                ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", f"{ref_cand}^{{commit}}"],
+                capture_output=True,
+                text=True,
+            ).returncode
+            == 0
+        ):
+            mb_proc = subprocess.run(
+                ["git", "-C", str(repo_root), "merge-base", ref_cand, "HEAD"],
+                capture_output=True,
+                text=True,
+            )
+            mb_sha = mb_proc.stdout.strip() if mb_proc.returncode == 0 else ""
+            if mb_sha and mb_sha != head_sha:
+                return mb_sha
+
+    if (
+        subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", "HEAD~1"],
+            capture_output=True,
+            text=True,
+        ).returncode
+        == 0
+    ):
+        return "HEAD~1"
+
+    return ""
 
 
 def _generate_detached_patch(repo_root: Path, out_patch: Path) -> list[str]:
-    """Generate a git-apply compatible unified patch for working tree or HEAD commit without git index writes."""
-    tracked_diff = subprocess.run(
+    """Generate a git-apply compatible unified patch against the resolved dev base without git index writes."""
+    base_ref = _resolve_patch_base_ref(repo_root)
+
+    working_vs_head = subprocess.run(
         ["git", "-C", str(repo_root), "diff", "--binary"],
         capture_output=True,
         text=True,
@@ -118,7 +231,14 @@ def _generate_detached_patch(repo_root: Path, out_patch: Path) -> list[str]:
         and not line.endswith(".pyc")
     )
 
-    if tracked_diff or untracked_files:
+    if working_vs_head or untracked_files:
+        diff_target = base_ref if base_ref else "HEAD"
+        tracked_diff = subprocess.run(
+            ["git", "-C", str(repo_root), "diff", "--binary", diff_target],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
         chunks = [tracked_diff] if tracked_diff else []
         for rel in untracked_files:
             full_p = repo_root / rel
@@ -138,61 +258,56 @@ def _generate_detached_patch(repo_root: Path, out_patch: Path) -> list[str]:
 
         patch_text = "".join(chunks)
         out_patch.write_text(patch_text, encoding="utf-8")
-        base_archive_ref = "HEAD"
-        modified_tracked = subprocess.run(
-            ["git", "-C", str(repo_root), "diff", "--name-only"],
+        base_archive_ref = diff_target
+        modified_tracked = [
+            line.strip()
+            for line in subprocess.run(
+                ["git", "-C", str(repo_root), "diff", "--name-only", diff_target],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.splitlines()
+            if line.strip()
+        ]
+        touched = sorted({*modified_tracked, *untracked_files})
+    elif base_ref:
+        patch_text = subprocess.run(
+            ["git", "-C", str(repo_root), "diff", "--binary", f"{base_ref}..HEAD"],
             capture_output=True,
             text=True,
             check=True,
-        ).stdout.splitlines()
-        touched = sorted({*modified_tracked, *untracked_files})
-    else:
-        has_parent = (
-            subprocess.run(
-                ["git", "-C", str(repo_root), "rev-parse", "--verify", "HEAD~1"],
+        ).stdout
+        out_patch.write_text(patch_text, encoding="utf-8")
+        base_archive_ref = base_ref
+        touched = sorted(
+            line.strip()
+            for line in subprocess.run(
+                ["git", "-C", str(repo_root), "diff", "--name-only", f"{base_ref}..HEAD"],
                 capture_output=True,
                 text=True,
-            ).returncode
-            == 0
+                check=True,
+            ).stdout.splitlines()
+            if line.strip()
         )
-        if has_parent:
-            patch_text = subprocess.run(
-                ["git", "-C", str(repo_root), "diff", "--binary", "HEAD~1..HEAD"],
+    else:
+        patch_text = subprocess.run(
+            ["git", "-C", str(repo_root), "show", "--format=", "--binary", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        out_patch.write_text(patch_text, encoding="utf-8")
+        base_archive_ref = ""
+        touched = sorted(
+            line.strip()
+            for line in subprocess.run(
+                ["git", "-C", str(repo_root), "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
                 capture_output=True,
                 text=True,
                 check=True,
-            ).stdout
-            out_patch.write_text(patch_text, encoding="utf-8")
-            base_archive_ref = "HEAD~1"
-            touched = sorted(
-                line.strip()
-                for line in subprocess.run(
-                    ["git", "-C", str(repo_root), "diff", "--name-only", "HEAD~1..HEAD"],
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                ).stdout.splitlines()
-                if line.strip()
-            )
-        else:
-            patch_text = subprocess.run(
-                ["git", "-C", str(repo_root), "show", "--format=", "--binary", "HEAD"],
-                capture_output=True,
-                text=True,
-                check=True,
-            ).stdout
-            out_patch.write_text(patch_text, encoding="utf-8")
-            base_archive_ref = ""
-            touched = sorted(
-                line.strip()
-                for line in subprocess.run(
-                    ["git", "-C", str(repo_root), "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                ).stdout.splitlines()
-                if line.strip()
-            )
+            ).stdout.splitlines()
+            if line.strip()
+        )
 
     if base_archive_ref and patch_text.strip():
         with tempfile.TemporaryDirectory(prefix="r08_net_patch_check_") as tmp:
@@ -211,6 +326,165 @@ def _generate_detached_patch(repo_root: Path, out_patch: Path) -> list[str]:
             )
 
     return touched
+
+
+def _normalize_pytest_transcript(raw_text: str) -> str:
+    """Normalize ephemeral pytest headers, temp cache paths, and wall-clock durations for deterministic transcripts."""
+    out_lines: list[str] = []
+    for line in raw_text.splitlines():
+        if line.startswith("platform ") and " -- " in line:
+            parts = line.split(" -- ")
+            parts[-1] = "python3"
+            line = " -- ".join(parts)
+        elif line.startswith("cachedir: "):
+            line = "cachedir: .pytest_cache"
+        elif line.startswith("rootdir: "):
+            line = "rootdir: ."
+        else:
+            line = re.sub(
+                r"^=+ (.+?) in [0-9]+(?:\.[0-9]+)?s(?:\s*\([0-9:]+\))? =+$",
+                lambda m: f"=== {m.group(1)} ===",
+                line,
+            )
+            line = line.replace(str(REPO_ROOT.resolve()), ".")
+        out_lines.append(line)
+    return "\n".join(out_lines) + ("\n" if out_lines else "")
+
+
+def _ensure_suite_artifacts(
+    artifacts_dir: Path,
+    fixture_target: Path,
+    resolved_kernel_path: Path,
+    scratch_dir: Path,
+) -> None:
+    """Populate suite, baseline, and pytest artifacts deterministically when delivery_dir is fresh."""
+    from aodnet.experiments.r04_bounce_learning import execute_all_suites
+    from aodnet.games import bounce
+
+    sub_env = dict(os.environ)
+    sub_env["AOD_KERNEL_BIN"] = str(resolved_kernel_path)
+    sub_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    sub_env["PYTHONPATH"] = str(REPO_ROOT)
+
+    prev_kernel_env = os.environ.get("AOD_KERNEL_BIN")
+    os.environ["AOD_KERNEL_BIN"] = str(resolved_kernel_path)
+    try:
+        if not (artifacts_dir / "train32_sidecar_on.dn02.bin").is_file() or not (
+            artifacts_dir / "heldout_18_probes.csv"
+        ).is_file():
+            manifest = execute_all_suites(
+                artifacts_dir=artifacts_dir,
+                protocol_fixture_path=fixture_target,
+            )
+            stdout_payload = {
+                "acceptance_id": manifest["acceptance_id"],
+                "passivity_stream_sha256": manifest["suite_b"]["passivity"][
+                    "arm_on_stream_sha256"
+                ],
+                "pooled_held_out": manifest["suite_c"]["pooled_by_exposure"],
+                "paired_differences": {
+                    k: v["pooled_fraction_difference"]
+                    for k, v in manifest["suite_c"]["paired_comparisons"].items()
+                },
+                "figures": manifest["figures"],
+            }
+            (artifacts_dir / "r04_bounce_learning_stdout.json").write_text(
+                json.dumps(stdout_payload, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+        elif not (artifacts_dir / "r04_bounce_learning_stdout.json").is_file():
+            manifest = json.loads(
+                (artifacts_dir / "r04_net_master_summary.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            stdout_payload = {
+                "acceptance_id": manifest["acceptance_id"],
+                "passivity_stream_sha256": manifest["suite_b"]["passivity"][
+                    "arm_on_stream_sha256"
+                ],
+                "pooled_held_out": manifest["suite_c"]["pooled_by_exposure"],
+                "paired_differences": {
+                    k: v["pooled_fraction_difference"]
+                    for k, v in manifest["suite_c"]["paired_comparisons"].items()
+                },
+                "figures": manifest["figures"],
+            }
+            (artifacts_dir / "r04_bounce_learning_stdout.json").write_text(
+                json.dumps(stdout_payload, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+
+        if not (artifacts_dir / "pristine_bounce_baseline.json").is_file():
+            b_summary = bounce.verify_baseline_summary(bounce.run(episodes=16))
+            (artifacts_dir / "pristine_bounce_baseline.json").write_text(
+                json.dumps(b_summary, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+    finally:
+        if prev_kernel_env is None:
+            os.environ.pop("AOD_KERNEL_BIN", None)
+        else:
+            os.environ["AOD_KERNEL_BIN"] = prev_kernel_env
+
+    pytest_specs = [
+        (
+            "pristine_pytest_baseline.txt",
+            [
+                sys.executable,
+                "-B",
+                "-m",
+                "pytest",
+                "-v",
+                "-rs",
+                "-o",
+                f"cache_dir={scratch_dir / 'pytest_cache_pristine'}",
+                "tests/test_packed.py",
+                "tests/test_stage2_af_unix.py",
+                "tests/test_tiers_and_teacher.py",
+            ],
+        ),
+        (
+            "pytest_normal_B.txt",
+            [
+                sys.executable,
+                "-B",
+                "-m",
+                "pytest",
+                "-v",
+                "-o",
+                f"cache_dir={scratch_dir / 'pytest_cache_normal'}",
+            ],
+        ),
+        (
+            "pytest_optimized_OB.txt",
+            [
+                sys.executable,
+                "-O",
+                "-B",
+                "-m",
+                "pytest",
+                "-v",
+                "-o",
+                f"cache_dir={scratch_dir / 'pytest_cache_opt'}",
+            ],
+        ),
+    ]
+    for filename, cmd in pytest_specs:
+        target_txt = artifacts_dir / filename
+        if not target_txt.is_file():
+            proc = subprocess.run(
+                cmd,
+                cwd=str(REPO_ROOT),
+                env=sub_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            target_txt.write_text(
+                _normalize_pytest_transcript(proc.stdout),
+                encoding="utf-8",
+            )
 
 
 def _artifact_entry(delivery_dir: Path, art_id: str, rel_path: str) -> dict[str, Any]:
@@ -250,26 +524,53 @@ def build_delivery(
         "stage2_num/dn02_kernel_daemon.dec sha256 altered",
     )
 
-    # Require actual on-disk ELF64 stage2_dn02_kernel before writing delivery records
-    kernel_entry = _resolve_and_verify_kernel_elf(kernel_bin)
-
     delivery_dir = Path(delivery_dir).resolve()
-    artifacts_dir = delivery_dir / "artifacts"
-    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    aod_candidates = [
+        Path(p)
+        for p in (os.environ.get("AOD_ROOT", ""),)
+        if p
+    ] + [
+        AOD_ROOT,
+        REPO_ROOT.parent / "aod",
+        REPO_ROOT.parent / "wt-aod-selfhost-dec",
+    ]
+    resolved_aod = next((c.resolve() for c in aod_candidates if (c / ".git").exists()), None)
 
-    # 1. Copy protocol fixture if present (or emit canonical JSON) so input is bound inside artifacts/
-    fixture_target = artifacts_dir / "net_protocol_cases.fixture.json"
-    if protocol_fixture is not None and protocol_fixture.is_file():
-        shutil.copyfile(protocol_fixture, fixture_target)
-    elif not fixture_target.is_file():
-        fixture_target.write_text(
-            json.dumps(PINNED_PROTOCOL_CASES, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
+    with tempfile.TemporaryDirectory(prefix="r08_net_build_scratch_") as scratch_str:
+        scratch_dir = Path(scratch_str)
+
+        # Require actual on-disk ELF64 stage2_dn02_kernel before writing delivery records
+        kernel_entry, resolved_kernel_path = _resolve_and_verify_kernel_elf(
+            kernel_bin,
+            scratch_dir=scratch_dir,
+            delivery_dir=delivery_dir,
+            aod_root=resolved_aod,
         )
 
-    # 2. Generate and verify detached patch for wt-r04-net
-    patch_path = artifacts_dir / "wt_r04_net.patch"
-    touched_files = _generate_detached_patch(REPO_ROOT, patch_path)
+        artifacts_dir = delivery_dir / "artifacts"
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1. Copy protocol fixture if present (or emit canonical JSON) so input is bound inside artifacts/
+        fixture_target = artifacts_dir / "net_protocol_cases.fixture.json"
+        if protocol_fixture is not None and protocol_fixture.is_file():
+            shutil.copyfile(protocol_fixture, fixture_target)
+        elif not fixture_target.is_file():
+            fixture_target.write_text(
+                json.dumps(PINNED_PROTOCOL_CASES, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+
+        # 2. Generate and verify detached patch for wt-r04-net against dev base commit
+        patch_path = artifacts_dir / "wt_r04_net.patch"
+        touched_files = _generate_detached_patch(REPO_ROOT, patch_path)
+
+        # Populate missing suite / baseline / pytest artifacts when building into a fresh directory
+        _ensure_suite_artifacts(
+            artifacts_dir=artifacts_dir,
+            fixture_target=fixture_target,
+            resolved_kernel_path=resolved_kernel_path,
+            scratch_dir=scratch_dir,
+        )
 
     # 3. Verify separate 127,201-byte DN02 training stream capture on disk
     train_on_path = artifacts_dir / "train32_sidecar_on.dn02.bin"
@@ -328,16 +629,6 @@ def build_delivery(
     s2_meta = compat["stage2_selfhost_num"]
     prior_s2_meta = compat["prior_stage2_selfhost_num"]
 
-    aod_candidates = [
-        Path(p)
-        for p in (os.environ.get("AOD_ROOT", ""),)
-        if p
-    ] + [
-        AOD_ROOT,
-        REPO_ROOT.parent / "aod",
-        REPO_ROOT.parent / "wt-aod-selfhost-dec",
-    ]
-    resolved_aod = next((c.resolve() for c in aod_candidates if (c / ".git").exists()), None)
     if resolved_aod is not None:
         aod_head = subprocess.run(
             ["git", "-C", str(resolved_aod), "rev-parse", "HEAD"],
@@ -369,7 +660,12 @@ def build_delivery(
                 hdr = bfh.read(4)
             _require(hdr == b"\x7fELF", f"toolchain binary {found} is not ELF")
             return {
-                "path": str(found),
+                "path": _portable_recorded_path(
+                    found,
+                    fallback=fallback_path,
+                    delivery_dir=delivery_dir,
+                    aod_root=resolved_aod,
+                ),
                 "bytes": found.stat().st_size,
                 "sha256": _sha256_file(found),
                 "elf_magic_hex": hdr.hex(),
@@ -465,8 +761,8 @@ def build_delivery(
         "repositories": {
             "aod_net": {
                 "repository": "rpoyau/aod-net",
-                "dev_base_commit": "76b18dcedaa372ddfb94f0b28beb2a0220fd5d0b",
-                "dev_base_tree": "e4e9a5179e506f73ec95827550274e05501088d0",
+                "dev_base_commit": DEV_BASE_COMMIT,
+                "dev_base_tree": DEV_BASE_TREE,
                 "base_commit": net_head,
                 "base_tree": net_tree,
                 "touched_paths": touched_files,
@@ -517,13 +813,13 @@ def build_delivery(
         {
             "id": "src.aod_net",
             "repository": "rpoyau/aod-net",
-            "commit": "76b18dcedaa372ddfb94f0b28beb2a0220fd5d0b",
-            "tree": "e4e9a5179e506f73ec95827550274e05501088d0",
+            "commit": DEV_BASE_COMMIT,
+            "tree": DEV_BASE_TREE,
             "anchors": [
                 "COMPATIBILITY.json#L112-L143",
                 "aodnet/packed.py#L173-L284",
-                "aodnet/bus.py#L75-L175",
-                "aodnet/games/bounce.py#L9-L87",
+                "aodnet/bus.py#L75-L174",
+                "aodnet/games/bounce.py#L9-L86",
                 "stage2_num/dn02_kernel_daemon.dec#L597-L768",
             ],
         },
@@ -533,9 +829,11 @@ def build_delivery(
             "commit": net_head,
             "tree": net_tree,
             "anchors": [
-                "COMPATIBILITY.json#L120-L150",
-                "aodnet/experiments/r04_bounce_learning.py#L1405-L2120",
-                "scripts/build_r04_net_delivery.py#L168-L335",
+                "COMPATIBILITY.json#L120-L153",
+                "aodnet/experiments/r04_bounce_learning.py#L127-L243",
+                "aodnet/experiments/r04_bounce_learning.py#L1493-L2549",
+                "scripts/build_r04_net_delivery.py#L157-L328",
+                "scripts/build_r04_net_delivery.py#L504-L1509",
             ],
         },
         {
@@ -545,8 +843,9 @@ def build_delivery(
             "tree": aod_tree,
             "anchors": [
                 "dec/BOOTSTRAP_SEED.json#L1-L13",
-                "dec/src/dec.dec#L7822-L7857",
-                "dec/src/dec.dec#L9966-L9994",
+                "dec/src/dec.dec#L1-L11",
+                "dec/src/dec.dec::compile_file_to_elf",
+                "dec/src/dec.dec::dispatch_cli",
                 "typst/sections/06_field.typ#L909-L970",
             ],
         },
@@ -612,7 +911,7 @@ def build_delivery(
     ]
 
     py_env = f"Python {sys.version.split()[0]} on Linux x86_64; stage2 ELF64 dn02_kernel_daemon.dec (stdio /net/bus)"
-    cwd_str = str(REPO_ROOT)
+    cwd_str = "."
 
     runs = [
         {
@@ -659,9 +958,17 @@ def build_delivery(
                 "-m",
                 "aodnet.experiments.r04_bounce_learning",
                 "--artifacts-dir",
-                str(artifacts_dir),
+                _portable_recorded_path(
+                    artifacts_dir,
+                    fallback="<delivery_dir>/artifacts",
+                    delivery_dir=delivery_dir,
+                ),
                 "--protocol-fixture",
-                str(fixture_target),
+                _portable_recorded_path(
+                    fixture_target,
+                    fallback="<delivery_dir>/artifacts/net_protocol_cases.fixture.json",
+                    delivery_dir=delivery_dir,
+                ),
             ],
             "exit": 0,
             "inputs": [
@@ -819,7 +1126,7 @@ def build_delivery(
             "scope": "32-episode closed-loop DN02 bounce session over predeclared half-open cut windows [0, 21) and [0, 336)",
             "source_ids": ["src.aod_net", "src.aod_net_pr7", "src.aod"],
             "direct_premises": [
-                "aodnet/games/bounce.py#L9-L87 deterministic episode schedule and 20-step + pending-flush cadence",
+                "aodnet/games/bounce.py#L9-L86 deterministic episode schedule and 20-step + pending-flush cadence",
                 "stage2_num/dn02_kernel_daemon.dec#L613-L698 single-session persistence across plant episode resets",
                 "Configured native 2-cut closure window (win_len=2, max_relations=32) distinct from external observation windows [0, 21) and [0, 336)",
             ],
