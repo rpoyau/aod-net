@@ -623,23 +623,126 @@ class R04ContinuedLearningTests(unittest.TestCase):
                 check=True,
             )
 
-            # Verify src.aod_net_pr7 line-range anchors match current repository files
-            pr7_src = next(s for s in envelope["sources"] if s["id"] == "src.aod_net_pr7")
-            for anchor in pr7_src["anchors"]:
-                m = re.fullmatch(r"([^#]+)#L(\d+)-L(\d+)", anchor)
-                self.assertIsNotNone(m, f"unexpected anchor format: {anchor}")
-                assert m is not None
-                rel_p, start_s, end_s = m.group(1), int(m.group(2)), int(m.group(3))
-                total_lines = len(
-                    (REPO_ROOT / rel_p).read_text(encoding="utf-8").splitlines()
+            for forbidden in ("/" + "home/", "jet" + "ski", "/" + "opt/pyenv"):
+                self.assertNotIn(forbidden, patch_txt)
+                self.assertNotIn(forbidden, delivery_raw)
+
+            try:
+                resolved_aod_root: Path | None = _resolve_aod_dec_root()
+            except RuntimeError:
+                resolved_aod_root = None
+            aod_dec_checkout = REPO_ROOT.parent / "aod-dec"
+
+            def _read_git_blob_or_file(
+                repo_dir: Path, commit_sha: str, rel_path: str, prefer_worktree: bool
+            ) -> list[str] | None:
+                if prefer_worktree and (repo_dir / rel_path).is_file():
+                    return (repo_dir / rel_path).read_text(encoding="utf-8").splitlines()
+                show_proc = subprocess.run(
+                    ["git", "-C", str(repo_dir), "show", f"{commit_sha}:{rel_path}"],
+                    capture_output=True,
+                    text=True,
                 )
-                self.assertGreaterEqual(start_s, 1, anchor)
-                self.assertLessEqual(start_s, end_s, anchor)
-                self.assertLessEqual(
-                    end_s,
-                    total_lines,
-                    f"anchor {anchor} exceeds {total_lines} lines in {rel_p}",
-                )
+                if show_proc.returncode == 0:
+                    return show_proc.stdout.splitlines()
+                if (repo_dir / rel_path).is_file():
+                    return (repo_dir / rel_path).read_text(encoding="utf-8").splitlines()
+                return None
+
+            # Verify 1 <= lo <= hi <= len(file_lines) on EVERY #L<lo>-L<hi> anchor across ALL sources
+            checked_source_line_anchors = 0
+            for src in envelope["sources"]:
+                src_id = src["id"]
+                src_repo = src["repository"]
+                src_commit = src["commit"]
+                for anchor in src["anchors"]:
+                    if "::" in anchor and "#L" not in anchor:
+                        rel_p, sym = anchor.split("::", 1)
+                        if src_repo == "rpoyau/aod" and resolved_aod_root is not None:
+                            sym_lines = _read_git_blob_or_file(
+                                resolved_aod_root, src_commit, rel_p, prefer_worktree=True
+                            )
+                            self.assertIsNotNone(sym_lines, anchor)
+                            assert sym_lines is not None
+                            self.assertIn(f"dec {sym}(", "\n".join(sym_lines), anchor)
+                        continue
+
+                    m = re.fullmatch(r"([^#]+)#L(\d+)-L(\d+)", anchor)
+                    self.assertIsNotNone(m, f"unexpected anchor format in {src_id}: {anchor}")
+                    assert m is not None
+                    rel_p, lo, hi = m.group(1), int(m.group(2)), int(m.group(3))
+                    self.assertGreaterEqual(lo, 1, anchor)
+                    self.assertLessEqual(lo, hi, anchor)
+
+                    file_lines: list[str] | None = None
+                    if src_repo == "rpoyau/aod-net":
+                        file_lines = _read_git_blob_or_file(
+                            REPO_ROOT,
+                            src_commit,
+                            rel_p,
+                            prefer_worktree=(src_id == "src.aod_net_pr7"),
+                        )
+                        self.assertIsNotNone(
+                            file_lines, f"missing aod-net file for {src_id} anchor {anchor}"
+                        )
+                    elif src_repo == "rpoyau/aod" and resolved_aod_root is not None:
+                        file_lines = _read_git_blob_or_file(
+                            resolved_aod_root,
+                            src_commit,
+                            rel_p,
+                            prefer_worktree=(src_id == "src.aod"),
+                        )
+                        self.assertIsNotNone(
+                            file_lines, f"missing aod file for {src_id} anchor {anchor}"
+                        )
+                    elif src_repo == "rpoyau/aod-dec" and aod_dec_checkout.is_dir():
+                        file_lines = _read_git_blob_or_file(
+                            aod_dec_checkout, src_commit, rel_p, prefer_worktree=False
+                        )
+
+                    if file_lines is not None:
+                        self.assertLessEqual(
+                            hi,
+                            len(file_lines),
+                            f"source {src_id} anchor {anchor} exceeds {len(file_lines)} lines",
+                        )
+                        checked_source_line_anchors += 1
+            self.assertGreaterEqual(checked_source_line_anchors, 10)
+
+            # Verify 1 <= lo <= hi <= len(file_lines) on EVERY #L<lo>-L<hi> anchor across ALL claims[*].direct_premises
+            checked_premise_line_anchors = 0
+            for claim in envelope["claims"]:
+                for premise in claim["direct_premises"]:
+                    for pm in re.finditer(r"([A-Za-z0-9_./-]+)#L(\d+)-L(\d+)", premise):
+                        rel_p, lo, hi = pm.group(1), int(pm.group(2)), int(pm.group(3))
+                        self.assertGreaterEqual(lo, 1, premise)
+                        self.assertLessEqual(lo, hi, premise)
+                        premise_lines: list[str] | None = None
+                        if (REPO_ROOT / rel_p).is_file():
+                            premise_lines = (
+                                (REPO_ROOT / rel_p).read_text(encoding="utf-8").splitlines()
+                            )
+                        elif (
+                            resolved_aod_root is not None
+                            and (resolved_aod_root / rel_p).is_file()
+                        ):
+                            premise_lines = (
+                                (resolved_aod_root / rel_p)
+                                .read_text(encoding="utf-8")
+                                .splitlines()
+                            )
+                        elif resolved_aod_root is not None:
+                            self.fail(
+                                f"unresolvable direct_premise anchor {rel_p} in {claim['id']}: {premise}"
+                            )
+                        if premise_lines is not None:
+                            self.assertLessEqual(
+                                hi,
+                                len(premise_lines),
+                                f"claim {claim['id']} premise {rel_p}#L{lo}-L{hi} exceeds {len(premise_lines)} lines",
+                            )
+                            checked_premise_line_anchors += 1
+            self.assertGreaterEqual(checked_premise_line_anchors, 8)
 
             identities_raw = (
                 out_art_dir / "toolchain_and_source_identities.json"
@@ -920,6 +1023,148 @@ class R04ContinuedLearningTests(unittest.TestCase):
             patch_body = out_patch.read_text(encoding="utf-8")
             self.assertIn("c1.txt", patch_body)
             self.assertIn("c2.txt", patch_body)
+
+    def test_delivery_seed_invariance_and_pytest_transcript_normalization(self) -> None:
+        from scripts.build_r04_net_delivery import (
+            DEFAULT_PROTOCOL_FIXTURE,
+            _normalize_pytest_transcript,
+            build_delivery,
+        )
+
+        self.assertIsNone(DEFAULT_PROTOCOL_FIXTURE)
+
+        opt_prefix = "/".join(["", "opt", "pyenv", "versions", "3.12.16", "lib", "python3.12"])
+        home_prefix = "/".join(["", "home", "builder", ".local", "lib", "python3.12"])
+        raw_transcript = (
+            "============================= test session starts ==============================\n"
+            f"platform linux -- Python 3.12.16, pytest-9.2.0 -- {opt_prefix}/bin/python3\n"
+            "cachedir: .pytest_cache\n"
+            f"rootdir: {REPO_ROOT.resolve()}\n"
+            "=============================== warnings summary ===============================\n"
+            f"../../../..{opt_prefix}/site-packages/_pytest/config/__init__.py:1508\n"
+            f"  {opt_prefix}/site-packages/_pytest/config/__init__.py:1508: PytestConfigWarning: assertions not in test modules or plugins will be ignored\n"
+            f"  {home_prefix}/site-packages/_pytest/config/__init__.py:1508: PytestConfigWarning: user install\n"
+            "  /usr/lib/python3/dist-packages/_pytest/config/__init__.py:1508: PytestConfigWarning: system install\n"
+            "========================= 15 passed, 1 warning in 2.34s ========================\n"
+        )
+        normalized = _normalize_pytest_transcript(raw_transcript)
+        self.assertEqual(_normalize_pytest_transcript(normalized), normalized)
+        self.assertNotIn("pyenv", normalized)
+        self.assertNotIn("/" + "home/", normalized)
+        self.assertNotIn("../../../..", normalized)
+        self.assertIn(
+            "\n<site-packages>/_pytest/config/__init__.py:1508\n",
+            normalized,
+        )
+        self.assertIn(
+            "\n  <site-packages>/_pytest/config/__init__.py:1508: PytestConfigWarning: assertions not in test modules or plugins will be ignored\n",
+            normalized,
+        )
+        self.assertIn(
+            "\n  <site-packages>/_pytest/config/__init__.py:1508: PytestConfigWarning: user install\n",
+            normalized,
+        )
+        self.assertIn(
+            "\n  <site-packages>/_pytest/config/__init__.py:1508: PytestConfigWarning: system install\n",
+            normalized,
+        )
+        self.assertIn("=== 15 passed, 1 warning ===", normalized)
+
+        env_kernel = os.environ.get("AOD_KERNEL_BIN", "").strip()
+        target_kernel = REPO_ROOT / "target" / "stage2_dn02_kernel"
+        with tempfile.TemporaryDirectory(prefix="aod_r08_seed_inv_") as td:
+            root = Path(td)
+            if env_kernel and Path(env_kernel).is_file():
+                kernel_bin = Path(env_kernel).resolve()
+            elif target_kernel.is_file():
+                kernel_bin = target_kernel.resolve()
+            elif os.environ.get("AOD_DEC_BIN"):
+                tmp_kernel = root / "_kernel" / "stage2_dn02_kernel"
+                tmp_kernel.parent.mkdir(parents=True, exist_ok=True)
+                subprocess.run(
+                    [str(STAGE2_BUILD_SCRIPT), str(_resolve_aod_dec_root()), str(tmp_kernel)],
+                    check=True,
+                )
+                kernel_bin = tmp_kernel.resolve()
+            else:
+                kernel_bin = ensure_stage2_kernel_bin().resolve()
+
+            def _prep_deliv(name: str) -> Path:
+                d = root / name
+                art = d / "artifacts"
+                shutil.copytree(self._artifacts_dir, art)
+                (art / "pristine_bounce_baseline.json").write_text(
+                    '{"changed_cuts": 317, "cuts": 336, "episodes": 16, "intercepts": 15, "plant": "bounce"}\n',
+                    encoding="utf-8",
+                )
+                for stub in (
+                    "pristine_pytest_baseline.txt",
+                    "r04_net_master_summary.json",
+                    "r04_bounce_learning_stdout.json",
+                    "pytest_normal_B.txt",
+                    "pytest_optimized_OB.txt",
+                ):
+                    p = art / stub
+                    if not p.exists():
+                        p.write_text("stub\n", encoding="utf-8")
+                return d
+
+            deliv_with = _prep_deliv("with_ambient_seed")
+            deliv_without = _prep_deliv("without_ambient_seed")
+            deliv_bad_seed = _prep_deliv("bad_explicit_seed")
+
+            bad_seed_file = root / "bad_seed.elf"
+            bad_seed_file.write_bytes(b"\x7fELF" + b"\x00" * 128)
+            with self.assertRaises(RuntimeError):
+                build_delivery(
+                    delivery_dir=deliv_bad_seed,
+                    kernel_bin=kernel_bin,
+                    seed_bin=bad_seed_file,
+                )
+
+            ambient_seed = Path("/" + "tmp") / "dec-seed-linux-x86_64"
+            had_existing = ambient_seed.is_file()
+            orig_bytes = ambient_seed.read_bytes() if had_existing else None
+            try:
+                if not had_existing:
+                    ambient_seed.write_bytes(b"\x7fELF" + b"\x00" * 64)
+                self.assertTrue(ambient_seed.is_file())
+                build_delivery(delivery_dir=deliv_with, kernel_bin=kernel_bin)
+
+                ambient_seed.unlink(missing_ok=True)
+                self.assertFalse(ambient_seed.exists())
+                build_delivery(delivery_dir=deliv_without, kernel_bin=kernel_bin)
+            finally:
+                if had_existing and orig_bytes is not None:
+                    ambient_seed.write_bytes(orig_bytes)
+                    ambient_seed.chmod(0o755)
+                else:
+                    ambient_seed.unlink(missing_ok=True)
+
+            id_with = (
+                deliv_with / "artifacts" / "toolchain_and_source_identities.json"
+            ).read_bytes()
+            id_without = (
+                deliv_without / "artifacts" / "toolchain_and_source_identities.json"
+            ).read_bytes()
+            self.assertEqual(id_with, id_without)
+
+            deliv_json_with = (deliv_with / "delivery.json").read_bytes()
+            deliv_json_without = (deliv_without / "delivery.json").read_bytes()
+            self.assertEqual(deliv_json_with, deliv_json_without)
+
+            seed_obj = json.loads(id_with.decode("utf-8"))["toolchain_binaries"]["seed"]
+            self.assertEqual(
+                set(seed_obj.keys()),
+                {"bytes", "elf_magic_hex", "path", "sha256"},
+            )
+            self.assertEqual(seed_obj["path"], "dec-seed-linux-x86_64")
+            self.assertEqual(seed_obj["bytes"], 398396)
+            self.assertEqual(seed_obj["elf_magic_hex"], "7f454c46")
+            self.assertEqual(
+                seed_obj["sha256"],
+                "24521063f6fb419df52ae6f80c5cd07de86b9658361ef5c4ae344a1849e2a9c4",
+            )
 
 
 if __name__ == "__main__":

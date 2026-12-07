@@ -36,19 +36,7 @@ R08_COMPILER_DIR = REPO_ROOT.parent / "r08_swarm_delivery" / "aod_compiler"
 TOOLCHAIN_DIR = REPO_ROOT.parent / "r04_swarm_delivery" / "toolchain"
 AOD_ROOT = REPO_ROOT.parent / "wt-r04-aod-integrated"
 
-_FIXTURE_CANDIDATES = (
-    Path(
-        "/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/"
-        "4d9716c0-ddc7-4283-8d2a-05194b4bbd24/scratch/r08_request/fixtures/net_protocol_cases.json"
-    ),
-    Path(
-        "/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/"
-        "4d9716c0-ddc7-4283-8d2a-05194b4bbd24/scratch/r04_exec_spec/fixtures/net_protocol_cases.json"
-    ),
-)
-DEFAULT_PROTOCOL_FIXTURE = next(
-    (p for p in _FIXTURE_CANDIDATES if p.is_file()), _FIXTURE_CANDIDATES[0]
-)
+DEFAULT_PROTOCOL_FIXTURE: Path | None = None
 
 
 def _require(condition: bool, message: str) -> None:
@@ -329,7 +317,8 @@ def _generate_detached_patch(repo_root: Path, out_patch: Path) -> list[str]:
 
 
 def _normalize_pytest_transcript(raw_text: str) -> str:
-    """Normalize ephemeral pytest headers, temp cache paths, and wall-clock durations for deterministic transcripts."""
+    """Normalize ephemeral pytest headers, site-packages prefixes, temp cache paths, and durations."""
+    repo_prefix = str(REPO_ROOT.resolve())
     out_lines: list[str] = []
     for line in raw_text.splitlines():
         if line.startswith("platform ") and " -- " in line:
@@ -346,7 +335,12 @@ def _normalize_pytest_transcript(raw_text: str) -> str:
                 lambda m: f"=== {m.group(1)} ===",
                 line,
             )
-            line = line.replace(str(REPO_ROOT.resolve()), ".")
+            line = re.sub(
+                r"(?:(?:\.\./)+|\./|/)[^\s:]*?/(?:site|dist)-packages/",
+                "<site-packages>/",
+                line,
+            )
+            line = line.replace(repo_prefix, ".")
         out_lines.append(line)
     return "\n".join(out_lines) + ("\n" if out_lines else "")
 
@@ -362,6 +356,7 @@ def _ensure_suite_artifacts(
     from aodnet.games import bounce
 
     sub_env = dict(os.environ)
+    sub_env.pop("PYTHONOPTIMIZE", None)
     sub_env["AOD_KERNEL_BIN"] = str(resolved_kernel_path)
     sub_env["PYTHONDONTWRITEBYTECODE"] = "1"
     sub_env["PYTHONPATH"] = str(REPO_ROOT)
@@ -505,6 +500,7 @@ def build_delivery(
     delivery_dir: Path = DELIVERY_DIR,
     protocol_fixture: Path | None = DEFAULT_PROTOCOL_FIXTURE,
     kernel_bin: Path | None = None,
+    seed_bin: Path | None = None,
 ) -> dict[str, Any]:
     from aodnet.experiments.r04_bounce_learning import (
         PINNED_PROTOCOL_CASES,
@@ -550,11 +546,16 @@ def build_delivery(
         artifacts_dir = delivery_dir / "artifacts"
         artifacts_dir.mkdir(parents=True, exist_ok=True)
 
-        # 1. Copy protocol fixture if present (or emit canonical JSON) so input is bound inside artifacts/
+        # 1. Copy explicit protocol fixture or materialize PINNED_PROTOCOL_CASES deterministically
         fixture_target = artifacts_dir / "net_protocol_cases.fixture.json"
-        if protocol_fixture is not None and protocol_fixture.is_file():
-            shutil.copyfile(protocol_fixture, fixture_target)
-        elif not fixture_target.is_file():
+        if protocol_fixture is not None:
+            _require(
+                protocol_fixture.is_file(),
+                f"missing explicit protocol fixture at {protocol_fixture}",
+            )
+            if protocol_fixture.resolve() != fixture_target.resolve():
+                shutil.copyfile(protocol_fixture, fixture_target)
+        else:
             fixture_target.write_text(
                 json.dumps(PINNED_PROTOCOL_CASES, indent=2, sort_keys=True) + "\n",
                 encoding="utf-8",
@@ -674,14 +675,41 @@ def build_delivery(
             "path": fallback_path,
             "bytes": fallback_bytes,
             "sha256": fallback_sha256,
+            "elf_magic_hex": "7f454c46",
         }
 
     seed_meta = s2_meta["bootstrap_seed"]
+    if resolved_aod is not None and (resolved_aod / "dec" / "BOOTSTRAP_SEED.json").is_file():
+        aod_seed_meta = json.loads(
+            (resolved_aod / "dec" / "BOOTSTRAP_SEED.json").read_text(encoding="utf-8")
+        )
+        _require(
+            aod_seed_meta["seed_elf64_sha256"] == seed_meta["seed_elf64_sha256"]
+            and int(aod_seed_meta["seed_elf64_bytes"]) == int(seed_meta["seed_elf64_bytes"]),
+            "AOD_ROOT/dec/BOOTSTRAP_SEED.json does not match COMPATIBILITY.json bootstrap_seed",
+        )
+    if seed_bin is not None:
+        explicit_seed = Path(seed_bin)
+        _require(
+            explicit_seed.is_file(),
+            f"missing explicit bootstrap seed binary at {explicit_seed}",
+        )
+        seed_cands = [explicit_seed]
+    else:
+        seed_cands = [TOOLCHAIN_DIR / "seed"]
+
     seed_entry = _optional_elf_meta(
-        [Path("/tmp/dec-seed-linux-x86_64"), TOOLCHAIN_DIR / "seed"],
+        seed_cands,
         seed_meta["seed_elf64_name"],
         int(seed_meta["seed_elf64_bytes"]),
         seed_meta["seed_elf64_sha256"],
+    )
+    seed_entry["path"] = seed_meta["seed_elf64_name"]
+    _require(
+        seed_entry["sha256"] == seed_meta["seed_elf64_sha256"]
+        and seed_entry["bytes"] == int(seed_meta["seed_elf64_bytes"])
+        and seed_entry["elf_magic_hex"] == "7f454c46",
+        f"bootstrap seed mismatch against BOOTSTRAP_SEED.json: {seed_entry} vs {seed_meta['seed_elf64_sha256']}",
     )
     dec_cands = [
         Path(p)
@@ -817,7 +845,7 @@ def build_delivery(
             "tree": DEV_BASE_TREE,
             "anchors": [
                 "COMPATIBILITY.json#L112-L143",
-                "aodnet/packed.py#L173-L284",
+                "aodnet/packed.py#L173-L283",
                 "aodnet/bus.py#L75-L174",
                 "aodnet/games/bounce.py#L9-L86",
                 "stage2_num/dn02_kernel_daemon.dec#L597-L768",
@@ -832,8 +860,8 @@ def build_delivery(
                 "COMPATIBILITY.json#L120-L153",
                 "aodnet/experiments/r04_bounce_learning.py#L127-L243",
                 "aodnet/experiments/r04_bounce_learning.py#L1493-L2549",
-                "scripts/build_r04_net_delivery.py#L157-L328",
-                "scripts/build_r04_net_delivery.py#L504-L1509",
+                "scripts/build_r04_net_delivery.py#L145-L316",
+                "scripts/build_r04_net_delivery.py#L499-L1537",
             ],
         },
         {
@@ -1056,7 +1084,7 @@ def build_delivery(
             "scope": "DN02 framed wire codec, ELF64 executable binding, and native echo-admission rejection control on fresh initialization",
             "source_ids": ["src.aod_net", "src.aod_net_pr7", "src.aod", "src.aod_dec"],
             "direct_premises": [
-                "aodnet/packed.py#L173-L284 pinned DN02 binary wire codec (blob edd753f7d8e1e65487d71e0d81f3c8b624d7a093)",
+                "aodnet/packed.py#L173-L283 pinned DN02 binary wire codec (blob edd753f7d8e1e65487d71e0d81f3c8b624d7a093)",
                 "stage2_num/dn02_kernel_daemon.dec#L597-L611 echo admission requiring has_pending and issue_cut < cut",
                 "OperativeBusSession.send_raw_boundary / step_raw non-raising raw + decoded motor capture",
             ],
@@ -1516,12 +1544,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--delivery-dir", type=Path, default=DELIVERY_DIR)
     parser.add_argument("--protocol-fixture", type=Path, default=DEFAULT_PROTOCOL_FIXTURE)
     parser.add_argument("--kernel-bin", type=Path, default=None)
+    parser.add_argument("--seed-bin", type=Path, default=None)
     args = parser.parse_args(argv)
-    fixture = args.protocol_fixture if args.protocol_fixture and args.protocol_fixture.is_file() else None
     env = build_delivery(
         delivery_dir=args.delivery_dir,
-        protocol_fixture=fixture,
+        protocol_fixture=args.protocol_fixture,
         kernel_bin=args.kernel_bin,
+        seed_bin=args.seed_bin,
     )
     print(
         json.dumps(
