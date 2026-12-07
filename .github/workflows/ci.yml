@@ -23,7 +23,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: rpoyau/aod
-          ref: 39e347812379c99a45f26601a0ec66b73b7fc568
+          ref: a0ba08c561358ab603c17bfffbc8f01150154c4f
           path: aod
 
       - name: Install pytest, matplotlib, and pillow
@@ -34,7 +34,7 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: |
           set -euo pipefail
-          test "$(git -C aod rev-parse 'HEAD^{tree}')" = "a3b24481909296ff084e24fa73748530f821c5f4"
+          test "$(git -C aod rev-parse 'HEAD^{tree}')" = "fe1215e4ee4f61f17dca5b023660a1be7db0a69e"
           read -r SEED_REPO SEED_COMMIT SEED_SHA256 < <(
             python3 -c 'import json; d = json.load(open("aod/dec/BOOTSTRAP_SEED.json")); print(d["origin_repository"], d["origin_commit"], d["seed_elf64_sha256"])'
           )
@@ -48,7 +48,7 @@ jobs:
           rm -rf /tmp/aod-dec-seed /tmp/aod-dec-seed-target
           echo "${SEED_SHA256}  /tmp/dec-seed-linux-x86_64" | sha256sum -c -
           ./aod/dec/bootstrap.sh /tmp/dec-seed-linux-x86_64 aod/_build/bin/dec
-          echo "da9c8330a61b2b714fc9dfd06591a6f336f023abf114c0fcf69701639bba30dd  aod/_build/bin/dec" | sha256sum -c -
+          echo "cefad4cd8ccae8cb06f1cc6f1777e8eaf5397b670e46a50272458f9552e6a401  aod/_build/bin/dec" | sha256sum -c -
           mkdir -p aod-net/target
           AOD_DEC_BIN="$PWD/aod/_build/bin/dec" ./aod-net/stage2_num/build_stage2.sh aod aod-net/target/stage2_dn02_kernel
           echo "29660a679e61894bff1c8a5aee372053f5f1a41b915339d23f7f18d3750d3a77  aod-net/target/stage2_dn02_kernel" | sha256sum -c -
