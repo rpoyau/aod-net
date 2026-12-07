@@ -23,7 +23,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: rpoyau/aod
-          ref: 50ff2d3911a9a660ec4dede9768db595eb6d6edd
+          ref: ffd807a0e497b5c69d685863b4088950a101e283
           path: aod
 
       - name: Install pytest, matplotlib, and pillow
@@ -34,7 +34,7 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: |
           set -euo pipefail
-          test "$(git -C aod rev-parse 'HEAD^{tree}')" = "eebbbb976341adae5b7bab3e6d5d794aa1905cfd"
+          test "$(git -C aod rev-parse 'HEAD^{tree}')" = "43058b0a2409a64381083373093c143a23ac63c0"
           read -r SEED_REPO SEED_COMMIT SEED_SHA256 < <(
             python3 -c 'import json; d = json.load(open("aod/dec/BOOTSTRAP_SEED.json")); print(d["origin_repository"], d["origin_commit"], d["seed_elf64_sha256"])'
           )
