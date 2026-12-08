@@ -142,6 +142,119 @@ def _resolve_and_verify_kernel_elf(
     return meta, resolved
 
 
+def _preflight_explicit_toolchain_paths(
+    seed_bin: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> dict[str, tuple[str, Path] | None]:
+    """Fail closed on any explicitly supplied toolchain path that does not exist.
+
+    Covers ``--seed-bin`` / ``seed_bin``, ``AOD_DEC_BIN``, ``AOD_STAGE2_BIN`` and ``AOD_ROOT``.
+    ``AOD_KERNEL_BIN`` / ``--kernel-bin`` are enforced by ``_resolve_and_verify_kernel_elf``.
+    Returns the explicit (origin, path) selected for the seed and dec_compiler receipts.
+    """
+    env = dict(os.environ) if env is None else env
+    explicit_seed: tuple[str, Path] | None = None
+    if seed_bin is not None:
+        seed_path = Path(seed_bin)
+        _require(
+            seed_path.is_file(),
+            f"missing explicit bootstrap seed binary at {seed_path} (--seed-bin); "
+            "refusing to record a toolchain receipt for a binary that does not exist",
+        )
+        explicit_seed = ("--seed-bin", seed_path)
+
+    dec_supplied: list[tuple[str, Path]] = []
+    for var in ("AOD_DEC_BIN", "AOD_STAGE2_BIN"):
+        raw = env.get(var, "").strip()
+        if raw:
+            cand = Path(raw)
+            _require(
+                cand.is_file(),
+                f"missing explicit dec_compiler binary at {cand} ({var}); "
+                "refusing to record a toolchain receipt for a binary that does not exist",
+            )
+            dec_supplied.append((var, cand))
+    if len(dec_supplied) == 2:
+        (var_a, path_a), (var_b, path_b) = dec_supplied
+        _require(
+            path_a.resolve() == path_b.resolve() or _sha256_file(path_a) == _sha256_file(path_b),
+            f"{var_a}={path_a} and {var_b}={path_b} name different dec_compiler binaries",
+        )
+    explicit_dec = dec_supplied[0] if dec_supplied else None
+
+    raw_aod = env.get("AOD_ROOT", "").strip()
+    if raw_aod:
+        _require(
+            (Path(raw_aod) / ".git").exists(),
+            f"explicit AOD_ROOT={raw_aod} is not a git checkout of rpoyau/aod",
+        )
+    return {"seed": explicit_seed, "dec_compiler": explicit_dec}
+
+
+def _toolchain_binary_receipt(
+    *,
+    label: str,
+    explicit: tuple[str, Path] | None,
+    default_candidates: list[Path],
+    expected_path: str,
+    expected_bytes: int,
+    expected_sha256: str,
+    delivery_dir: Path | None = None,
+    aod_root: Path | None = None,
+) -> dict[str, Any]:
+    """Return a measured receipt for an on-disk ELF, or an explicitly unmeasured expectation.
+
+    A measured receipt (``measured: true``) carries the real sha256, byte count and ELF magic of
+    the file actually used; any mismatch against the COMPATIBILITY.json expectation is a hard
+    error. When no binary is supplied or found, the receipt is ``measured: false`` and carries
+    only ``expected_*`` values sourced from COMPATIBILITY.json, never ``sha256``/``bytes``.
+    """
+    if explicit is not None:
+        origin, cand = explicit
+        _require(
+            cand.is_file(),
+            f"missing explicit {label} binary at {cand} ({origin})",
+        )
+        found: Path | None = cand.resolve(strict=True)
+    else:
+        found = next((c.resolve() for c in default_candidates if c.is_file()), None)
+
+    if found is None:
+        return {
+            "measured": False,
+            "expected_path": expected_path,
+            "expected_bytes": expected_bytes,
+            "expected_sha256": expected_sha256,
+            "expected_elf_magic_hex": "7f454c46",
+            "source": "COMPATIBILITY.json",
+        }
+
+    with found.open("rb") as bfh:
+        hdr = bfh.read(4)
+    _require(hdr == b"\x7fELF", f"{label} binary at {found} is not ELF (magic={hdr!r})")
+    measured_bytes = found.stat().st_size
+    measured_sha256 = _sha256_file(found)
+    _require(
+        measured_sha256 == expected_sha256 and measured_bytes == expected_bytes,
+        f"{label} mismatch against COMPATIBILITY.json: {found} has "
+        f"sha256={measured_sha256} bytes={measured_bytes}, expected "
+        f"sha256={expected_sha256} bytes={expected_bytes}",
+    )
+    return {
+        "measured": True,
+        "path": expected_path,
+        "measured_path": _portable_recorded_path(
+            found,
+            fallback=f"<external>/{found.name}",
+            delivery_dir=delivery_dir,
+            aod_root=aod_root,
+        ),
+        "bytes": measured_bytes,
+        "sha256": measured_sha256,
+        "elf_magic_hex": hdr.hex(),
+    }
+
+
 def _resolve_patch_base_ref(repo_root: Path) -> str:
     """Resolve the dev base commit for detached patch generation across multi-commit PR branches."""
     if (
@@ -521,6 +634,8 @@ def build_delivery(
     )
 
     delivery_dir = Path(delivery_dir).resolve()
+    # Fail closed on explicitly supplied toolchain paths before resolving or writing anything
+    toolchain_explicit = _preflight_explicit_toolchain_paths(seed_bin=seed_bin)
     aod_candidates = [
         Path(p)
         for p in (os.environ.get("AOD_ROOT", ""),)
@@ -652,32 +767,6 @@ def build_delivery(
         aod_head = s2_meta["aod_commit"]
         aod_tree = s2_meta["aod_tree"]
 
-    def _optional_elf_meta(
-        cands: list[Path], fallback_path: str, fallback_bytes: int, fallback_sha256: str
-    ) -> dict[str, Any]:
-        found = next((c.resolve() for c in cands if c.is_file()), None)
-        if found is not None:
-            with found.open("rb") as bfh:
-                hdr = bfh.read(4)
-            _require(hdr == b"\x7fELF", f"toolchain binary {found} is not ELF")
-            return {
-                "path": _portable_recorded_path(
-                    found,
-                    fallback=fallback_path,
-                    delivery_dir=delivery_dir,
-                    aod_root=resolved_aod,
-                ),
-                "bytes": found.stat().st_size,
-                "sha256": _sha256_file(found),
-                "elf_magic_hex": hdr.hex(),
-            }
-        return {
-            "path": fallback_path,
-            "bytes": fallback_bytes,
-            "sha256": fallback_sha256,
-            "elf_magic_hex": "7f454c46",
-        }
-
     seed_meta = s2_meta["bootstrap_seed"]
     if resolved_aod is not None and (resolved_aod / "dec" / "BOOTSTRAP_SEED.json").is_file():
         aod_seed_meta = json.loads(
@@ -688,48 +777,35 @@ def build_delivery(
             and int(aod_seed_meta["seed_elf64_bytes"]) == int(seed_meta["seed_elf64_bytes"]),
             "AOD_ROOT/dec/BOOTSTRAP_SEED.json does not match COMPATIBILITY.json bootstrap_seed",
         )
-    if seed_bin is not None:
-        explicit_seed = Path(seed_bin)
-        _require(
-            explicit_seed.is_file(),
-            f"missing explicit bootstrap seed binary at {explicit_seed}",
-        )
-        seed_cands = [explicit_seed]
+    seed_entry = _toolchain_binary_receipt(
+        label="bootstrap seed",
+        explicit=toolchain_explicit["seed"],
+        default_candidates=[TOOLCHAIN_DIR / "seed"],
+        expected_path=seed_meta["seed_elf64_name"],
+        expected_bytes=int(seed_meta["seed_elf64_bytes"]),
+        expected_sha256=seed_meta["seed_elf64_sha256"],
+        delivery_dir=delivery_dir,
+        aod_root=resolved_aod,
+    )
+    dec_entry = _toolchain_binary_receipt(
+        label="dec_compiler",
+        explicit=toolchain_explicit["dec_compiler"],
+        default_candidates=[
+            R08_COMPILER_DIR / "dec_r08",
+            AOD_ROOT / "_build" / "bin" / "dec",
+        ],
+        expected_path="aod/_build/bin/dec",
+        expected_bytes=int(s2_meta["stage2_bytes"]),
+        expected_sha256=s2_meta["stage2_sha256"],
+        delivery_dir=delivery_dir,
+        aod_root=resolved_aod,
+    )
+    if dec_entry["measured"]:
+        dec_stage2_bytes = dec_entry["bytes"]
+        dec_stage2_sha256 = dec_entry["sha256"]
     else:
-        seed_cands = [TOOLCHAIN_DIR / "seed"]
-
-    seed_entry = _optional_elf_meta(
-        seed_cands,
-        seed_meta["seed_elf64_name"],
-        int(seed_meta["seed_elf64_bytes"]),
-        seed_meta["seed_elf64_sha256"],
-    )
-    seed_entry["path"] = seed_meta["seed_elf64_name"]
-    _require(
-        seed_entry["sha256"] == seed_meta["seed_elf64_sha256"]
-        and seed_entry["bytes"] == int(seed_meta["seed_elf64_bytes"])
-        and seed_entry["elf_magic_hex"] == "7f454c46",
-        f"bootstrap seed mismatch against BOOTSTRAP_SEED.json: {seed_entry} vs {seed_meta['seed_elf64_sha256']}",
-    )
-    dec_cands = [
-        Path(p)
-        for p in (os.environ.get("AOD_DEC_BIN", ""), os.environ.get("AOD_STAGE2_BIN", ""))
-        if p
-    ] + [
-        R08_COMPILER_DIR / "dec_r08",
-        AOD_ROOT / "_build" / "bin" / "dec",
-    ]
-    dec_entry = _optional_elf_meta(
-        dec_cands,
-        "aod/_build/bin/dec",
-        int(s2_meta["stage2_bytes"]),
-        s2_meta["stage2_sha256"],
-    )
-    _require(
-        dec_entry["sha256"] == s2_meta["stage2_sha256"]
-        and dec_entry["bytes"] == int(s2_meta["stage2_bytes"]),
-        f"dec_compiler mismatch against COMPATIBILITY.json: {dec_entry} vs {s2_meta['stage2_sha256']}",
-    )
+        dec_stage2_bytes = dec_entry["expected_bytes"]
+        dec_stage2_sha256 = dec_entry["expected_sha256"]
     _require(
         kernel_entry["sha256"] == s2_meta["dn02_kernel_elf64_sha256"]
         and kernel_entry["bytes"] == int(s2_meta["dn02_kernel_elf64_bytes"]),
@@ -769,8 +845,9 @@ def build_delivery(
             "aod_commit": aod_head,
             "aod_tree": aod_tree,
             "compiler_source_sha256": s2_meta["compiler_source_sha256"],
-            "dec_stage2_bytes": dec_entry["bytes"],
-            "dec_stage2_sha256": dec_entry["sha256"],
+            "dec_stage2_bytes": dec_stage2_bytes,
+            "dec_stage2_sha256": dec_stage2_sha256,
+            "dec_stage2_measured": dec_entry["measured"],
             "dn02_kernel_elf64_bytes": kernel_entry["bytes"],
             "dn02_kernel_elf64_sha256": kernel_entry["sha256"],
             "dn02_training_stream_bytes": train_on_bytes,
@@ -784,7 +861,7 @@ def build_delivery(
     ]
 
     identities = {
-        "schema": "aod.r08.net.toolchain_and_source_identities.v2",
+        "schema": "aod.r08.net.toolchain_and_source_identities.v3",
         "python_version": sys.version.split()[0],
         "repositories": {
             "aod_net": {
@@ -860,8 +937,8 @@ def build_delivery(
                 "COMPATIBILITY.json#L120-L153",
                 "aodnet/experiments/r04_bounce_learning.py#L127-L243",
                 "aodnet/experiments/r04_bounce_learning.py#L1493-L2549",
-                "scripts/build_r04_net_delivery.py#L145-L316",
-                "scripts/build_r04_net_delivery.py#L499-L1537",
+                "scripts/build_r04_net_delivery.py#L258-L429",
+                "scripts/build_r04_net_delivery.py#L612-L1614",
             ],
         },
         {

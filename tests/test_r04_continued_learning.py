@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from aodnet.bus import (
     REPO_ROOT,
@@ -758,13 +759,47 @@ class R04ContinuedLearningTests(unittest.TestCase):
                 "411dadec9bd3ff73bea19f9753fec061811eefbc",
             )
             self.assertEqual(
-                identities["toolchain_binaries"]["dec_compiler"]["sha256"],
-                "268de41faa84dbf41fba674755f5337835da0ca0eb66963b2a0c8942ccc274f0",
+                identities["schema"], "aod.r08.net.toolchain_and_source_identities.v3"
             )
-            self.assertEqual(
-                identities["toolchain_binaries"]["dec_compiler"]["bytes"],
-                534657,
+            dec_meta = identities["toolchain_binaries"]["dec_compiler"]
+            dec_env = [
+                os.environ.get(v, "").strip()
+                for v in ("AOD_DEC_BIN", "AOD_STAGE2_BIN")
+                if os.environ.get(v, "").strip()
+            ]
+            if dec_env:
+                # An explicitly supplied compiler must be measured from the real file bytes
+                self.assertIs(dec_meta["measured"], True)
+                self.assertEqual(dec_meta["sha256"], _sha256_file(Path(dec_env[0])))
+                self.assertEqual(dec_meta["bytes"], Path(dec_env[0]).stat().st_size)
+                self.assertEqual(Path(dec_env[0]).read_bytes()[:4], b"\x7fELF")
+                self.assertEqual(dec_meta["elf_magic_hex"], "7f454c46")
+                self.assertEqual(
+                    dec_meta["sha256"],
+                    "268de41faa84dbf41fba674755f5337835da0ca0eb66963b2a0c8942ccc274f0",
+                )
+                self.assertEqual(dec_meta["bytes"], 534657)
+                self.assertNotIn("/tmp/", dec_meta["measured_path"])
+            elif dec_meta["measured"] is False:
+                self.assertNotIn("sha256", dec_meta)
+                self.assertNotIn("bytes", dec_meta)
+                self.assertEqual(dec_meta["source"], "COMPATIBILITY.json")
+                self.assertEqual(
+                    dec_meta["expected_sha256"],
+                    "268de41faa84dbf41fba674755f5337835da0ca0eb66963b2a0c8942ccc274f0",
+                )
+            self.assertIs(
+                identities["compiler_comparison"][1]["dec_stage2_measured"],
+                dec_meta["measured"],
             )
+            seed_meta_obj = identities["toolchain_binaries"]["seed"]
+            if seed_meta_obj["measured"] is False:
+                self.assertNotIn("sha256", seed_meta_obj)
+                self.assertNotIn("bytes", seed_meta_obj)
+                self.assertEqual(seed_meta_obj["source"], "COMPATIBILITY.json")
+            else:
+                self.assertIs(seed_meta_obj["measured"], True)
+                self.assertEqual(seed_meta_obj["bytes"], 398396)
             self.assertIn("compiler_comparison", identities)
             self.assertEqual(len(identities["compiler_comparison"]), 2)
             self.assertIn("stage2_dn02_kernel", identities["toolchain_binaries"])
@@ -1122,6 +1157,14 @@ class R04ContinuedLearningTests(unittest.TestCase):
                     seed_bin=bad_seed_file,
                 )
 
+            import scripts.build_r04_net_delivery as builder_mod
+
+            # Pin the default seed candidate to an absent temp path so the receipt is unmeasured
+            absent_toolchain = root / "absent_toolchain"
+            toolchain_patch = mock.patch.object(builder_mod, "TOOLCHAIN_DIR", absent_toolchain)
+            toolchain_patch.start()
+            self.addCleanup(toolchain_patch.stop)
+
             ambient_seed = Path("/" + "tmp") / "dec-seed-linux-x86_64"
             had_existing = ambient_seed.is_file()
             orig_bytes = ambient_seed.read_bytes() if had_existing else None
@@ -1154,17 +1197,181 @@ class R04ContinuedLearningTests(unittest.TestCase):
             self.assertEqual(deliv_json_with, deliv_json_without)
 
             seed_obj = json.loads(id_with.decode("utf-8"))["toolchain_binaries"]["seed"]
+            # The ambient /tmp seed is never adopted: without --seed-bin the receipt stays unmeasured
             self.assertEqual(
                 set(seed_obj.keys()),
-                {"bytes", "elf_magic_hex", "path", "sha256"},
+                {
+                    "expected_bytes",
+                    "expected_elf_magic_hex",
+                    "expected_path",
+                    "expected_sha256",
+                    "measured",
+                    "source",
+                },
             )
-            self.assertEqual(seed_obj["path"], "dec-seed-linux-x86_64")
-            self.assertEqual(seed_obj["bytes"], 398396)
-            self.assertEqual(seed_obj["elf_magic_hex"], "7f454c46")
+            self.assertIs(seed_obj["measured"], False)
+            self.assertNotIn("sha256", seed_obj)
+            self.assertNotIn("bytes", seed_obj)
+            self.assertEqual(seed_obj["source"], "COMPATIBILITY.json")
+            self.assertEqual(seed_obj["expected_path"], "dec-seed-linux-x86_64")
+            self.assertEqual(seed_obj["expected_bytes"], 398396)
             self.assertEqual(
-                seed_obj["sha256"],
+                seed_obj["expected_sha256"],
                 "24521063f6fb419df52ae6f80c5cd07de86b9658361ef5c4ae344a1849e2a9c4",
             )
+
+            # Absent dec_compiler (no env, no default candidates) yields measured: false, no sha256
+            deliv_no_dec = _prep_deliv("without_dec_compiler")
+            env_no_dec = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("AOD_DEC_BIN", "AOD_STAGE2_BIN")
+            }
+            with mock.patch.dict(os.environ, env_no_dec, clear=True), mock.patch.object(
+                builder_mod, "R08_COMPILER_DIR", root / "absent_r08_compiler"
+            ), mock.patch.object(builder_mod, "AOD_ROOT", root / "absent_aod_root"):
+                build_delivery(delivery_dir=deliv_no_dec, kernel_bin=kernel_bin)
+            id_no_dec = json.loads(
+                (deliv_no_dec / "artifacts" / "toolchain_and_source_identities.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            dec_obj = id_no_dec["toolchain_binaries"]["dec_compiler"]
+            self.assertIs(dec_obj["measured"], False)
+            self.assertNotIn("sha256", dec_obj)
+            self.assertNotIn("bytes", dec_obj)
+            self.assertNotIn("measured_path", dec_obj)
+            self.assertEqual(dec_obj["source"], "COMPATIBILITY.json")
+            self.assertIs(id_no_dec["compiler_comparison"][1]["dec_stage2_measured"], False)
+
+
+class ToolchainReceiptIntegrityTests(unittest.TestCase):
+    """Hostile receipt checks that run without the real seed, dec or kernel binaries."""
+
+    def setUp(self) -> None:
+        import scripts.build_r04_net_delivery as builder_mod
+
+        self.builder = builder_mod
+        self._td = tempfile.TemporaryDirectory(prefix="aod_r08_receipt_")
+        self.addCleanup(self._td.cleanup)
+        self.root = Path(self._td.name)
+
+    def _receipt(self, **overrides: object) -> dict:
+        kwargs: dict = {
+            "label": "dec_compiler",
+            "explicit": None,
+            "default_candidates": [self.root / "absent" / "dec"],
+            "expected_path": "aod/_build/bin/dec",
+            "expected_bytes": 534657,
+            "expected_sha256": "268de41faa84dbf41fba674755f5337835da0ca0eb66963b2a0c8942ccc274f0",
+        }
+        kwargs.update(overrides)
+        return self.builder._toolchain_binary_receipt(**kwargs)
+
+    def test_explicit_nonexistent_dec_bin_fails_closed(self) -> None:
+        missing = self.root / "nonexistent" / "dec"
+        for var in ("AOD_DEC_BIN", "AOD_STAGE2_BIN"):
+            with self.subTest(var=var):
+                with self.assertRaisesRegex(RuntimeError, var):
+                    self.builder._preflight_explicit_toolchain_paths(env={var: str(missing)})
+
+    def test_explicit_nonexistent_seed_and_aod_root_fail_closed(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "--seed-bin"):
+            self.builder._preflight_explicit_toolchain_paths(
+                seed_bin=self.root / "nonexistent" / "seed", env={}
+            )
+        with self.assertRaisesRegex(RuntimeError, "AOD_ROOT"):
+            self.builder._preflight_explicit_toolchain_paths(
+                env={"AOD_ROOT": str(self.root / "nonexistent_aod")}
+            )
+
+    def test_conflicting_dec_env_binaries_fail_closed(self) -> None:
+        a = self.root / "dec_a"
+        b = self.root / "dec_b"
+        a.write_bytes(b"\x7fELF" + b"\x01" * 32)
+        b.write_bytes(b"\x7fELF" + b"\x02" * 32)
+        with self.assertRaisesRegex(RuntimeError, "different dec_compiler"):
+            self.builder._preflight_explicit_toolchain_paths(
+                env={"AOD_DEC_BIN": str(a), "AOD_STAGE2_BIN": str(b)}
+            )
+
+    def test_absent_binary_is_unmeasured_without_fabricated_digest(self) -> None:
+        receipt = self._receipt()
+        self.assertIs(receipt["measured"], False)
+        self.assertNotIn("sha256", receipt)
+        self.assertNotIn("bytes", receipt)
+        self.assertNotIn("elf_magic_hex", receipt)
+        self.assertNotIn("measured_path", receipt)
+        self.assertEqual(receipt["source"], "COMPATIBILITY.json")
+        self.assertEqual(receipt["expected_bytes"], 534657)
+        self.assertEqual(
+            receipt["expected_sha256"],
+            "268de41faa84dbf41fba674755f5337835da0ca0eb66963b2a0c8942ccc274f0",
+        )
+
+    def test_explicit_receipt_requires_existing_file(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "AOD_DEC_BIN"):
+            self._receipt(explicit=("AOD_DEC_BIN", self.root / "nonexistent" / "dec"))
+
+    def test_mismatched_or_non_elf_binary_is_hard_error(self) -> None:
+        fake = self.root / "fake_dec"
+        fake.write_bytes(b"\x7fELF" + b"\x00" * 64)
+        with self.assertRaisesRegex(RuntimeError, "mismatch against COMPATIBILITY.json"):
+            self._receipt(explicit=("AOD_DEC_BIN", fake))
+        with self.assertRaisesRegex(RuntimeError, "mismatch against COMPATIBILITY.json"):
+            self._receipt(default_candidates=[fake])
+        not_elf = self.root / "not_elf"
+        not_elf.write_bytes(b"#!/bin/sh\n")
+        with self.assertRaisesRegex(RuntimeError, "not ELF"):
+            self._receipt(explicit=("AOD_DEC_BIN", not_elf))
+
+    def test_measured_receipt_carries_real_digest_and_portable_path(self) -> None:
+        fake = self.root / "fake_dec"
+        payload = b"\x7fELF" + b"\x03" * 96
+        fake.write_bytes(payload)
+        digest = hashlib.sha256(payload).hexdigest()
+        receipt = self._receipt(
+            explicit=("AOD_DEC_BIN", fake),
+            expected_bytes=len(payload),
+            expected_sha256=digest,
+        )
+        self.assertIs(receipt["measured"], True)
+        self.assertEqual(receipt["sha256"], digest)
+        self.assertEqual(receipt["bytes"], len(payload))
+        self.assertEqual(receipt["elf_magic_hex"], "7f454c46")
+        self.assertEqual(receipt["measured_path"], "<external>/fake_dec")
+        self.assertNotIn("expected_sha256", receipt)
+
+    def test_cli_exits_nonzero_on_explicit_nonexistent_toolchain_paths(self) -> None:
+        script = REPO_ROOT / "scripts" / "build_r04_net_delivery.py"
+        missing = self.root / "nonexistent" / "dec"
+        base_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("AOD_DEC_BIN", "AOD_STAGE2_BIN", "AOD_KERNEL_BIN")
+        }
+        cases = [
+            ({"AOD_DEC_BIN": str(missing)}, [], "AOD_DEC_BIN"),
+            ({"AOD_STAGE2_BIN": str(missing)}, [], "AOD_STAGE2_BIN"),
+            ({}, ["--seed-bin", str(self.root / "nonexistent" / "seed")], "--seed-bin"),
+        ]
+        for extra_env, extra_args, needle in cases:
+            with self.subTest(needle=needle):
+                deliv = self.root / f"deliv_{needle.strip('-')}"
+                res = subprocess.run(
+                    [sys.executable, "-B", str(script), "--delivery-dir", str(deliv), *extra_args],
+                    cwd=str(REPO_ROOT),
+                    env={**base_env, **extra_env},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("RuntimeError", res.stderr)
+                self.assertIn(needle, res.stderr)
+                self.assertFalse((deliv / "delivery.json").exists())
+                self.assertFalse(
+                    (deliv / "artifacts" / "toolchain_and_source_identities.json").exists()
+                )
 
 
 if __name__ == "__main__":
