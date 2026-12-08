@@ -109,14 +109,22 @@
       }
     }
   },
+  "prior_stage2_selfhost_num": {
+    "aod_commit": "ca1ba4bbe93942d7d0e4718abd57681b6146b2cb",
+    "aod_tree": "bf90eff00d97337445cdd827359b3681f1f7a1fc",
+    "compiler_source_sha256": "0d5b02dd0789e1f054f3025d0a04cf379794958f83908e404432f41e5ed59ba0",
+    "stage2_sha256": "3804e8178e2d1157c615b6602de9d94dd91ae691c272602286eb87384f78cb9e",
+    "stage3_sha256": "3804e8178e2d1157c615b6602de9d94dd91ae691c272602286eb87384f78cb9e",
+    "stage2_bytes": 402619
+  },
   "stage2_selfhost_num": {
     "status": "PASS",
     "aod_repository": "https://github.com/rpoyau/aod",
-    "aod_branch": "feat/aod-dec-selfhost-reference-engine",
-    "aod_commit": "ca1ba4bbe93942d7d0e4718abd57681b6146b2cb",
-    "aod_tree": "bf90eff00d97337445cdd827359b3681f1f7a1fc",
+    "aod_branch": "r04/aod-integrated",
+    "aod_commit": "479e166fd71b8ec99a6ed56e9eda146e38c4aff9",
+    "aod_tree": "411dadec9bd3ff73bea19f9753fec061811eefbc",
     "compiler_source": "dec/src/dec.dec",
-    "compiler_source_sha256": "0d5b02dd0789e1f054f3025d0a04cf379794958f83908e404432f41e5ed59ba0",
+    "compiler_source_sha256": "6185a5fce6249e3e722b283c7bd022a621d00ebddab7eaa85f4415f7bb1ab2e7",
     "bootstrap_manifest": "dec/BOOTSTRAP_SEED.json",
     "bootstrap_script": "dec/bootstrap.sh",
     "bootstrap_seed": {
@@ -131,12 +139,14 @@
       "seed_elf64_sha256": "24521063f6fb419df52ae6f80c5cd07de86b9658361ef5c4ae344a1849e2a9c4"
     },
     "fixed_point_verified": true,
-    "stage2_sha256": "3804e8178e2d1157c615b6602de9d94dd91ae691c272602286eb87384f78cb9e",
-    "stage3_sha256": "3804e8178e2d1157c615b6602de9d94dd91ae691c272602286eb87384f78cb9e",
-    "stage2_bytes": 402619,
+    "stage2_sha256": "268de41faa84dbf41fba674755f5337835da0ca0eb66963b2a0c8942ccc274f0",
+    "stage3_sha256": "268de41faa84dbf41fba674755f5337835da0ca0eb66963b2a0c8942ccc274f0",
+    "stage2_bytes": 534657,
     "rust_runtime_dependency": "NONE (frozen stage0_bootstrap emits cold-start seed outside aod; aod/dec/bootstrap.sh verifies stage2 == stage3; compiled kernel is static libc-free ELF64)",
     "dn02_kernel_source": "stage2_num/dn02_kernel_daemon.dec",
     "dn02_kernel_sha256": "008b7ccd090a7779137f4887a11a2553d0b9f13dfd64c70fb2c319af9b901dd9",
+    "dn02_kernel_elf64_bytes": 87679,
+    "dn02_kernel_elf64_sha256": "29660a679e61894bff1c8a5aee372053f5f1a41b915339d23f7f18d3750d3a77",
     "transports_verified": ["/net/bus (stdio framed DN02)", "AF_UNIX (framed DN02)"],
     "six_python_plants_verified": ["bounce", "ballistic", "blackjack", "maze_nav", "rotation", "rotation_id"]
   }
